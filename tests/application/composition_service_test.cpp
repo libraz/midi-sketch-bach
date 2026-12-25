@@ -426,7 +426,7 @@ TEST(ShippedRequestCells, CoverEveryCompatibleRequestAndNothingElse) {
                             subjectCharacterToString(cell.request.character) + " " +
                             std::to_string(cell.request.is_minor) + " " +
                             std::to_string(cell.request.target_bars);
-    tonics_per_row[row].insert(cell.tonic);
+    tonics_per_row[row].insert(cell.request.tonic);
   }
   for (const auto& [row, tonics] : tonics_per_row)
     EXPECT_EQ(tonics.size(), 12u) << row;
@@ -1056,7 +1056,7 @@ TEST(CompositionServiceTest, ChaconneInGMinorAtMaximumLengthShipsOnEverySeed) {
   ASSERT_FALSE(cells.empty());
   std::size_t shipped = 0;
   for (surface::ShippedCell cell : cells) {
-    cell.tonic = Key::G;
+    cell.request.tonic = Key::G;
     SCOPED_TRACE(surface::cellName(cell));
     CompositionProduct product;
     ASSERT_EQ(compose(surface::compositionRequestFor(cell), &product), CompositionStatus::Ok);

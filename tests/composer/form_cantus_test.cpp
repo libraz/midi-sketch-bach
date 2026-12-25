@@ -92,6 +92,7 @@ void expectShipsCleanAcrossMatrix(FormType form, const std::vector<SubjectCharac
           req.character = character;
           req.target_bars = bars;
           req.seed = seed;
+          req.tonic = test::shippedTonic(seed);
           const test::ProductGateResult gate = test::runProductGate(req);
           ASSERT_TRUE(gate.built);
           EXPECT_TRUE(gate.generated)
@@ -849,6 +850,7 @@ TEST(FormCantusChorale, LastQuarterStepToneStepsInAndOut) {
         req.character = choraleCharacter(minor);
         req.target_bars = bars;
         req.seed = seed;
+        req.tonic = test::shippedTonic(seed);
         const test::ProductGateResult gate = test::runProductGate(req);
         ASSERT_TRUE(gate.built);
         const HarmonicPlan& plan = gate.fixture.harmony;
@@ -1354,7 +1356,7 @@ TEST(FormCantusGoldberg, BKeyShipsInsideTheKeyboardWithoutMovedBars) {
         req.target_bars = bars;
         req.seed = seed;
         req.tonic = Key::B;
-        const test::ProductGateResult gate = test::runProductGate(req, Key::B);
+        const test::ProductGateResult gate = test::runProductGate(req);
         const std::string where = "minor=" + std::to_string(minor) +
                                   " seed=" + std::to_string(seed) + " bars=" + std::to_string(bars);
         ASSERT_TRUE(gate.placed) << where;

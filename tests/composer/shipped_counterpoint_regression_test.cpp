@@ -2308,7 +2308,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // The first variation's layout, figure phase and offset are drawn per seed, so the grid
     // samples other pieces: hidden 11 -> 18, battuta 9 -> 12, anti 8 -> 4, worst-cell hidden
     // 1 -> 2, successions 30693 -> 30595.
-    {FormType::GoldbergVariations, 0, 0, 18, 12, 4, 0, 2, 1, 1, 30595, {0, 0, 0, 0}},
+    // The row is composed in the key it ships in, not in C: hidden 18 -> 12,
+    // successions 30595 -> 30592.
+    {FormType::GoldbergVariations, 0, 0, 12, 12, 4, 0, 2, 1, 1, 30592, {0, 0, 0, 0}},
 }};
 
 TEST(ShippedCounterpointRatchet, PerfectMotionMatchesPinnedCountsPerForm) {

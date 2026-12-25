@@ -3657,9 +3657,10 @@ TEST(FormFugueTest, SeamReliefIsNotRefusedForAPassingFourthOverTheBass) {
     req.is_minor = entry.minor;
     req.target_bars = entry.bars;
     req.seed = entry.seed;
+    req.tonic = entry.tonic;
     SCOPED_TRACE(std::string(formTypeToString(entry.form)) + " " +
                  subjectCharacterToString(entry.character) + " seed " + std::to_string(entry.seed));
-    const test::ProductGateResult gate = test::runProductGate(req, entry.tonic);
+    const test::ProductGateResult gate = test::runProductGate(req);
     ASSERT_TRUE(gate.ships());
     const std::vector<NoteEvent>& notes = gate.composed.notes;
     const auto sounding = [&](VoiceId voice, Tick tick) {

@@ -9,11 +9,11 @@
 // yields is a form x character pair the director refuses as IncompatibleCharacter;
 // every other cell has to compose, and a sweep that meets a refusal fails.
 //
-// The output key is a placement axis only: the composer works in C, and the key
-// reaches the notes solely through compass placement, which moves single notes
-// by an octave where the transposed score would leave the instrument. Each cell
-// therefore carries the key its seed rotates to rather than multiplying the grid
-// by twelve.
+// The composer works in C, but the output key reaches the notes twice: the builders
+// that fit their lines to the instrument's compass read it, and compass placement
+// moves single notes by an octave where the transposed score would leave the
+// instrument. Each cell therefore composes in the key its seed rotates to, which
+// covers every key without multiplying the grid by twelve.
 
 #include <gtest/gtest.h>
 
@@ -81,10 +81,9 @@ struct ShippedSurface {
   std::uint32_t seed_count = 16;
 };
 
-/// One shipped request: what the composer receives, plus the key its output is placed in.
+/// One shipped request: what the composer receives; `request.tonic` is the output key.
 struct ShippedCell {
   ComposeRequest request;  ///< target_bars is always the resolved length, as the product passes.
-  Key tonic = Key::C;
 };
 
 /// @brief Output key a seed rotates to: the circle of fifths from C, so any twelve
@@ -131,7 +130,7 @@ inline std::vector<ShippedCell> shippedRequestCells(const ShippedSurface& surfac
             cell.request.is_minor = minor;
             cell.request.target_bars = bars;
             cell.request.seed = surface.first_seed + offset;
-            cell.tonic = shippedTonic(cell.request.seed);
+            cell.request.tonic = shippedTonic(cell.request.seed);
             cells.push_back(cell);
           }
         }
@@ -144,7 +143,7 @@ inline std::vector<ShippedCell> shippedRequestCells(const ShippedSurface& surfac
 /// @brief One-line name of a cell for failure traces.
 inline std::string cellName(const ShippedCell& cell) {
   return std::string(formTypeToString(cell.request.form)) + " " +
-         subjectCharacterToString(cell.request.character) + " " + keyToString(cell.tonic) +
+         subjectCharacterToString(cell.request.character) + " " + keyToString(cell.request.tonic) +
          (cell.request.is_minor ? " minor" : " major") + " bars " +
          std::to_string(cell.request.target_bars) + " seed " + std::to_string(cell.request.seed);
 }
@@ -153,7 +152,7 @@ inline std::string cellName(const ShippedCell& cell) {
 inline application::CompositionRequest compositionRequestFor(const ShippedCell& cell) {
   application::CompositionRequest request;
   request.form = cell.request.form;
-  request.key = {cell.tonic, cell.request.is_minor};
+  request.key = {cell.request.tonic, cell.request.is_minor};
   request.character = cell.request.character;
   request.target_bars = cell.request.target_bars;
   request.seed = cell.request.seed;
@@ -178,10 +177,10 @@ struct ProductGateResult {
 };
 
 /// @brief Compose, decorate and place a request exactly as the product does in
-///        `tonic`, then validate at FinalScore scope behind the counterpoint budget.
+///        `request.tonic`, then validate at FinalScore scope behind the counterpoint budget.
 /// @note Every stage runs even after an earlier one fails, so a caller can read
 ///       the arrays of a refused request; ships() is the product's verdict.
-inline ProductGateResult runProductGate(const ComposeRequest& request, Key tonic) {
+inline ProductGateResult runProductGate(const ComposeRequest& request) {
   ProductGateResult out;
   if (buildFormFixture(request, &out.fixture) != FormDirectorStatus::Ok)
     return out;
@@ -195,7 +194,7 @@ inline ProductGateResult runProductGate(const ComposeRequest& request, Key tonic
   OrnamentParams ornament;
   ornament.character = request.character;
   ornament.instrument = defaultInstrumentForForm(request.form);
-  ornament.tonic = tonic;
+  ornament.tonic = request.tonic;
   ornament.mode = request.is_minor ? detail::Mode::Minor : detail::Mode::Major;
   ornament.seed = request.seed;
   ornament.bpm = application::kDefaultBpm;
@@ -209,7 +208,7 @@ inline ProductGateResult runProductGate(const ComposeRequest& request, Key tonic
     return report;
   };
   const auto placement = placeInOutputCompass(
-      &out.shipped, out.fixture.material, out.fixture.harmony, tonic, ornament.instrument,
+      &out.shipped, out.fixture.material, out.fixture.harmony, request.tonic, ornament.instrument,
       out.fixture.harmony.ticksPerBar(),
       [&](const ComposeResult& placed) { return validate(placed).failures.empty(); });
   out.placed = placement.has_value();
@@ -217,16 +216,6 @@ inline ProductGateResult runProductGate(const ComposeRequest& request, Key tonic
     out.placement = *placement;
   out.failures = validate(out.shipped).failures;
   return out;
-}
-
-/// @brief runProductGate for a cell of the shipped surface.
-inline ProductGateResult runProductGate(const ShippedCell& cell) {
-  return runProductGate(cell.request, cell.tonic);
-}
-
-/// @brief runProductGate in the key the shipped surface assigns to the request's seed.
-inline ProductGateResult runProductGate(const ComposeRequest& request) {
-  return runProductGate(request, shippedTonic(request.seed));
 }
 
 /// @brief Judge every cell of `slice` by the product gate and hand each one that
@@ -239,7 +228,7 @@ std::size_t sweepShippedCells(const ShippedSurface& slice, Visit&& visit) {
   EXPECT_FALSE(cells.empty()) << "the slice holds no shipped request";
   std::size_t visited = 0;
   for (const ShippedCell& cell : cells) {
-    const ProductGateResult gate = runProductGate(cell);
+    const ProductGateResult gate = runProductGate(cell.request);
     if (!gate.ships()) {
       ADD_FAILURE() << cellName(cell) << " is a request the product refuses (built " << gate.built
                     << ", generated " << gate.generated << ", placed " << gate.placed

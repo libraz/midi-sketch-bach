@@ -150,6 +150,7 @@ ComposeRequest requestFor(const Case& c, SubjectCharacter character) {
   req.character = character;
   req.target_bars = c.target_bars;
   req.seed = c.seed;
+  req.tonic = test::shippedTonic(c.seed);
   return req;
 }
 
@@ -1578,7 +1579,7 @@ void expectShipsAtFullLength(FormType form, Key tonic) {
       for (std::uint32_t seed : {1u, 2u, 3u, 5u}) {
         ComposeRequest req = requestFor({form, seed, minor, 128}, character);
         req.tonic = tonic;
-        const test::ProductGateResult gate = test::runProductGate(req, tonic);
+        const test::ProductGateResult gate = test::runProductGate(req);
         EXPECT_TRUE(gate.ships()) << "form " << static_cast<int>(form) << " tonic " << tonic_pc
                                   << " minor " << minor << " character "
                                   << static_cast<int>(character) << " seed " << seed << " built "
@@ -2491,7 +2492,7 @@ TEST(GroundVariationPassacaglia, FreeCounterpointDropsSearchedVoiceDelayedResolu
     ASSERT_EQ(buildFormFixture(cell.request, &off_fx), FormDirectorStatus::Ok);
     ComposeRequest on_req = cell.request;
     on_req.enable_free_counterpoint = true;
-    const test::ProductGateResult gate = test::runProductGate(on_req, cell.tonic);
+    const test::ProductGateResult gate = test::runProductGate(on_req);
     ASSERT_TRUE(gate.built);
 
     std::vector<Tick> off_kept;

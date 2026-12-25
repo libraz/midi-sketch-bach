@@ -2139,6 +2139,7 @@ TEST(OrnamentPassTest, CadentialSixFourTrillLeavesTheFourthByStep) {
         request.is_minor = minor;
         request.character = SubjectCharacter::Severe;
         request.seed = seed;
+        request.tonic = test::shippedTonic(seed);
         const test::ProductGateResult gate = test::runProductGate(request);
         const std::string cell = std::to_string(static_cast<int>(form)) +
                                  (minor ? " minor" : " major") + " seed " + std::to_string(seed);

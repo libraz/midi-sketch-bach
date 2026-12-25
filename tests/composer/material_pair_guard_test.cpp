@@ -33,6 +33,7 @@ ComposeRequest request(FormType form, SubjectCharacter character, bool minor, st
   req.is_minor = minor;
   req.target_bars = bars;
   req.seed = seed;
+  req.tonic = test::shippedTonic(seed);
   return req;
 }
 
