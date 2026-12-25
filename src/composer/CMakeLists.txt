@@ -17,6 +17,7 @@ set(BACH_COMPOSER_SOURCES
   voice_intent.cpp
   candidate_search.cpp
   suspension_declaration.cpp
+  delayed_resolution.cpp
   free_counterpoint_search.cpp
   texture_helpers.cpp
   material_pair_guard.cpp

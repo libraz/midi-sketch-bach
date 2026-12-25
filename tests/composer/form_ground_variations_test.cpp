@@ -45,6 +45,7 @@
 #include "core/basic_types.h"
 #include "core/instrument_program.h"
 #include "core/pitch_utils.h"
+#include "declared_suspension_test_util.h"
 #include "product_gate_test_util.h"
 
 namespace bach::composer {
@@ -985,19 +986,16 @@ void expectBeatOnsetsConsonant(FormType form) {
   for (const Case& c : casesFor(form)) {
     const HarnessFixture fx = build(c.form, c.seed, c.is_minor, c.target_bars);
     const ComposeResult r = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+    const std::vector<SuspensionPattern> holding =
+        test::holdingSuspensions(fx.harmony, r.notes, fx.material.suspension_patterns);
     Tick end = 0;
     for (const auto& n : r.notes)
       end = std::max(end, n.start_tick + n.duration);
     for (Tick t = 0; t < end; t += kTicksPerBeat) {
-      const bool declared_suspension = std::any_of(
-          fx.material.suspension_patterns.begin(), fx.material.suspension_patterns.end(),
-          [&](const SuspensionPattern& pattern) { return pattern.suspension_tick == t; });
-      if (declared_suspension)
-        continue;  // the prepared accented dissonance is verified by Validator.
-      std::vector<int> sounding;
+      std::vector<NoteEvent> sounding;
       for (const auto& n : r.notes) {
         if (n.start_tick <= t && t < n.start_tick + n.duration)
-          sounding.push_back(static_cast<int>(n.pitch));
+          sounding.push_back(n);
       }
       for (std::size_t i = 0; i < sounding.size(); ++i) {
         for (std::size_t j = i + 1; j < sounding.size(); ++j) {
@@ -1010,13 +1008,20 @@ void expectBeatOnsetsConsonant(FormType form) {
           // dissonance its harmony is built on. Anything else stays absolute:
           // this is a bar-rate ground form, and outside its own harmony a
           // dissonant beat onset has no preparation to be judged by.
-          if (isChordTone(fx.harmony, t, sounding[i]) && isChordTone(fx.harmony, t, sounding[j])) {
+          const int first = static_cast<int>(sounding[i].pitch);
+          const int second = static_cast<int>(sounding[j].pitch);
+          if (isChordTone(fx.harmony, t, first) && isChordTone(fx.harmony, t, second)) {
             continue;
           }
-          EXPECT_TRUE(isConsonantIc(sounding[i] - sounding[j]))
+          // The prepared accented dissonance: only the suspended tone's own pairs.
+          if (test::isSuspendedTone(holding, sounding[i], t) ||
+              test::isSuspendedTone(holding, sounding[j], t)) {
+            continue;
+          }
+          EXPECT_TRUE(isConsonantIc(first - second))
               << "form " << static_cast<int>(form) << " seed " << c.seed << " minor " << c.is_minor
-              << " bars " << c.target_bars << " tick " << t << " pitches " << sounding[i] << "/"
-              << sounding[j];
+              << " bars " << c.target_bars << " tick " << t << " pitches " << first << "/"
+              << second;
         }
       }
     }
