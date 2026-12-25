@@ -55,6 +55,7 @@
 #include <cstdio>
 #include <map>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -1466,7 +1467,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // successions 51365 -> 51179.
     // Figuration takes delayed resolutions, one tone held over a strong beat:
     // hidden 20 -> 19, fourths 111 -> 110, successions 51179 -> 51273.
-    {FormType::Fugue, 0, 0, 19, 26, 0, 0, 2, 2, 0, 51273, {86, 14, 5, 5}},
+    // A line's last tone before a rest of two bars or less answers for its next onset too:
+    // hidden 19 -> 17, successions 51273 -> 51266.
+    {FormType::Fugue, 0, 0, 17, 26, 0, 0, 2, 2, 0, 51266, {86, 14, 5, 5}},
     // The fugue half is assembled by the same section builder as the bare fugue,
     // so every closure above holds here unchanged. The prelude half writes its
     // two voices through the same parallel-aware wave: its bass support tone is
@@ -2435,6 +2438,71 @@ TEST(ShippedCounterpointRatchet, PerfectMotionMatchesPinnedCountsPerForm) {
   EXPECT_EQ(composed_cells, test::kCompatiblePairCount * 2 * kSeedCount);
 }
 
+// Free tones a voice rests after for under two bars, reached from one tone it held, from the beat
+// before, dissonant over a bass that stays. `left` counts those that do not step down out of it.
+struct HeldDissonances {
+  std::size_t total = 0;
+  std::size_t left = 0;
+  std::string sites;
+
+  void add(const ComposeResult& result, const std::string& cell_name) {
+    const std::vector<NoteEvent>& notes = result.notes;
+    const auto pitch_at = [&](VoiceId voice, Tick tick) {
+      for (const NoteEvent& note : notes) {
+        if (note.voice == voice && note.start_tick <= tick &&
+            tick < note.start_tick + note.duration)
+          return static_cast<int>(note.pitch);
+      }
+      return -1;
+    };
+    for (std::size_t idx = 0; idx < notes.size(); ++idx) {
+      const NoteEvent& tail = notes[idx];
+      const VoiceIntent intent = result.provenance[idx].voice_intent;
+      if (tail.start_tick == 0 ||
+          (intent != VoiceIntent::FigurationCarrier && intent != VoiceIntent::FortspinnungSpan))
+        continue;
+      const Tick end = tail.start_tick + tail.duration;
+      Tick next = end + 2 * kTicksPerBar;
+      for (const NoteEvent& note : notes) {
+        if (note.voice == tail.voice && note.start_tick >= end)
+          next = std::min(next, note.start_tick);
+      }
+      if (next == end || next == end + 2 * kTicksPerBar)
+        continue;
+      const auto lowest_other = [&](Tick tick) {
+        int lowest = -1;
+        for (VoiceId other = 0; other < 3; ++other) {
+          const int pitch = other == tail.voice ? -1 : pitch_at(other, tick);
+          if (pitch >= 0 && (lowest < 0 || pitch < lowest))
+            lowest = pitch;
+        }
+        return lowest;
+      };
+      const Tick beat = (tail.start_tick - 1) / kTicksPerBeat * kTicksPerBeat;
+      const int upper = pitch_at(tail.voice, beat);
+      const int bass = lowest_other(beat);
+      bool held = bass >= 0 && upper > bass && lowest_other(tail.start_tick) == bass &&
+                  !rule_helpers::isConsonantAboveBass(static_cast<std::uint8_t>(upper),
+                                                      static_cast<std::uint8_t>(bass));
+      for (Tick tick = beat; held && tick < tail.start_tick; tick += kTicksPerBeat / 8)
+        held = pitch_at(tail.voice, tick) == upper;
+      if (!held)
+        continue;
+      ++total;
+      const int step = upper - static_cast<int>(tail.pitch);
+      if (step != 1 && step != 2) {
+        ++left;
+        sites += "\n" + cell_name + " tick " + std::to_string(tail.start_tick);
+      }
+    }
+  }
+
+  void print(FormType form, const char* lengths, std::uint32_t seeds) const {
+    std::printf("[tail-resolution] %-20s %s seeds=1-%u held=%zu left=%zu\n", formTypeToString(form),
+                lengths, seeds, total, left);
+  }
+};
+
 // --- Length axis -------------------------------------------------------------
 //
 // The sweep above composes every form at its natural length, and that one
@@ -2631,7 +2699,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // battuta 168 -> 166, fourths 916 -> 915, successions 505612 -> 502930.
     // Figuration takes delayed resolutions, one tone held over a strong beat:
     // hidden 138 -> 130, fourths held 723 -> 721, by leap 73 -> 75, successions 502930 -> 503299.
-    {FormType::Fugue, 0, 0, 130, 166, 0, 0, 4, 3, 0, 503299, {721, 79, 75, 40}},
+    // A line's last tone before a rest of two bars or less answers for its next onset too:
+    // hidden 130 -> 103, battuta 166 -> 158, successions 503299 -> 503287.
+    {FormType::Fugue, 0, 0, 103, 158, 0, 0, 4, 3, 0, 503287, {721, 79, 75, 40}},
     // The fugue half carries the same choices and the prelude half adds no true
     // parallel of its own at any length. Its hidden column is the one that rises
     // with the beat anchor's contrary tier reaching past the bar head, and the
@@ -2759,7 +2829,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // fourths 649 -> 647, successions 647348 -> 645748.
     // Figuration takes delayed resolutions, one tone held over a strong beat:
     // hidden 129 -> 124, battuta 116 -> 118, fourths 647 -> 641, successions 645748 -> 646159.
-    {FormType::PreludeAndFugue, 0, 0, 124, 118, 0, 0, 4, 3, 0, 646159, {472, 56, 87, 26}},
+    // A line's last tone before a rest of two bars or less answers for its next onset too:
+    // hidden 124 -> 121, battuta 118 -> 111, successions 646159 -> 646166.
+    {FormType::PreludeAndFugue, 0, 0, 121, 111, 0, 0, 4, 3, 0, 646166, {472, 56, 87, 26}},
 }};
 
 // Sweeps `entry`'s form at every shipped length and compares it against the row's pins.
@@ -2771,6 +2843,9 @@ void expectPinnedCountsAtEveryLength(const LengthCeiling& entry) {
   std::size_t worst_battuta = 0;
   std::size_t worst_anti = 0;
   BassFourthCounts bass_fourths;
+  // The forms whose tails before a rest answer for the dissonance they leave.
+  const bool reads_tails = entry.form == FormType::Fugue || entry.form == FormType::PreludeAndFugue;
+  HeldDissonances held;
   test::ShippedSurface slice;
   slice.forms = {entry.form};
   slice.lengths = test::LengthAxis::Shipped;
@@ -2789,7 +2864,14 @@ void expectPinnedCountsAtEveryLength(const LengthCeiling& entry) {
                                         gate.composed.notes};
         bass_fourths.add(
             countUnresolvedBassFourths(gate.shipped.notes, gate.shipped.provenance, &six_four));
+        if (reads_tails)
+          held.add(gate.composed, test::cellName(shipped_cell));
       });
+  if (reads_tails) {
+    held.print(entry.form, "every length", kSeedCount);
+    EXPECT_GT(held.total, 0u) << formTypeToString(entry.form);
+    EXPECT_EQ(held.left, 0u) << held.sites;
+  }
   std::printf(
       "[counterpoint/length] %-20s structural=%zu par5=%zu par8=%zu hidden=%zu "
       "battuta=%zu anti=%zu | worst-cell strict=%zu hidden=%zu battuta=%zu anti=%zu | "
@@ -2856,6 +2938,23 @@ constexpr std::array<LengthCeiling, 2> kSectionalLengthCeilings = {{
 TEST(ShippedCounterpointRatchet, SectionalFormsMatchPinnedCountsAtEveryLength) {
   for (const LengthCeiling& entry : kSectionalLengthCeilings)
     expectPinnedCountsAtEveryLength(entry);
+}
+
+// PIN: a line's last tone before a rest of under two bars resolves, by a step down, a dissonance
+// that sounds on a beat and is held up to it over a bass that stays. Read over every shipped fugue
+// of the natural length, sixteen seeds; `left` counts the tones that do not.
+TEST(ShippedCounterpointRatchet, LinesResolveADissonanceOverTheBassBeforeAShortRest) {
+  test::ShippedSurface slice;
+  slice.forms = {FormType::Fugue};
+  slice.lengths = test::LengthAxis::Natural;
+  HeldDissonances held;
+  test::sweepShippedCells(slice,
+                          [&](const test::ShippedCell& cell, const test::ProductGateResult& gate) {
+                            held.add(gate.composed, test::cellName(cell));
+                          });
+  held.print(FormType::Fugue, "natural length", slice.seed_count);
+  EXPECT_GT(held.total, 1u);
+  EXPECT_EQ(held.left, 1u) << held.sites;
 }
 
 }  // namespace

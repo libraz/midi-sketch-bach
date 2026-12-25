@@ -3798,7 +3798,7 @@ bool leavesBassFourth(const Sounding& sounding, VoiceId voice, int cand, Tick on
   return false;
 }
 
-/// @brief Re-aim the tone an accompaniment span hands over with.
+/// @brief Re-aim the tone an accompaniment span or an episode line hands over with.
 ///
 /// A span boundary is the one place in this form where two voices can both
 /// begin verbatim material on the same tick: an entry arrives in one voice
@@ -3822,7 +3822,14 @@ bool leavesBassFourth(const Sounding& sounding, VoiceId voice, int cand, Tick on
 /// order of preference the accompaniment's own anchor guard uses one layer down.
 /// Nor may it leave a fourth over the bass the displaced tone did not.
 ///
-/// @param asm_ctx Assembly whose figuration tails are re-aimed in place.
+/// A line that rests under two bars hands over to its next onset, which is still
+/// heard against the tone it left on. An episode line's last tone is read the same
+/// way. No later pass weighs those two, so their replacement may not approach on a
+/// worse perfect motion, nor spell an augmented step the displaced tone did not, nor
+/// leave unresolved a dissonance over the bass that the displaced tone resolved; an
+/// episode's, a long tone, takes no dissonance at all.
+///
+/// @param asm_ctx Assembly whose figuration and episode tails are re-aimed in place.
 /// @param section_start Tones starting before this tick are left as their builder wrote them.
 /// @param replaced Tones already moved after their span was built (the local-key
 ///        respelling), seeded into the read-back list below for the same reason
@@ -3859,24 +3866,27 @@ std::vector<PlacedTone> relieveFigurationSeams(FugueAssembly& asm_ctx, Tick sect
     return asm_ctx.theme_tones.soundingPitchInVoice(voice, tick);
   };
 
-  for (FigurationSection& section : asm_ctx.out->material.figuration_sections) {
-    if (section.notes.empty()) {
-      continue;
-    }
-    MaterialNote& tail = section.notes.back();
-    if (tail.start_tick < section_start) {
-      continue;
-    }
-    const VoiceId voice = section.voice;
+  // The voice's first sounding tick from `seam` on; `seam` itself unless it rests there.
+  const auto arrival_after = [&](VoiceId voice, Tick seam) {
+    constexpr Tick kAttackGrain = static_cast<Tick>(kTicksPerBeat) / 8;
+    const Tick limit = seam + 2 * static_cast<Tick>(kTicksPerBar);
+    Tick arrival = seam;
+    while (arrival < limit && sounding(voice, arrival) < 0)
+      arrival += kAttackGrain;
+    return arrival;
+  };
+
+  // Re-aims one tail tone; returns its pitch, the original one when it stays.
+  const auto relieve_tail = [&](const MaterialNote& tail, VoiceId voice, int own_prev,
+                                bool is_episode) {
     const Tick seam = tail.start_tick + tail.duration;
     const int original = static_cast<int>(tail.pitch);
-    const int own_next = sounding(voice, seam);
-    const int own_prev = section.notes.size() > 1
-                             ? static_cast<int>(section.notes[section.notes.size() - 2].pitch)
-                             : sounding(voice, tail.start_tick > 0 ? tail.start_tick - 1 : Tick{0});
+    const Tick arrival = arrival_after(voice, seam);
+    const int own_next = sounding(voice, arrival);
     if (own_next < 0) {
-      continue;  // the voice rests after the span: nothing hands over.
+      return original;  // the voice rests on: nothing hands over.
     }
+    const bool read_only_here = is_episode || arrival > seam;
 
     // How badly the handover reads, ranked rather than pooled, so a parallel
     // seam may still be relieved onto a lesser class while a lesser seam is
@@ -3885,15 +3895,68 @@ std::vector<PlacedTone> relieveFigurationSeams(FugueAssembly& asm_ctx, Tick sect
       int worst = kMotionRankClean;
       for (VoiceId other = 0; other < kFugueVoices; ++other) {
         if (other != voice)
-          worst = std::max(worst, perfectMotionRank(cand, own_next, sounding(other, seam - 1),
-                                                    sounding(other, seam)));
+          worst = std::max(worst, perfectMotionRank(cand, own_next, sounding(other, arrival - 1),
+                                                    sounding(other, arrival)));
       }
       return worst;
     };
     const int original_fault = seam_fault(original);
     if (original_fault == kMotionRankClean) {
-      continue;
+      return original;
     }
+    const auto approach_fault = [&](int cand) {
+      int worst = kMotionRankClean;
+      for (VoiceId other = 0; other < kFugueVoices; ++other) {
+        if (other != voice)
+          worst = std::max(worst,
+                           perfectMotionRank(own_prev, cand, sounding(other, tail.start_tick - 1),
+                                             sounding(other, tail.start_tick)));
+      }
+      return worst;
+    };
+    const auto augmented_steps = [&](int cand) {
+      const HarmonicPlan& plan = asm_ctx.out->harmony;
+      return (own_prev >= 0 && isAugmentedStep(own_prev, cand, plan, tail.start_tick) ? 1 : 0) +
+             (isAugmentedStep(cand, own_next, plan, arrival) ? 1 : 0);
+    };
+    const int original_approach = approach_fault(original);
+    const int original_augmented = augmented_steps(original);
+    // The beat before the tail, read with the tail in place: a dissonance the voice holds over the
+    // bass from there is resolved by a step down, and a fourth over the bass by any voice.
+    const Tick beat_before =
+        tail.start_tick == 0 ? 0 : (tail.start_tick - 1) / kTicksPerBeat * kTicksPerBeat;
+    const auto resolves_over_bass = [&](int cand) {
+      const auto lowest_other = [&](Tick tick) {
+        int lowest = -1;
+        for (VoiceId other = 0; other < kFugueVoices; ++other) {
+          const int pitch = other == voice ? -1 : sounding(other, tick);
+          if (pitch >= 0 && (lowest < 0 || pitch < lowest))
+            lowest = pitch;
+        }
+        return lowest;
+      };
+      const int bass = lowest_other(beat_before);
+      if (bass < 0 || own_prev <= bass || lowest_other(tail.start_tick) != bass)
+        return false;
+      constexpr Tick kHoldGrain = kTicksPerBeat / 8;
+      for (Tick tick = beat_before; tick < tail.start_tick; tick += kHoldGrain) {
+        if (sounding(voice, tick) != own_prev)
+          return false;
+      }
+      return !rule_helpers::isConsonantAboveBass(static_cast<std::uint8_t>(own_prev),
+                                                 static_cast<std::uint8_t>(bass)) &&
+             (own_prev - cand == 1 || own_prev - cand == 2);
+    };
+    const auto leaves_fourth_before = [&](int cand) {
+      const auto pitch_with = [&](VoiceId line, Tick tick) {
+        return line == voice && tick >= tail.start_tick && tick < seam ? cand
+                                                                       : sounding(line, tick);
+      };
+      return leavesBassFourth(pitch_with, voice, sounding(voice, beat_before), beat_before,
+                              beat_before + 1);
+    };
+    const bool original_resolves = resolves_over_bass(original);
+    const bool original_left_fourth = leaves_fourth_before(original);
 
     bool original_consonant = true;
     for (VoiceId other = 0; other < kFugueVoices; ++other) {
@@ -3913,7 +3976,7 @@ std::vector<PlacedTone> relieveFigurationSeams(FugueAssembly& asm_ctx, Tick sect
     const KeyContext seam_key = localKeyAt(asm_ctx.out->harmony, tail.start_tick);
     const bool original_bass_fourth =
         leavesBassFourth(sounding, voice, original, tail.start_tick, seam);
-    auto admissible = [&](int cand, bool allow_dissonance) {
+    auto admissible = [&](int cand, bool allow_dissonance, int worst_fault) {
       if (cand < kBandLo[voice] || cand > kBandHi[voice] || !inKey(cand, seam_key))
         return false;
       if (anchors_harmony && !anchors_bar_harmony(tail.start_tick, cand))
@@ -3932,30 +3995,80 @@ std::vector<PlacedTone> relieveFigurationSeams(FugueAssembly& asm_ctx, Tick sect
         if (formsStrictPerfectParallel(own_prev, cand, sounding(other, tail.start_tick - 1),
                                        at_tail))
           return false;
+        // An episode line ends on a long tone the other voices move under.
+        for (Tick beat = tail.start_tick + kTicksPerBeat; read_only_here && beat < seam;
+             beat += kTicksPerBeat) {
+          const int at_beat = sounding(other, beat);
+          if (at_beat >= 0 && isConsonantPair(original, at_beat) && !isConsonantPair(cand, at_beat))
+            return false;
+        }
       }
-      if (seam_fault(cand) >= original_fault)
+      if (seam_fault(cand) > worst_fault)
+        return false;
+      if (read_only_here &&
+          (approach_fault(cand) > original_approach || augmented_steps(cand) > original_augmented ||
+           (original_resolves && !resolves_over_bass(cand)) ||
+           (!original_left_fourth && leaves_fourth_before(cand))))
         return false;
       return original_bass_fourth ||
              !leavesBassFourth(sounding, voice, cand, tail.start_tick, seam);
     };
 
     const int reach = std::max(entry_ceiling, exit_ceiling);
-    bool placed = false;
+    // The tones no later pass reads take the cleanest handover first, then the nearest.
+    const int first_fault = read_only_here ? kMotionRankClean : original_fault - 1;
     for (const bool allow_dissonance : {false, true}) {
-      if (allow_dissonance && (placed || !original_consonant))
+      if (allow_dissonance && (is_episode || !original_consonant))
         break;
-      for (int dist = 1; dist <= reach && !placed; ++dist) {
-        for (const int sgn : {-1, 1}) {
-          const int cand = original + sgn * dist;
-          if (admissible(cand, allow_dissonance)) {
-            tail.pitch = static_cast<std::uint8_t>(cand);
-            replaced.push_back({tail.start_tick, tail.duration, voice, cand});
-            placed = true;
-            break;
+      for (int worst_fault = first_fault; worst_fault < original_fault; ++worst_fault) {
+        for (int dist = 1; dist <= reach; ++dist) {
+          for (const int sgn : {-1, 1}) {
+            const int cand = original + sgn * dist;
+            if (admissible(cand, allow_dissonance, worst_fault)) {
+              replaced.push_back({tail.start_tick, tail.duration, voice, cand});
+              return cand;
+            }
           }
         }
       }
     }
+    return original;
+  };
+
+  const auto tone_before = [&](VoiceId voice, Tick tick) {
+    return sounding(voice, tick > 0 ? tick - 1 : Tick{0});
+  };
+  Material& material = asm_ctx.out->material;
+  for (FigurationSection& section : material.figuration_sections) {
+    if (section.notes.empty() || section.notes.back().start_tick < section_start) {
+      continue;
+    }
+    MaterialNote& tail = section.notes.back();
+    const int own_prev = section.notes.size() > 1
+                             ? static_cast<int>(section.notes[section.notes.size() - 2].pitch)
+                             : tone_before(section.voice, tail.start_tick);
+    tail.pitch = static_cast<std::uint8_t>(
+        relieve_tail(tail, section.voice, own_prev, /*is_episode=*/false));
+  }
+  for (SequenceTemplate& tmpl : material.sequence_templates) {
+    const Tick stride_end = tmpl.target_start_tick + tmpl.step_length_ticks;
+    const bool runs_on =
+        std::any_of(material.sequence_templates.begin(), material.sequence_templates.end(),
+                    [&](const SequenceTemplate& next) {
+                      return next.voice == tmpl.voice && next.target_start_tick == stride_end;
+                    });
+    if (tmpl.seed_pitches.empty() || runs_on) {
+      continue;
+    }
+    MaterialNote tail;
+    tail.duration = tmpl.seed_durations.back();
+    tail.start_tick = stride_end - tail.duration;
+    tail.pitch = tmpl.seed_pitches.back();
+    if (tail.start_tick < section_start) {
+      continue;
+    }
+    tmpl.seed_pitches.back() = static_cast<std::uint8_t>(relieve_tail(
+        tail, tmpl.voice, tone_before(tmpl.voice, tail.start_tick), /*is_episode=*/true));
   }
   return replaced;
 }

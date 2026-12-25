@@ -4212,6 +4212,45 @@ TEST(FormFugueChainTest, APieceHostsAsManyChainsAsItsRateGives) {
   }
 }
 
+// The top voice rests a bar between an episode and its re-entry. The re-entry is a designed
+// statement and so may be the one below it, so the episode's last tone is the one that can
+// keep the pair from arriving on the octave it left.
+TEST(FormFugueTest, EpisodeEndTakesNoParallelIntoTheReentryAfterARest) {
+  int read = 0;
+  for (SubjectCharacter character : {SubjectCharacter::Severe, SubjectCharacter::Noble}) {
+    for (std::uint16_t bars : {72, 96}) {
+      const HarnessFixture fx =
+          buildChainFixture(FormType::PreludeAndFugue, character, /*is_minor=*/true, /*seed=*/12,
+                            DurationScale::Medium, bars);
+      const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+      const std::string where = "character " + std::to_string(static_cast<int>(character)) +
+                                " bars " + std::to_string(bars);
+      EXPECT_TRUE(result.validation.failures.empty()) << where;
+      const auto pitch_at = [&](VoiceId voice, Tick tick) {
+        for (const NoteEvent& note : result.notes) {
+          if (note.voice == voice && note.start_tick <= tick &&
+              tick < note.start_tick + note.duration)
+            return static_cast<int>(note.pitch);
+        }
+        return -1;
+      };
+      for (const Span& span : episodeSpans(fx)) {
+        const int last = pitch_at(0, span.end_tick - 1);
+        const Tick entry = span.end_tick + kBar;
+        if (pitch_at(0, span.end_tick) >= 0 || pitch_at(0, entry) < 0)
+          continue;
+        ++read;
+        for (VoiceId other = 1; other < 3; ++other) {
+          EXPECT_FALSE(formsStrictPerfectParallel(
+              last, pitch_at(0, entry), pitch_at(other, entry - 1), pitch_at(other, entry)))
+              << where << " voice " << static_cast<int>(other) << " tick " << entry;
+        }
+      }
+    }
+  }
+  EXPECT_GE(read, 4) << "the pieces no longer rest before a re-entry";
+}
+
 // An episode outside the drawn set keeps every full stride's sixteen-note model and declares
 // nothing, so a piece of rate 0 has no chain; a hosting one rewrites a single stride at most.
 TEST(FormFugueChainTest, OnlyHostingEpisodesRewriteAStride) {
