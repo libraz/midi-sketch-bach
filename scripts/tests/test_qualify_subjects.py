@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -25,9 +27,27 @@ inline constexpr std::array<std::array<Tick, 16>, 5> kFugueCompleteSubjectRhythm
 }};
 """
 
-MINOR_FIXTURE = """\
-inline constexpr std::array<std::array<std::uint8_t, 16>, 5> kSubjectsMinor = {{
+CATALOG_FIXTURE = """\
+inline constexpr std::array<std::array<std::uint8_t, 16>, 3> kSubjectCatalogMajor = {{
+    {72, 74, 76, 77},
+    {76, 74, 72, 74},
+    {79, 77, 76, 77},
+}};
+inline constexpr std::array<std::array<Tick, 16>, 3> kSubjectCatalogMajorRhythms = {{
+    {480, 240, 240, 480},
+    {240, 240, 480, 960},
+    {480, 480, 480, 480},
+}};
+inline constexpr std::array<std::uint8_t, 2> kSubjectClassSevereMajor = {
+    0, 2};
+
+inline constexpr std::array<std::array<std::uint8_t, 16>, 2> kSubjectCatalogMinor = {{
     {72, 74, 75, 77},
+    {75, 74, 72, 74},
+}};
+inline constexpr std::array<std::array<Tick, 16>, 2> kSubjectCatalogMinorRhythms = {{
+    {480, 240, 240, 480},
+    {240, 240, 480, 960},
 }};
 """
 
@@ -59,22 +79,73 @@ class ArrayPatchTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             qualify.replace_array_rows(FIGURATION_FIXTURE, "kNotThere", [[1]])
 
-    def test_patched_sources_major_touches_figuration_only(self) -> None:
-        figuration, minor = qualify.patched_sources(
-            FIGURATION_FIXTURE, MINOR_FIXTURE, "major", [60] * 4, [480] * 4
-        )
-        self.assertIn("{60, 60, 60, 60},", figuration)
-        self.assertEqual(figuration.count("{60, 60, 60, 60},"), qualify.CATALOG_SLOTS)
-        self.assertEqual(minor, MINOR_FIXTURE)
-        self.assertEqual(figuration.count("{480, 480, 480, 480},"), qualify.CATALOG_SLOTS)
+    def test_patched_catalog_fills_every_row_of_one_mode(self) -> None:
+        for mode, rows, other in (("major", 3, "Minor"), ("minor", 2, "Major")):
+            with self.subTest(mode=mode):
+                patched = qualify.patched_catalog(CATALOG_FIXTURE, mode, [60] * 4, [120] * 4)
+                self.assertEqual(patched.count("{60, 60, 60, 60},"), rows)
+                self.assertEqual(patched.count("{120, 120, 120, 120},"), rows)
+                self.assertIn("0, 2};", patched)
+                # The other mode's two tables are untouched.
+                start = CATALOG_FIXTURE.index(f"kSubjectCatalog{other} ")
+                end = CATALOG_FIXTURE.index("}};", CATALOG_FIXTURE.index("}};", start) + 1)
+                self.assertIn(CATALOG_FIXTURE[start:end], patched)
 
-    def test_patched_sources_minor_touches_minor_and_rhythm(self) -> None:
-        figuration, minor = qualify.patched_sources(
-            FIGURATION_FIXTURE, MINOR_FIXTURE, "minor", [70] * 4, [240] * 4
+    def test_patched_catalog_leaves_no_shipped_subject_reachable(self) -> None:
+        # The table the builders include, not a copy of it.
+        composer = SCRIPTS_DIR.parent / "src" / "composer"
+        self.assertIn(
+            '#include "composer/tables/subject_catalog.inc"',
+            (composer / "subject_catalog.h").read_text(encoding="utf-8"),
         )
-        self.assertIn("kFugueCompleteSubjects = {{\n    // comment row", figuration)
-        self.assertEqual(minor.count("{70, 70, 70, 70},"), qualify.CATALOG_SLOTS)
-        self.assertEqual(figuration.count("{240, 240, 240, 240},"), qualify.CATALOG_SLOTS)
+        shipped = (composer / "tables" / "subject_catalog.inc").read_text(encoding="utf-8")
+        for mode, name in qualify.CATALOG_ARRAYS.items():
+            patched = qualify.patched_catalog(shipped, mode, [60] * 16, [480] * 16)
+            for array, value in ((name, "60"), (f"{name}Rhythms", "480")):
+                body = patched.split(f" {array} = {{{{\n")[1].split("}};")[0]
+                row = "    {" + ", ".join([value] * 16) + "},"
+                self.assertEqual(set(body.splitlines()), {row})
+
+    def test_patched_catalog_without_the_table_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            qualify.patched_catalog(FIGURATION_FIXTURE, "major", [60] * 4, [480] * 4)
+
+
+class StatesSubjectTest(unittest.TestCase):
+    PITCHES = [72, 74, 76, 77]
+    RHYTHM = [480, 240, 240, 960]
+
+    def _notes(self, shift: int = 0, start: int = 1920, voice: int = 1) -> list[dict]:
+        onsets = [0, 480, 720, 960]
+        return [
+            {"voice": voice, "start_tick": start + onset, "pitch": pitch + shift}
+            for onset, pitch in zip(onsets, self.PITCHES)
+        ]
+
+    def _states(self, notes: list[dict]) -> bool:
+        return qualify.states_subject(notes, self.PITCHES, self.RHYTHM)
+
+    def test_found_at_any_octave_among_other_notes(self) -> None:
+        other = [{"voice": 0, "start_tick": 1920, "pitch": 84}]
+        self.assertTrue(self._states(other + self._notes(shift=-12)))
+
+    def test_not_found_when_altered(self) -> None:
+        wrong_pitch = self._notes()
+        wrong_pitch[2]["pitch"] -= 1
+        wrong_rhythm = self._notes()
+        wrong_rhythm[2]["start_tick"] += 120
+        split_voices = self._notes()
+        split_voices[3]["voice"] = 2
+        for notes in (
+            wrong_pitch,
+            wrong_rhythm,
+            split_voices,
+            self._notes(shift=-5),
+            self._notes(start=2400),
+            self._notes()[:3],
+            [],
+        ):
+            self.assertFalse(self._states(notes))
 
 
 class FakeCase:
@@ -95,7 +166,7 @@ class FakeCase:
 class QualifyCandidateTest(unittest.TestCase):
     def _runner(self, fail_form: str | None = None):
         def runner(cli, form, seed, work_dir, target_bars, index_js=None, key=None):
-            axes = {"generated": True, "model_score": form != fail_form}
+            axes = {"generated": True, "compass": form != fail_form}
             return FakeCase(form, seed, axes=axes)
 
         return runner
@@ -124,19 +195,19 @@ class QualifyCandidateTest(unittest.TestCase):
         )
         self.assertFalse(result["qualified"])
         self.assertEqual(len(result["cases"]), 1)
-        self.assertIn("axis:model_score", result["cases"][0]["failures"])
+        self.assertIn("axis:compass", result["cases"][0]["failures"])
 
     def test_baseline_exemption_suppresses_known_failure(self) -> None:
         baseline = {
             "major": {
                 "cases": [
-                    {"form": "fugue", "seed": 1, "failures": ["axis:model_score"]},
+                    {"form": "fugue", "seed": 1, "failures": ["axis:compass"]},
                     {"form": "fugue", "seed": 2, "failures": []},
                 ]
             }
         }
         exempt = qualify.baseline_exemptions(baseline, "major")
-        self.assertEqual(exempt, {("fugue", 1, "model_score")})
+        self.assertEqual(exempt, {("fugue", 1, "compass")})
         result = qualify.qualify_candidate(
             Path("cli"),
             Path("idx"),
@@ -151,7 +222,7 @@ class QualifyCandidateTest(unittest.TestCase):
         self.assertTrue(result["qualified"])
 
     def test_exemption_is_seed_specific(self) -> None:
-        exempt = {("fugue", 1, "model_score")}
+        exempt = {("fugue", 1, "compass")}
         result = qualify.qualify_candidate(
             Path("cli"),
             Path("idx"),
@@ -164,72 +235,57 @@ class QualifyCandidateTest(unittest.TestCase):
         )
         self.assertFalse(result["qualified"])  # seed 2 is not exempted.
 
-    def test_v1_floor_miss_forgiven_within_baseline_tolerance(self) -> None:
+    def _judge(self, case, **kwargs) -> dict:
         def runner(cli, form, seed, work_dir, target_bars, index_js=None, key=None):
-            case = FakeCase(form, seed, axes={"generated": True, "model_score": False})
-            case.model_score = 0.798
             return case
 
-        baseline_scores = {("fugue", 1): 0.806}  # 0.798 >= 0.806 - 0.01
-        result = qualify.qualify_candidate(
+        return qualify.qualify_candidate(
             Path("cli"),
             Path("idx"),
-            Path("/tmp"),
+            kwargs.pop("work_dir", Path("/tmp")),
             "major",
             [1],
             forms=("fugue",),
-            baseline_scores=baseline_scores,
             case_runner=runner,
+            **kwargs,
         )
+
+    def test_v1_floor_is_recorded_not_judged(self) -> None:
+        case = FakeCase("fugue", 1, axes={"generated": True, "model_score": False})
+        case.model_score = 0.5
+        result = self._judge(case)
         self.assertTrue(result["qualified"])
+        self.assertEqual(result["cases"][0]["model_score"], 0.5)
 
-    def test_v1_regression_beyond_tolerance_fails(self) -> None:
-        def runner(cli, form, seed, work_dir, target_bars, index_js=None, key=None):
-            case = FakeCase(form, seed, axes={"generated": True, "model_score": False})
-            case.model_score = 0.78
-            return case
+    def test_v2_floors_are_judged(self) -> None:
+        for axis in ("model_score_v2", "model_score_v2_length_invariant"):
+            with self.subTest(axis=axis):
+                result = self._judge(FakeCase("fugue", 1, axes={"generated": True, axis: False}))
+                self.assertFalse(result["qualified"])
 
-        baseline_scores = {("fugue", 1): 0.806}
-        result = qualify.qualify_candidate(
-            Path("cli"),
-            Path("idx"),
-            Path("/tmp"),
-            "major",
-            [1],
-            forms=("fugue",),
-            baseline_scores=baseline_scores,
-            case_runner=runner,
-        )
-        self.assertFalse(result["qualified"])
+    def test_unscored_case_raises(self) -> None:
+        for field in ("model_score_v2", "model_score_v2_length_invariant"):
+            with self.subTest(field=field):
+                case = FakeCase("fugue", 1)
+                setattr(case, field, -1.0)
+                with self.assertRaises(RuntimeError):
+                    self._judge(case)
 
-    def test_v2_floor_miss_is_never_forgiven_by_tolerance(self) -> None:
-        def runner(cli, form, seed, work_dir, target_bars, index_js=None, key=None):
-            return FakeCase(form, seed, axes={"generated": True, "model_score_v2": False})
-
-        baseline_scores = {("fugue", 1): 0.5}
-        result = qualify.qualify_candidate(
-            Path("cli"),
-            Path("idx"),
-            Path("/tmp"),
-            "major",
-            [1],
-            forms=("fugue",),
-            baseline_scores=baseline_scores,
-            case_runner=runner,
-        )
-        self.assertFalse(result["qualified"])
-
-    def test_baseline_v1_scores_extraction(self) -> None:
-        baseline = {
-            "minor": {
-                "cases": [
-                    {"form": "fugue", "seed": 1, "model_score": 0.83, "failures": []},
-                    {"form": "fugue", "seed": 2, "failures": ["generation failed: x"]},
-                ]
-            }
-        }
-        scores = qualify.baseline_v1_scores(baseline, "minor")
-        self.assertEqual(scores, {("fugue", 1): 0.83})
+    def test_output_must_state_the_candidate(self) -> None:
+        subject = ([72, 74], [480, 480])
+        notes = [
+            {"voice": 0, "start_tick": 0, "pitch": 72},
+            {"voice": 0, "start_tick": 480, "pitch": 74},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "fugue_1.generated.json"
+            output.write_text(json.dumps({"notes": notes}), encoding="utf-8")
+            kwargs = {"work_dir": Path(tmp), "subject": subject}
+            self.assertTrue(self._judge(FakeCase("fugue", 1), **kwargs)["qualified"])
+            notes[1]["pitch"] = 76
+            output.write_text(json.dumps({"notes": notes}), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                self._judge(FakeCase("fugue", 1), **kwargs)
 
     def test_minor_mode_passes_c_minor_key(self) -> None:
         seen_keys = []

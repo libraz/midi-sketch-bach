@@ -3,11 +3,12 @@
 
 A candidate that scores well in isolation may still fail in context, so the
 qualification gate is the real product path: every candidate is written into
-all five subject slots of a throwaway git worktree (so each seed picks the
-candidate regardless of character), ``bach_cli`` is rebuilt incrementally,
-and the fugue-family forms are generated and judged with the exact texture
-gate semantics (per-form thresholds, all default axes; strict v2 floors with
-a bounded v1 tolerance against the shipped subjects' same-combo score).
+every row of its mode's subject catalog in a throwaway git worktree (so each
+seed picks the candidate regardless of character), ``bach_cli`` is rebuilt
+incrementally, and the fugue-family forms are generated and judged with the
+texture gate semantics (per-form thresholds, all default axes except the v1
+model floor, which is recorded but not judged). A build whose output does not
+state the candidate stops the run instead of producing a verdict.
 
 The worktree edit is local and temporary; the checked-in catalogs stay
 frozen. Results stream into a resumable JSONL so an interrupted batch
@@ -70,11 +71,18 @@ CHARACTER_CLASS_RULES = (
     ),
 )
 
-SUBJECT_ARRAY = "kFugueCompleteSubjects"
 RHYTHM_ARRAY = "kFugueCompleteSubjectRhythms"
-MINOR_ARRAY = "kSubjectsMinor"
+# The pitch table the builders read, per mode; its rhythm rows share the name
+# with a "Rhythms" suffix.
+CATALOG_ARRAYS = {"major": "kSubjectCatalogMajor", "minor": "kSubjectCatalogMinor"}
 CATALOG_SLOTS = 5
 TICKS_PER_BEAT = 480
+TICKS_PER_BAR = 4 * TICKS_PER_BEAT
+
+# The v1 score weighs pitch classes by absolute name, which ranks C minor below
+# C major for the same writing. Read from the tonic instead, it rejects most of
+# Bach's own fugues and no candidate, so it is recorded and never judged.
+UNJUDGED_AXES = frozenset({"model_score"})
 
 
 def candidate_key(mode: str, pitches: list[int]) -> str:
@@ -136,58 +144,58 @@ def parse_rhythm_rows(figuration_text: str) -> list[list[int]]:
     return rows
 
 
-def patched_sources(
-    pristine_figuration: str,
-    pristine_minor: str,
-    mode: str,
-    pitches: list[int],
-    rhythm: list[int],
-) -> tuple[str, str]:
-    """Render figuration.h / minor_material.h with the candidate in all slots."""
-    rhythm_rows = [list(rhythm)] * CATALOG_SLOTS
-    figuration = replace_array_rows(pristine_figuration, RHYTHM_ARRAY, rhythm_rows)
-    minor = pristine_minor
-    pitch_rows = [list(pitches)] * CATALOG_SLOTS
-    if mode == "major":
-        figuration = replace_array_rows(figuration, SUBJECT_ARRAY, pitch_rows)
-    else:
-        minor = replace_array_rows(minor, MINOR_ARRAY, pitch_rows)
-    return figuration, minor
+def patched_catalog(
+    pristine: str, mode: str, pitches: list[int], rhythm: list[int]
+) -> str:
+    """Render subject_catalog.inc with the candidate in every row of `mode`.
+
+    Row counts are kept, so the per-character class indices stay valid and
+    every one of them resolves to the candidate.
+    """
+    name = CATALOG_ARRAYS[mode]
+    declared = re.search(r",\s*(\d+)>\s+" + re.escape(name) + r"\s*=", pristine)
+    if not declared:
+        raise ValueError(f"array {name} not found")
+    count = int(declared.group(1))
+    patched = replace_array_rows(pristine, name, [list(pitches)] * count)
+    return replace_array_rows(patched, f"{name}Rhythms", [list(rhythm)] * count)
 
 
-# Bounded regression allowed on the v1 axis relative to the shipped subjects
-# at the same form x seed. v1 is cross-entropy (linear in the generated
-# distribution), so a corpus-shaped leap vocabulary systematically pays a few
-# hundredths there while the KL axes improve; the qualification keeps v1 as a
-# floor-only axis (the same split the pool ranking uses) and lets the strict
-# v2 / length-invariant ratchets carry the quality bar.
-V1_TOLERANCE = 0.01
+def states_subject(notes: list[dict], pitches: list[int], rhythm: list[int]) -> bool:
+    """Whether one voice sounds the whole subject from a bar line, at any octave."""
+    onsets = [sum(rhythm[:index]) for index in range(len(rhythm))]
+    sounding = {(note["voice"], note["start_tick"], note["pitch"]) for note in notes}
+    for voice, start, pitch in sounding:
+        shift = pitch - pitches[0]
+        if start % TICKS_PER_BAR or shift % 12:
+            continue
+        if all(
+            (voice, start + onset, step + shift) in sounding
+            for onset, step in zip(onsets, pitches)
+        ):
+            return True
+    return False
 
 
-def evaluate_case(case, exempt: set, baseline_scores: dict | None = None) -> dict:
+def evaluate_case(case, exempt: set) -> dict:
     """Judge one form x seed gate case.
 
     The leading-tone / cadence material is guaranteed structurally (the
     synthesizer fixes the 71,72 tail and the catalog invariant test asserts
     it), so the criteria are the texture-gate axes only. `exempt` holds
-    (form, seed, axis) triples the unpatched baseline build already fails
-    (known calibration artifacts, e.g. minor-key v1 floors): a candidate is
-    only blamed for axes the shipped subjects pass. A v1 (model_score) floor
-    miss is additionally forgiven when the candidate stays within
-    V1_TOLERANCE of the baseline's v1 at the same form x seed.
+    (form, seed, axis) triples the unpatched baseline build already fails: a
+    candidate is only blamed for axes the shipped subjects pass.
     """
     failures: list[str] = []
     if not case.generated:
         failures.append(f"generation failed: {case.error or 'unknown'}")
         return {"form": case.form, "seed": case.seed, "failures": failures}
-    scores = baseline_scores or {}
+    # An unscored case passes every model floor, so it must not become a verdict.
+    if case.model_score_v2 < 0.0 or case.model_score_v2_length_invariant < 0.0:
+        raise RuntimeError(f"{case.form} seed {case.seed} was not scored")
     for axis, passed in case.axis_results().items():
-        if passed or (case.form, case.seed, axis) in exempt:
+        if passed or axis in UNJUDGED_AXES or (case.form, case.seed, axis) in exempt:
             continue
-        if axis == "model_score":
-            reference = scores.get((case.form, case.seed))
-            if reference is not None and case.model_score >= reference - V1_TOLERANCE:
-                continue
         failures.append(f"axis:{axis}")
     return {
         "form": case.form,
@@ -209,10 +217,14 @@ def qualify_candidate(
     fail_fast: bool = True,
     forms: tuple = FUGUE_FORMS,
     exempt: set | None = None,
-    baseline_scores: dict | None = None,
+    subject: tuple[list[int], list[int]] | None = None,
     case_runner=None,
 ) -> dict:
-    """Run the gate criteria over all fugue-family forms for one build."""
+    """Run the gate criteria over all fugue-family forms for one build.
+
+    @param subject Candidate (pitches, rhythm) every generated piece must state;
+        None for the unpatched baseline build.
+    """
     runner = case_runner if case_runner is not None else texture_gate.run_case
     key = MODE_KEYS[mode]
     exempt_set = exempt if exempt is not None else set()
@@ -221,7 +233,12 @@ def qualify_candidate(
     for form in forms:
         for seed in seeds:
             case = runner(cli, form, seed, work_dir, None, index_js=index_js, key=key)
-            verdict = evaluate_case(case, exempt_set, baseline_scores)
+            if subject is not None and case.generated:
+                output = work_dir / f"{form}_{seed}.generated.json"
+                notes = json.loads(output.read_text(encoding="utf-8"))["notes"]
+                if not states_subject(notes, *subject):
+                    raise RuntimeError(f"{output} does not state the candidate subject")
+            verdict = evaluate_case(case, exempt_set)
             cases.append(verdict)
             if verdict["failures"]:
                 qualified = False
@@ -237,16 +254,6 @@ def baseline_exemptions(baseline: dict, mode: str) -> set:
         for failure in case.get("failures", []):
             if failure.startswith("axis:"):
                 out.add((case["form"], case["seed"], failure[len("axis:"):]))
-    return out
-
-
-def baseline_v1_scores(baseline: dict, mode: str) -> dict:
-    """(form, seed) -> baseline v1 model score for the V1_TOLERANCE rule."""
-    out: dict = {}
-    for case in baseline.get(mode, {}).get("cases", []):
-        score = case.get("model_score")
-        if isinstance(score, (int, float)):
-            out[(case["form"], case["seed"])] = float(score)
     return out
 
 
@@ -538,10 +545,8 @@ def run(args) -> int:
 
     seeds = list(range(1, args.seeds + 1))
     setup_worktree(args.worktree)
-    wt_figuration = args.worktree / "src" / "composer" / "figuration.h"
-    wt_minor = args.worktree / "src" / "composer" / "minor_material.h"
-    pristine_figuration = wt_figuration.read_text(encoding="utf-8")
-    pristine_minor = wt_minor.read_text(encoding="utf-8")
+    wt_catalog = args.worktree / "src" / "composer" / "tables" / "subject_catalog.inc"
+    pristine_catalog = wt_catalog.read_text(encoding="utf-8")
     work_dir = args.worktree / "qualify_runs"
     work_dir.mkdir(exist_ok=True)
 
@@ -587,7 +592,6 @@ def run(args) -> int:
         passed = 0
         for mode in args.modes:
             exempt = baseline_exemptions(baseline, mode)
-            v1_scores = baseline_v1_scores(baseline, mode)
             candidates = pool["modes"][mode]["candidates"]
             if args.limit:
                 candidates = candidates[: args.limit]
@@ -595,15 +599,10 @@ def run(args) -> int:
                 key = candidate_key(mode, candidate["pitches"])
                 if key in results:
                     continue
-                figuration, minor = patched_sources(
-                    pristine_figuration,
-                    pristine_minor,
-                    mode,
-                    candidate["pitches"],
-                    candidate["rhythm_ticks"],
+                subject = (candidate["pitches"], candidate["rhythm_ticks"])
+                wt_catalog.write_text(
+                    patched_catalog(pristine_catalog, mode, *subject), encoding="utf-8"
                 )
-                wt_figuration.write_text(figuration, encoding="utf-8")
-                wt_minor.write_text(minor, encoding="utf-8")
                 cli = build_cli(args.worktree, args.jobs)
                 result = qualify_candidate(
                     cli,
@@ -613,7 +612,7 @@ def run(args) -> int:
                     seeds,
                     fail_fast=not args.no_fail_fast,
                     exempt=exempt,
-                    baseline_scores=v1_scores,
+                    subject=subject,
                 )
                 row = {
                     "key": key,
@@ -629,8 +628,7 @@ def run(args) -> int:
                 state = "PASS" if result["qualified"] else "fail"
                 print(f"[{judged}] {mode} {key} {state}", flush=True)
     finally:
-        wt_figuration.write_text(pristine_figuration, encoding="utf-8")
-        wt_minor.write_text(pristine_minor, encoding="utf-8")
+        wt_catalog.write_text(pristine_catalog, encoding="utf-8")
         if not args.keep_worktree:
             remove_worktree(args.worktree)
 
