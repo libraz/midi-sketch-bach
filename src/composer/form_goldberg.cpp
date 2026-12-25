@@ -427,7 +427,7 @@ int goldbergFigurationStart(int register_base, int offset, const BarChord& chord
 
 // A ninth over this start stays under every keyed keyboard top, so the step-down
 // below never needs to reach it.
-constexpr int kFigurationStartFloor = 60;
+[[maybe_unused]] constexpr int kFigurationStartFloor = 60;
 
 // Lay one figuration bar from `start`. Figure 0 is the one every bar falls back
 // on, so while a laid tone rises past `keyboard_top` its start steps down one chord
