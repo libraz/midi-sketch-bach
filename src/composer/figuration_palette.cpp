@@ -1646,43 +1646,16 @@ void appendArpeggioBar(std::vector<MaterialNote>& notes, int bar, const detail::
   }
 }
 
-void appendFiguraCortaBar(std::vector<MaterialNote>& notes, int bar, int start,
-                          const detail::ChordSpec& chord, detail::Mode mode, int figure,
-                          bool dotted) {
-  // Chord-tone ladder above the start; the four per-beat anchors are
-  // contour-indexed picks from it (see the header note). Contour 0 is the
-  // legacy low-amplitude wave (rise two chord tones, fall back one), so the
-  // bar boundary voice-leads smoothly.
-  int ladder[4];
-  ladder[0] = start;
-  for (int idx = 1; idx < 4; ++idx) {
-    ladder[idx] = chordToneAbove(ladder[idx - 1], chord.root_pc, chord.minor);
-  }
-  // Every contour ends on ladder index 0 or 1: a bar ending high forces a
-  // wide descent into the next bar's downbeat, which lines up with the other
-  // voices' downbeat descents into same-direction perfect arrivals. And no
-  // contour revisits index 0 mid-bar: a held anchor turns into a neighbour
-  // figure that dips BELOW it, breaking the register floor the chorale's V1
-  // embellishment ceiling relies on.
-  static constexpr int kCortaContours[4][4] = {
-      {0, 1, 2, 1},  // low-amplitude wave (legacy default)
-      {0, 2, 2, 1},  // fifth swing with a held high turn, falling back
-      {0, 3, 2, 1},  // run up a wide first window, then fall by chord tones
-      {0, 2, 3, 1},  // peak arch
-  };
-  const int contour = ((figure % 4) + 4) % 4;
-  int anchor[4];
-  for (int beat = 0; beat < 4; ++beat) {
-    anchor[beat] = ladder[kCortaContours[contour][beat]];
-  }
-
+void appendFiguraCortaCells(std::vector<MaterialNote>& notes, int bar,
+                            const std::array<int, 4>& anchor, const detail::ChordSpec& chord,
+                            detail::Mode mode, bool dotted) {
   // Long-short-short cell per beat: eighth + two sixteenths (one full beat).
   constexpr Tick kCellDur[3] = {kEighth, kSixteenth, kSixteenth};
   constexpr Tick kCellOffset[3] = {0, kEighth, kEighth + kSixteenth};
 
   for (int beat = 0; beat < 4; ++beat) {
-    const int from = anchor[beat];
-    const int to = anchor[(beat + 1) % 4];
+    const int from = anchor[static_cast<std::size_t>(beat)];
+    const int to = anchor[static_cast<std::size_t>((beat + 1) % 4)];
     const int dir = (to >= from) ? 1 : -1;
     // The two shorts walk diatonically toward the next beat's anchor. A walk
     // that would stall (repeat a pitch) or land ON the next anchor (an off-beat
@@ -1724,6 +1697,38 @@ void appendFiguraCortaBar(std::vector<MaterialNote>& notes, int bar, int start,
               kCellDur[sub], cell[sub]);
     }
   }
+}
+
+void appendFiguraCortaBar(std::vector<MaterialNote>& notes, int bar, int start,
+                          const detail::ChordSpec& chord, detail::Mode mode, int figure,
+                          bool dotted) {
+  // Chord-tone ladder above the start; the four per-beat anchors are
+  // contour-indexed picks from it (see the header note). Contour 0 is the
+  // legacy low-amplitude wave (rise two chord tones, fall back one), so the
+  // bar boundary voice-leads smoothly.
+  int ladder[4];
+  ladder[0] = start;
+  for (int idx = 1; idx < 4; ++idx) {
+    ladder[idx] = chordToneAbove(ladder[idx - 1], chord.root_pc, chord.minor);
+  }
+  // Every contour ends on ladder index 0 or 1: a bar ending high forces a
+  // wide descent into the next bar's downbeat, which lines up with the other
+  // voices' downbeat descents into same-direction perfect arrivals. And no
+  // contour revisits index 0 mid-bar: a held anchor turns into a neighbour
+  // figure that dips BELOW it, breaking the register floor the chorale's V1
+  // embellishment ceiling relies on.
+  static constexpr int kCortaContours[4][4] = {
+      {0, 1, 2, 1},  // low-amplitude wave (legacy default)
+      {0, 2, 2, 1},  // fifth swing with a held high turn, falling back
+      {0, 3, 2, 1},  // run up a wide first window, then fall by chord tones
+      {0, 2, 3, 1},  // peak arch
+  };
+  const int contour = ((figure % 4) + 4) % 4;
+  std::array<int, 4> anchor{};
+  for (int beat = 0; beat < 4; ++beat) {
+    anchor[static_cast<std::size_t>(beat)] = ladder[kCortaContours[contour][beat]];
+  }
+  appendFiguraCortaCells(notes, bar, anchor, chord, mode, dotted);
 }
 
 void appendFiguraCortaCycle(std::vector<MaterialNote>& notes, Tick block_start,

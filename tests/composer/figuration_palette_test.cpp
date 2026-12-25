@@ -3,10 +3,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdlib>
 #include <set>
 #include <vector>
 
+#include "composer/bar_material.h"
 #include "composer/texture_helpers.h"
 
 namespace bach::composer {
@@ -604,6 +607,58 @@ TEST(FigurationPaletteFiguraCorta, DottedCellFillsEveryBeat) {
     EXPECT_EQ(notes[i].start_tick % kTicksPerBeat, 0u);
     EXPECT_EQ(notes[i + 1].start_tick, notes[i].start_tick + 3 * kSixteenth);
     EXPECT_EQ(notes[i + 1].start_tick + notes[i + 1].duration, notes[i].start_tick + kTicksPerBeat);
+  }
+}
+
+// The beats state the anchors they are given, and the contour bar is the same line over its
+// contour's own anchors.
+TEST(FigurationPaletteFiguraCorta, CellsStateGivenAnchorsAndMatchTheContourBar) {
+  const detail::ChordSpec chord{0, false};
+  const std::array<int, 4> anchors = {60, 67, 72, 64};  // contour 3 over C4
+  for (const bool dotted : {false, true}) {
+    std::vector<MaterialNote> cells;
+    appendFiguraCortaCells(cells, /*bar=*/2, anchors, chord, detail::Mode::Major, dotted);
+    const std::size_t per_beat = dotted ? 2 : 3;
+    ASSERT_EQ(cells.size(), 4 * per_beat);
+    for (std::size_t beat = 0; beat < anchors.size(); ++beat) {
+      EXPECT_EQ(cells[beat * per_beat].start_tick,
+                2 * kTicksPerBar + static_cast<Tick>(beat) * kTicksPerBeat);
+      EXPECT_EQ(static_cast<int>(cells[beat * per_beat].pitch), anchors[beat]);
+    }
+    std::vector<MaterialNote> contour_bar;
+    appendFiguraCortaBar(contour_bar, /*bar=*/2, /*start=*/60, chord, detail::Mode::Major,
+                         /*figure=*/3, dotted);
+    ASSERT_EQ(cells.size(), contour_bar.size());
+    for (std::size_t idx = 0; idx < cells.size(); ++idx) {
+      EXPECT_EQ(cells[idx].start_tick, contour_bar[idx].start_tick);
+      EXPECT_EQ(cells[idx].duration, contour_bar[idx].duration);
+      EXPECT_EQ(cells[idx].pitch, contour_bar[idx].pitch) << "note " << idx;
+    }
+  }
+}
+
+TEST(AnchorFill, StatesGivenAnchorsAndMatchesTheAnchoredBar) {
+  using Line = std::vector<std::array<int, 3>>;
+  const BarChord chord{0, false};
+  const std::array<int, 4> anchors = {60, 67, 72, 64};  // contour 3 over C4
+  const auto into = [](Line& line) {
+    return [&line](Tick start, Tick duration, int pitch) {
+      line.push_back({static_cast<int>(start), static_cast<int>(duration), pitch});
+    };
+  };
+  for (const int notes_per_beat : {1, 2, 4}) {
+    for (const bool leap_fill : {false, true}) {
+      Line filled;
+      Line anchored;
+      emitAnchorFill(/*bar=*/1, anchors, chord, detail::Mode::Major, notes_per_beat, into(filled),
+                     /*alternate_fill=*/true, leap_fill);
+      emitAnchoredBar(/*bar=*/1, /*start=*/60, chord, detail::Mode::Major, notes_per_beat,
+                      into(anchored), /*figure=*/3, leap_fill);
+      EXPECT_EQ(filled, anchored) << "notes_per_beat=" << notes_per_beat;
+      ASSERT_EQ(filled.size(), static_cast<std::size_t>(4 * notes_per_beat));
+      for (std::size_t beat = 0; beat < anchors.size(); ++beat)
+        EXPECT_EQ(filled[beat * static_cast<std::size_t>(notes_per_beat)][2], anchors[beat]);
+    }
   }
 }
 

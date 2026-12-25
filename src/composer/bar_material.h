@@ -64,6 +64,92 @@ bool isChordTone(int pitch, int root_pc, bool minor);
 /// @brief Return the next chord tone strictly above `from`.
 int chordToneAbove(int from, int root_pc, bool minor);
 
+/// @brief Fill one bar between four beat anchors, as emitAnchoredBar describes. The last
+///        beat walks toward the bar's opening tone. `alternate_fill` opens every other
+///        narrow falling window on a neighbour.
+template <typename Emit>
+void emitAnchorFill(int bar, const std::array<int, 4>& anchor, const BarChord& chord,
+                    detail::Mode mode, int notes_per_beat, const Emit& emit, bool alternate_fill,
+                    bool leap_fill) {
+  const Tick step =
+      notes_per_beat == 1 ? kQuarterDur : (notes_per_beat == 2 ? kEighth : kSixteenth);
+  // Fills walk the scale as spelled under the bar's chord (detail::spellScale).
+  const detail::ChordSpec harmony{chord.root_pc, chord.minor};
+  auto step_dir = [&](int p, int d) { return detail::melodicScaleStep(p, d, mode, &harmony); };
+  for (int beat = 0; beat < 4; ++beat) {
+    const int from = anchor[static_cast<std::size_t>(beat)];
+    const int to = anchor[static_cast<std::size_t>((beat + 1) % 4)];
+    if (leap_fill && notes_per_beat == 4 && beat == 0) {
+      // Leap-and-fill opening beat: anchor, sixth up, two steps back down.
+      // Every contour opens on ladder[0], so the peak never exceeds the
+      // ladder[3] tone the contours already reach, and no cell tone dips
+      // below the downbeat anchor.
+      int cur = from;
+      for (int sub = 0; sub < 4; ++sub) {
+        if (sub == 1) {
+          cur = detail::scaleUp(from, 5, mode, &harmony);
+        } else if (sub > 1) {
+          cur = step_dir(cur, -1);
+        }
+        emit(barTick(bar) + static_cast<Tick>(sub) * step, step, cur);
+      }
+      continue;
+    }
+    // Off-beat sub-positions step diatonically from this beat's anchor toward
+    // the next beat's anchor and REFLECT one step short of it, so the next
+    // beat's anchor is a fresh onset and the fill never holds a pitch.
+    // (Holding -- the previous behaviour -- flattened every beat whose anchors
+    // sit a third apart into repeated sixteenths: up to eight identical
+    // pitches per bar at the dense tier, an interval-0 surface the reference
+    // corpus rarely writes.) A window with no interior
+    // scale tone falls back to a neighbour oscillation away from the target,
+    // the double-neighbour approach figure.
+    const int lo = std::min(from, to);
+    const int hi = std::max(from, to);
+    auto out_of_window = [&](int p) { return p == to || p > hi || p < lo; };
+    // Non-legacy figures alternate the fill of narrow (third-wide) DESCENDING
+    // windows: every other such beat opens away from the target -- a
+    // neighbour-return (e f e d into c) -- before walking toward it. A
+    // third-wide window filled toward the target always walks the same two
+    // interior pitches, so without the alternation the dense tier stamps one
+    // pendulum bigram pair into every such beat. Ascending windows keep the
+    // plain fill: their opening neighbour would dip BELOW the window (and
+    // below the bar's lowest anchor at the bar-opening beat), breaking the
+    // register floor the V1 embellishment ceiling relies on.
+    const bool neighbour_first = alternate_fill && notes_per_beat == 4 && to < from &&
+                                 ((bar + beat) & 1) != 0 && (hi - lo) <= 4;
+    int walked = from;
+    int dir = (to >= from) ? 1 : -1;
+    for (int sub = 0; sub < notes_per_beat; ++sub) {
+      int pitch = from;
+      if (sub > 0) {
+        if (neighbour_first && sub <= 2) {
+          walked = (sub == 1) ? ((to >= from) ? step_dir(from, -1) : step_dir(from, 1)) : from;
+          pitch = walked;
+          emit(barTick(bar) + static_cast<Tick>(beat) * kTicksPerBeat +
+                   static_cast<Tick>(sub) * step,
+               step, pitch);
+          continue;
+        }
+        int nxt = step_dir(walked, dir);
+        if (out_of_window(nxt)) {
+          dir = -dir;
+          nxt = step_dir(walked, dir);
+        }
+        if (out_of_window(nxt)) {
+          const int neighbour = (to >= from) ? step_dir(from, -1) : step_dir(from, 1);
+          nxt = (walked == from) ? neighbour : from;
+        }
+        walked = nxt;
+        pitch = walked;
+      }
+      const Tick onset =
+          barTick(bar) + static_cast<Tick>(beat) * kTicksPerBeat + static_cast<Tick>(sub) * step;
+      emit(onset, step, pitch);
+    }
+  }
+}
+
 /// @brief Build one bar of figuration whose every BEAT onset is a chord tone of
 ///        the bar's triad and whose off-beat sub-positions are stepwise
 ///        diatonic passing tones.
@@ -125,83 +211,8 @@ void emitAnchoredBar(int bar, int start, const BarChord& chord, detail::Mode mod
     anchor[static_cast<std::size_t>(beat)] =
         ladder[kContours[contour][static_cast<std::size_t>(beat)]];
   }
-  const Tick step =
-      notes_per_beat == 1 ? kQuarterDur : (notes_per_beat == 2 ? kEighth : kSixteenth);
-  // Fills walk the scale as spelled under the bar's chord (detail::spellScale).
-  const detail::ChordSpec harmony{chord.root_pc, chord.minor};
-  auto step_dir = [&](int p, int d) { return detail::melodicScaleStep(p, d, mode, &harmony); };
-  for (int beat = 0; beat < 4; ++beat) {
-    const int from = anchor[static_cast<std::size_t>(beat)];
-    const int to = anchor[static_cast<std::size_t>((beat + 1) % 4)];
-    if (leap_fill && notes_per_beat == 4 && beat == 0) {
-      // Leap-and-fill opening beat: anchor, sixth up, two steps back down.
-      // Every contour opens on ladder[0], so the peak never exceeds the
-      // ladder[3] tone the contours already reach, and no cell tone dips
-      // below the downbeat anchor.
-      int cur = from;
-      for (int sub = 0; sub < 4; ++sub) {
-        if (sub == 1) {
-          cur = detail::scaleUp(from, 5, mode, &harmony);
-        } else if (sub > 1) {
-          cur = step_dir(cur, -1);
-        }
-        emit(barTick(bar) + static_cast<Tick>(sub) * step, step, cur);
-      }
-      continue;
-    }
-    // Off-beat sub-positions step diatonically from this beat's anchor toward
-    // the next beat's anchor and REFLECT one step short of it, so the next
-    // beat's anchor is a fresh onset and the fill never holds a pitch.
-    // (Holding -- the previous behaviour -- flattened every beat whose anchors
-    // sit a third apart into repeated sixteenths: up to eight identical
-    // pitches per bar at the dense tier, an interval-0 surface the reference
-    // corpus rarely writes.) A window with no interior
-    // scale tone falls back to a neighbour oscillation away from the target,
-    // the double-neighbour approach figure.
-    const int lo = std::min(from, to);
-    const int hi = std::max(from, to);
-    auto out_of_window = [&](int p) { return p == to || p > hi || p < lo; };
-    // Non-legacy figures alternate the fill of narrow (third-wide) DESCENDING
-    // windows: every other such beat opens away from the target -- a
-    // neighbour-return (e f e d into c) -- before walking toward it. A
-    // third-wide window filled toward the target always walks the same two
-    // interior pitches, so without the alternation the dense tier stamps one
-    // pendulum bigram pair into every such beat. Ascending windows keep the
-    // plain fill: their opening neighbour would dip BELOW the window (and
-    // below the bar's lowest anchor at the bar-opening beat), breaking the
-    // register floor the V1 embellishment ceiling relies on.
-    const bool neighbour_first = figure != 0 && notes_per_beat == 4 && to < from &&
-                                 ((bar + beat) & 1) != 0 && (hi - lo) <= 4;
-    int walked = from;
-    int dir = (to >= from) ? 1 : -1;
-    for (int sub = 0; sub < notes_per_beat; ++sub) {
-      int pitch = from;
-      if (sub > 0) {
-        if (neighbour_first && sub <= 2) {
-          walked = (sub == 1) ? ((to >= from) ? step_dir(from, -1) : step_dir(from, 1)) : from;
-          pitch = walked;
-          emit(barTick(bar) + static_cast<Tick>(beat) * kTicksPerBeat +
-                   static_cast<Tick>(sub) * step,
-               step, pitch);
-          continue;
-        }
-        int nxt = step_dir(walked, dir);
-        if (out_of_window(nxt)) {
-          dir = -dir;
-          nxt = step_dir(walked, dir);
-        }
-        if (out_of_window(nxt)) {
-          const int neighbour = (to >= from) ? step_dir(from, -1) : step_dir(from, 1);
-          nxt = (walked == from) ? neighbour : from;
-        }
-        walked = nxt;
-        pitch = walked;
-      }
-      const Tick onset =
-          barTick(bar) + static_cast<Tick>(beat) * kTicksPerBeat + static_cast<Tick>(sub) * step;
-      emit(onset, step, pitch);
-    }
-  }
+  emitAnchorFill(bar, anchor, chord, mode, notes_per_beat, emit, /*alternate_fill=*/figure != 0,
+                 leap_fill);
 }
 
 }  // namespace bach::composer

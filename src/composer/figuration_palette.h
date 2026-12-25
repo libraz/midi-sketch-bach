@@ -1,6 +1,7 @@
 #ifndef BACH_COMPOSER_FIGURATION_PALETTE_H
 #define BACH_COMPOSER_FIGURATION_PALETTE_H
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -386,6 +387,12 @@ void appendArpeggioBar(std::vector<MaterialNote>& notes, int bar, const detail::
 void appendFiguraCortaBar(std::vector<MaterialNote>& notes, int bar, int start,
                           const detail::ChordSpec& chord, detail::Mode mode, int figure = 0,
                           bool dotted = false);
+
+/// @brief The figura corta cells of one bar between four given beat anchors; the last beat
+///        walks toward the bar's opening tone.
+void appendFiguraCortaCells(std::vector<MaterialNote>& notes, int bar,
+                            const std::array<int, 4>& anchor, const detail::ChordSpec& chord,
+                            detail::Mode mode, bool dotted);
 
 /**
  * @brief Append one 4/4 bar opening gesture: a mordent onset followed by a
