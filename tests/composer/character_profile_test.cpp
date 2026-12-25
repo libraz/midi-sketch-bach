@@ -80,7 +80,7 @@ TEST(CharacterProfileTest, FigureChoiceReachesEveryFigure) {
 }
 
 TEST(CharacterProfileTest, NoTwoCharactersWalkTheSameIdiomSequence) {
-  // The property the ground-variation and cello builders rely on to separate
+  // The property the ground-variation builders rely on to separate
   // characters that share a density bias. A two-figure palette admits only two
   // orders, so the guarantee starts at three.
   for (std::uint8_t size = 3; size <= 6; ++size) {

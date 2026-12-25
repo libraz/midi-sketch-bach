@@ -3,9 +3,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
+#include <optional>
 #include <vector>
 
 #include "composer/cadenced_progression.h"
+#include "composer/cello_figures.h"
 #include "composer/character_profile.h"
 #include "composer/figuration.h"
 #include "composer/form_builders.h"
@@ -19,6 +22,9 @@
 
 namespace bach::composer {
 
+using cello::BarKind;
+using cello::BarPitches;
+using cello::BarVerdict;
 using detail::ChordSpec;
 using detail::Mode;
 using rng::seedChoice;
@@ -56,32 +62,25 @@ CellRange cellRange(const std::vector<MaterialNote>& line, std::size_t cell) {
   return {static_cast<int>(low->pitch), static_cast<int>(high->pitch)};
 }
 
-enum class BarTexture : std::uint8_t { kReturningTone, kBrokenChord, kOther };
+/// @brief Whether a bar is a run or a mixture, which keeps to one register.
+bool staysInOneRegister(BarKind kind) {
+  return kind == BarKind::kScale || kind == BarKind::kMixed;
+}
 
-/// @brief Read a sixteenth bar as a returning tone under a moving one, a broken
-///        chord, or neither (a run, or a mixture).
-BarTexture barTexture(const std::vector<MaterialNote>& bar) {
-  std::array<int, 128> uses{};
-  for (const MaterialNote& note : bar)
-    ++uses[note.pitch];
-  std::array<bool, kBarSixteenths> returning{};
-  int steps = 0;
+/// @brief Whether a bar skips at most three times, as a returning tone beside its own
+///        neighbours does. In the cello preludes 2 of 76 seams beside such a bar pass an octave.
+bool movesMostlyByStep(const BarPitches& bar) {
+  constexpr int kMostSkips = 3;
   int skips = 0;
-  for (std::size_t slot = 0; slot + 1 < kBarSixteenths; ++slot) {
-    const int move = std::abs(static_cast<int>(bar[slot + 1].pitch) - bar[slot].pitch);
-    steps += move == 1 || move == 2 ? 1 : 0;
-    skips += move > 2 ? 1 : 0;
-    // A tone holding three tenths of the bar, left for one note and taken again.
-    if (slot + 2 < kBarSixteenths && move != 0 && bar[slot].pitch == bar[slot + 2].pitch &&
-        uses[bar[slot].pitch] >= 5)
-      returning[slot] = returning[slot + 1] = returning[slot + 2] = true;
-  }
-  constexpr int kMoves = static_cast<int>(kBarSixteenths) - 1;
-  if (std::count(returning.begin(), returning.end(), true) * 100 >= 45 * (kMoves + 1))
-    return BarTexture::kReturningTone;
-  if (steps * 100 < 60 * kMoves && skips * 100 >= 55 * kMoves)
-    return BarTexture::kBrokenChord;
-  return BarTexture::kOther;
+  for (std::size_t slot = 1; slot < bar.size(); ++slot)
+    skips += std::abs(bar[slot] - bar[slot - 1]) > interval::kMajor2nd ? 1 : 0;
+  return skips <= kMostSkips;
+}
+
+/// @brief The pitch class the harmony at `tick` makes a leading tone, or -1.
+int leadingPcAt(const HarmonicPlan& plan, Tick tick) {
+  const rule_helpers::TonalContext context = rule_helpers::tonalContextAt(plan, tick);
+  return context.has_active_leading_tone ? context.leading_tone_pc : -1;
 }
 
 enum class RegisterSpread : std::uint8_t { kLowest, kHighest, kLowPair };
@@ -108,6 +107,20 @@ std::vector<MaterialNote> spreadBar(const std::vector<MaterialNote>& bar, Regist
     }
   }
   return out;
+}
+
+/// @brief Whether a move takes some strikes of a bar's commonest tone (the lowest of equals) and
+///        leaves others: a returning tone heard in two octaves reads as a broken chord.
+bool splitsHeldTone(const std::vector<MaterialNote>& written,
+                    const std::vector<MaterialNote>& moved) {
+  std::array<int, 128> strikes{};
+  for (const MaterialNote& note : written)
+    ++strikes[note.pitch];
+  const auto held = std::max_element(strikes.begin(), strikes.end()) - strikes.begin();
+  int left = 0;
+  for (std::size_t slot = 0; slot < written.size(); ++slot)
+    left += written[slot].pitch == held && moved[slot].pitch == held ? 1 : 0;
+  return left != 0 && left != strikes[static_cast<std::size_t>(held)];
 }
 
 struct BarFaults {
@@ -160,23 +173,23 @@ bool leapsFromWideCellTop(const std::vector<MaterialNote>& line, std::size_t bar
 }
 
 /// @brief Leaps (a major sixth or wider) at the bar's two seams, each 0 unless it leaps
-///        there and the neighbour is a run or a mixed bar.
+///        there and the neighbour keeps to one register.
 struct SeamLeaps {
   int entry = 0;
   int exit = 0;
 };
 
-SeamLeaps leapsBesideOtherTexture(const std::vector<MaterialNote>& line, std::size_t bar,
-                                  const std::vector<BarTexture>& textures) {
+SeamLeaps leapsBesideOneRegister(const std::vector<MaterialNote>& line, std::size_t bar,
+                                 const std::vector<bool>& one_register) {
   const auto leap_into = [&](std::size_t idx) {
     const int step = std::abs(static_cast<int>(line[idx].pitch) - line[idx - 1].pitch);
     return step >= interval::kMajor6th ? step : 0;
   };
   const std::size_t first = bar * kBarSixteenths;
   SeamLeaps leaps;
-  if (bar > 0 && textures[bar - 1] == BarTexture::kOther)
+  if (bar > 0 && one_register[bar - 1])
     leaps.entry = leap_into(first);
-  if (textures[bar + 1] == BarTexture::kOther)
+  if (one_register[bar + 1])
     leaps.exit = leap_into(first + kBarSixteenths);
   return leaps;
 }
@@ -195,15 +208,24 @@ bool wideStepsWithinIdiom(const std::vector<MaterialNote>& line) {
   return past_fifth * 100 <= steps * 20 && past_octave * 100 <= steps * 8;
 }
 
+/// @brief Running leaps of a line, from its counts by bar.
+int runningLeaps(const std::vector<cello::LeapCounts>& leaps) {
+  int running = 0;
+  for (const cello::LeapCounts& counts : leaps)
+    running += counts.running;
+  return running;
+}
+
 /// @brief Open the finished figuration into two registers in drawn bars.
 ///
 /// Bars that return to one tone or break a chord have their lowest tone, their
 /// highest tone or their lowest pair moved down an octave in every cell, so the
 /// figure stays the piece's own and gains a second register. Returning tones are
 /// opened more often than broken chords, by three to one or by about four to three.
-/// A move that would leave the compass, gain a fault, leap from the top of a wide cell, add or
-/// widen a leap beside a run or a mixed bar or pass the idiom's shares gives way to the next; with
-/// none left the bar keeps its written form.
+/// A move that would split a returning tone, leave the compass, gain a fault, leap from the top of
+/// a wide cell, add or widen a leap beside a run, a mixed bar or one that moves mostly by step,
+/// take the answer from a leading tone, pass the idiom's shares or crowd its leaps gives way to the
+/// next; with none left the bar keeps its written form.
 ///
 /// @param line Whole sixteenth bars, then the landing's held notes. The last bar is
 ///             left alone, as the landing was chosen against it.
@@ -223,21 +245,38 @@ void spreadRegister(std::vector<MaterialNote>& line, const HarmonicPlan& plan, s
   const std::uint32_t piece_factor = 4 + seedChoice(seed, SeedDecision::kLinearSpreadRate, 13u);
   const std::size_t bars = line.size() / kBarSixteenths;
   // Read before any move, so a moved bar does not change how its neighbours count.
-  std::vector<BarTexture> textures;
-  textures.reserve(bars);
+  std::vector<BarKind> kinds;
+  kinds.reserve(bars);
+  std::vector<bool> one_register;
+  one_register.reserve(bars);
+  std::vector<int> pitches;
+  pitches.reserve(line.size());
+  for (const MaterialNote& note : line)
+    pitches.push_back(note.pitch);
+  std::vector<cello::LeapCounts> leaps;
+  leaps.reserve(bars);
+  std::vector<int> leading_pcs;
+  leading_pcs.reserve(bars);
   for (std::size_t bar = 0; bar < bars; ++bar) {
-    const auto first = line.begin() + static_cast<std::ptrdiff_t>(bar * kBarSixteenths);
-    textures.push_back(barTexture({first, first + static_cast<std::ptrdiff_t>(kBarSixteenths)}));
+    BarPitches sounding{};
+    std::copy_n(pitches.begin() + static_cast<std::ptrdiff_t>(bar * kBarSixteenths),
+                sounding.size(), sounding.begin());
+    kinds.push_back(cello::readBarKind(sounding));
+    one_register.push_back(staysInOneRegister(kinds.back()) || movesMostlyByStep(sounding));
+    leaps.push_back(cello::countLeaps(pitches, bar));
+    leading_pcs.push_back(leadingPcAt(plan, line[bar * kBarSixteenths].start_tick));
   }
+  // A tenth of the notes, the share of BWV 1010.
+  const int most_running = static_cast<int>(bars * kBarSixteenths) / 10;
   for (std::size_t bar = 0; bar + 1 < bars; ++bar) {
     const auto first = line.begin() + static_cast<std::ptrdiff_t>(bar * kBarSixteenths);
     const std::vector<MaterialNote> written(first,
                                             first + static_cast<std::ptrdiff_t>(kBarSixteenths));
-    const BarTexture texture = textures[bar];
-    if (texture == BarTexture::kOther)
+    const BarKind kind = kinds[bar];
+    if (staysInOneRegister(kind))
       continue;
     const std::uint32_t factor =
-        piece_factor * (texture == BarTexture::kReturningTone ? returning_factor : broken_factor);
+        piece_factor * (kind == BarKind::kReturningTone ? returning_factor : broken_factor);
     const std::uint32_t draw =
         100 * seedChoice(seed, SeedDecision::kLinearSpread, 1000u, static_cast<std::uint32_t>(bar));
     if (draw >= factor * (kLowestOdds + kHighestOdds + kLowPairOdds))
@@ -247,23 +286,38 @@ void spreadRegister(std::vector<MaterialNote>& line, const HarmonicPlan& plan, s
                                      ? RegisterSpread::kHighest
                                      : RegisterSpread::kLowPair;
     const BarFaults before = barFaults(line, bar, plan);
-    const SeamLeaps written_seams = leapsBesideOtherTexture(line, bar, textures);
+    const SeamLeaps written_seams = leapsBesideOneRegister(line, bar, one_register);
+    const int written_running = runningLeaps(leaps);
+    const std::size_t bar_before = bar == 0 ? 0 : bar - 1;
+    const int written_open = cello::openLeadingTones(pitches, leading_pcs, bar_before, bar);
+    const auto write = [&](const std::vector<MaterialNote>& notes) {
+      std::copy(notes.begin(), notes.end(), first);
+      for (std::size_t slot = 0; slot < notes.size(); ++slot)
+        pitches[bar * kBarSixteenths + slot] = notes[slot].pitch;
+      for (std::size_t heard = bar_before; heard <= bar + 1; ++heard)
+        leaps[heard] = cello::countLeaps(pitches, heard);
+    };
     // The drawn part first, then the others: the first that keeps the line clean.
     for (const RegisterSpread spread :
          {drawn, RegisterSpread::kHighest, RegisterSpread::kLowest, RegisterSpread::kLowPair}) {
       const std::vector<MaterialNote> moved = spreadBar(written, spread);
+      if (kind == BarKind::kReturningTone && splitsHeldTone(written, moved))
+        continue;
       if (std::any_of(moved.begin(), moved.end(), [&](const MaterialNote& note) {
             return static_cast<int>(note.pitch) < line_floor;
           }))
         continue;
-      std::copy(moved.begin(), moved.end(), first);
+      write(moved);
       const BarFaults after = barFaults(line, bar, plan);
-      const SeamLeaps seams = leapsBesideOtherTexture(line, bar, textures);
+      const SeamLeaps seams = leapsBesideOneRegister(line, bar, one_register);
       if (after.rule <= before.rule && after.idiom <= before.idiom &&
           seams.entry <= written_seams.entry && seams.exit <= written_seams.exit &&
-          !leapsFromWideCellTop(line, bar) && wideStepsWithinIdiom(line))
+          !leapsFromWideCellTop(line, bar) && wideStepsWithinIdiom(line) &&
+          runningLeaps(leaps) <= std::max(written_running, most_running) &&
+          cello::openLeadingTones(pitches, leading_pcs, bar_before, bar) <= written_open &&
+          cello::alternationWithinIdiom(leaps, bar_before, bar + 1))
         break;
-      std::copy(written.begin(), written.end(), first);
+      write(written);
     }
   }
 }
@@ -274,34 +328,24 @@ void spreadRegister(std::vector<MaterialNote>& line, const HarmonicPlan& plan, s
 // CelloPrelude (BWV1007 Prelude style): a single monophonic running line laid
 // out one bar at a time.
 //
-// The builder is a pure function of (seed, indices): no RNG, deterministic per
+// The builder is a pure function of (seed, indices): no RNG state, deterministic per
 // (seed, mode, character, bars). It extends the proven CelloPrelude layout to
 // an arbitrary snapped length (8..128 bars), shaping figure density / register
 // / cadence from the ResolvedRequest arc.
 //
 // Progression: one chord per bar from buildCadencedProgression (4-bar blocks
-// cycling the diatonic catalog, V -> I close). Figure: each bar is sixteen 16th
-// notes (group_size = 4 -> four implicit cells per bar) forming a scalar wave
-// -- the line opens on a chord tone, runs scalewise up the diatonic scale and
-// folds back down, predominantly by step -- rather than wide bass-fifth-third
-// broken chords on every note. The register depth of the solo suites comes from
-// the open chord outline, whose bass sits on the low strings under the chord
-// spread to the tenth, from the across-bar run sequences, and from the bariolage
-// pedal dropped an octave. No written figure leaps wider than an octave; the wider
-// leaps come from spreadRegister, which opens finished bars into two registers.
-//
-// A bar is its figure variant hung on an anchor. The anchor rotates through the
-// members of the bar's chord and each figure draws its variant per bar, so a
-// figure keeps its contour while its pitches move with the harmony; a bar the
-// piece has already stated ranks behind every fresh candidate.
+// cycling the diatonic catalog, V -> I close). Each bar is sixteen 16th notes
+// (group_size = 4 -> four implicit cells per bar): two half-bar figures hung on
+// one anchor, which rotates through the members of the bar's chord. The figures
+// are the piece's own (cello::PieceFigures): runs, returning tones, broken chords
+// and mixtures in the proportions the piece drew, some of them heard again. No
+// written figure leaps wider than an octave; the wider leaps come from
+// spreadRegister, which opens finished bars into two registers.
 //
 // The validator reconstructs two implicit voices from the cell (per-beat) min
-// (bass stream) and max (top stream). For a scalar wave both streams move
-// stepwise between cells, so implicit_voice_counterpoint stays clean; the cell
-// span is never a clean P5/P8 held in parallel motion, so
-// arpeggio_no_parallel_perfect never fires. The wave amplitude (how many scale
-// degrees it climbs before folding) follows the arc density tier, and the
-// register center lifts toward the climax.
+// (bass stream) and max (top stream), so every candidate bar is judged on those
+// streams as well as on its own steps. A bar no figure can fill cleanly falls
+// back to a small oscillation around the anchor, whose streams stand still.
 // ---------------------------------------------------------------------------
 HarnessFixture buildCelloPreludeForm(const ResolvedRequest& req) {
   HarnessFixture out;
@@ -342,19 +386,6 @@ HarnessFixture buildCelloPreludeForm(const ResolvedRequest& req) {
     }
     return cur;
   };
-
-  // Each bar is a low-amplitude scalar OSCILLATION: the line repeatedly climbs
-  // `amp` scale degrees and folds back, so over the 16 sixteenths it traces
-  // several small there-and-back arcs around the bar anchor. The amplitude is
-  // deliberately small (a third / a fourth) so the four per-beat cells' bass/top
-  // (min/max) streams stay within ONE scale step of the anchor: the implicit
-  // bass and top streams are nearly flat within the bar, so
-  // implicit_voice_counterpoint never sees a tritone / major-seventh /
-  // augmented-second cell-to-cell leap (which a wide monotonic run's
-  // fast-climbing cell minima would otherwise produce at the diatonic B-F
-  // tritone boundary). The motion is still wholly stepwise note-to-note (the
-  // CelloPrelude/16/17 compact note language), so the model scorer's
-  // large_leap_ratio stays ~0.
 
   // Register window low for a bar (the floor its anchor is realized above),
   // lifted an octave at the climax cycle. Shared by the per-bar walk and the
@@ -417,8 +448,9 @@ HarnessFixture buildCelloPreludeForm(const ResolvedRequest& req) {
   // jump an octave at the bar boundary (the failure mode of a fixed per-bar
   // register). Seeded in the cello's tenor range (~C3).
   int prev_anchor = 48;
+  cello::PieceFigures figures(req.seed, req.character);
   // Every figuration bar emitted so far, in order.
-  std::vector<std::array<int, 16>> stated_bars;
+  std::vector<BarPitches> stated_bars;
   // Implicit bass/top extremes of the previous bar's final cell (-1 before
   // the first bar), used to vet each bar figure across the bar seam.
   int prev_cell_lo = -1;
@@ -434,26 +466,19 @@ HarnessFixture buildCelloPreludeForm(const ResolvedRequest& req) {
     const std::size_t cycle = static_cast<std::size_t>(bar / 4);
     const ArcPoint arc = req.arc(std::min(cycle, req.cycle_count - 1));
 
-    // Effective density tier after the character density bias (clamped 0..3). The
-    // tier widens the oscillation slightly toward the climax (a third at the calm
-    // tiers, a fourth at the peak) and the register center lifts an octave at the
-    // climax; both shapes keep every per-cell min/max within one scale step of
-    // the anchor, so the implicit-voice streams stay leap-free at any tier.
+    // Effective density tier after the character density bias (clamped 0..3).
     int tier = static_cast<int>(arc.density_tier) + profile.density_bias;
     tier = std::max(0, std::min(3, tier));
-    // Figure reach in scale degrees: the per-cell oscillation climbs `reach`
-    // degrees above the anchor before folding back. The seed draws it per bar:
-    // a fourth (3) at odds of three in four near the climax and one in four at
-    // the calm tiers, a third (2) otherwise, so the line opens up toward the peak.
-    // Every cell uses the SAME reach, so the implicit bass/top streams stay
-    // constant within the bar regardless of reach.
+    // The fallback oscillation climbs `reach` degrees: a fourth at odds of three in
+    // four near the climax and one in four at the calm tiers, a third otherwise.
     const int reach = seedChoice(req.seed, SeedDecision::kLinearReach, 4u,
                                  static_cast<std::uint32_t>(bar)) < (tier >= 2 ? 3u : 1u)
                           ? 3
                           : 2;
 
-    const int root_pc = chords[static_cast<std::size_t>(bar)].root_pc % 12;
-    const bool harmonic = (mode == Mode::Minor) && (root_pc == 7);  // V wants the leading tone.
+    const ChordSpec& chord = chords[static_cast<std::size_t>(bar)];
+    const bool harmonic =
+        (mode == Mode::Minor) && (chord.root_pc == 7);  // V wants the leading tone.
 
     // Register window: the cello's tenor range, lifted by a whole octave at the
     // climax so the line brightens toward the peak. The window low is the floor
@@ -474,48 +499,33 @@ HarnessFixture buildCelloPreludeForm(const ResolvedRequest& req) {
                           static_cast<std::uint32_t>(bar) + static_cast<std::uint32_t>(cycle)) %
                          3u);
     // How far a tone climbs out of the register: above the window's octave and
-    // above the previous anchor. Climbing tones go last, lowest first, and serve
-    // only a bar no other tone can hold cleanly.
+    // above the previous anchor. Climbing tones are tried last, lowest first.
     const auto climb = [&](int tone) {
       const int cand = cand_anchors[tone];
       return cand > window_lo + 12 && cand > prev_anchor ? cand - prev_anchor : 0;
     };
-    int anchor_order[3];
+    std::array<int, 3> anchor_order{};
     for (int turn = 0; turn < 3; ++turn)
-      anchor_order[turn] = (anchor_turn + turn) % 3;
-    std::stable_sort(anchor_order, anchor_order + 3,
+      anchor_order[static_cast<std::size_t>(turn)] = (anchor_turn + turn) % 3;
+    std::stable_sort(anchor_order.begin(), anchor_order.end(),
                      [&](int lhs, int rhs) { return climb(lhs) < climb(rhs); });
-    int anchor = cand_anchors[anchor_order[0]];
+    const std::array<int, 3> anchors = {cand_anchors[anchor_order[0]],
+                                        cand_anchors[anchor_order[1]],
+                                        cand_anchors[anchor_order[2]]};
     // Forward-seam pitches into the cadential landing, set only for the final
-    // figuration bar's anchor candidate under test (< 0 skips the seam check).
+    // figuration bar's candidate under test (< 0 skips the seam check).
     int landing_lo = -1;  // the landing leading tone (implicit bass of the trill).
     int landing_hi = -1;  // the landing tonic (implicit top of the trill).
 
-    // The bar figure rotates per BAR among five textures the solo-cello
-    // prelude mixes: the small oscillation cell, scale runs, broken thirds, a
-    // pedal-point bariolage and an open chord outline. A single oscillation
-    // cell looped all piece long concentrated the interval-bigram surface on a
-    // handful of pendulum
-    // bigrams (x|-x); the corpus bigram mass lives on step chains and varied
-    // figures, so the rotation is what restores it. Each candidate's implicit
-    // bass/top streams (per-cell min/max, including the boundary to the
-    // previous bar's last cell) are vetted against the same forbidden-leap
-    // and parallel-perfect predicates the validator applies; an unsafe figure
-    // falls through to the next, and the oscillation cell -- whose streams
-    // are constant within the bar by construction -- is the final fallback.
     static constexpr int kCellShapes[3][4] = {
         {0, 1, -1, 1},   // rising arc: anchor, +1, reach, +1 (-1 marks reach).
         {0, -1, 1, -1},  // fold-back: anchor, reach, +1, reach.
         {0, 1, 0, -1},   // under-then-over: anchor, +1, anchor, reach.
     };
-    auto oscillation_at = [&](std::array<int, 16>& p, int cell_reach, int phase) {
-      // The shape rotates per CELL from the bar's phase: all three shapes share
-      // the same tone set {anchor, +1, reach}, so every cell's implicit
-      // min/max extremes are identical regardless of shape and the validator
-      // streams are unchanged -- but one shape looped four times per bar
-      // stamps the same three-four interval bigrams twelve times, which is
-      // exactly the pendulum concentration the corpus bigram surface never
-      // reaches.
+    // The fallback figure: four small there-and-back cells around the anchor. The shapes
+    // share one tone set, so the implicit streams stand still while the cells differ.
+    const auto oscillation_at = [&](int anchor, int cell_reach, int phase) {
+      BarPitches p{};
       for (int cell = 0; cell < 4; ++cell) {
         const int* shape = kCellShapes[(phase + cell) % 3];
         for (int idx = 0; idx < 4; ++idx) {
@@ -523,177 +533,13 @@ HarnessFixture buildCelloPreludeForm(const ResolvedRequest& req) {
           p[static_cast<std::size_t>(cell * 4 + idx)] = walk(anchor, degree, harmonic);
         }
       }
+      return p;
     };
-    auto run_triangle_bar = [&](std::array<int, 16>& p, bool swap_halves) {
-      // Two half-bar scale-run arches (climb four steps, fold back), the
-      // second shifted one scale degree above the first (or the two swapped).
-      // The original full-bar arch climbed seven degrees, moving the
-      // implicit cell extremes four degrees between cells -- enough to trip
-      // the forbidden-leap vet on most anchors, so the figure was silently
-      // rejected on two thirds of its turns and the rotation collapsed back
-      // to the pendulum figures. Half-bar arches keep the extremes within two
-      // degrees (reliably safe) while still supplying the mixed ascending /
-      // descending step chains the corpus bigram mass lives on.
-      int arch_a[8];
-      int arch_b[8];
-      for (int idx = 0; idx < 8; ++idx) {
-        const int degree = (idx < 5) ? idx : 8 - idx;  // 0 1 2 3 4 3 2 1
-        arch_a[idx] = walk(anchor, degree, harmonic);
-        arch_b[idx] = walk(anchor, degree + 1, harmonic);
-      }
-      for (int idx = 0; idx < 8; ++idx) {
-        p[static_cast<std::size_t>(idx)] = swap_halves ? arch_b[idx] : arch_a[idx];
-        p[static_cast<std::size_t>(8 + idx)] = swap_halves ? arch_a[idx] : arch_b[idx];
-      }
-    };
-    // The low bass the outline and the run sequence start from: pitch class
-    // `pc` at or above an octave under the anchor, lifted an octave below the floor.
-    const auto low_tone = [&](int pc) {
-      const int base = anchor - 12;
-      const int bass = base + ((pc - base) % 12 + 12) % 12;
-      return bass < line_floor ? bass + 12 : bass;
-    };
-    auto run_sequence_bar = [&](std::array<int, 16>& p, bool falling) {
-      // A scale across the bar from the low root, rising (or falling) in four-note
-      // runs that each start two degrees past the last. The bar spans nine
-      // degrees while every step is a second, and the cell extremes advance a
-      // third per cell, so neither implied stream leaps by a fifth or a tritone.
-      const int bass = low_tone(root_pc);
-      for (int slot = 0; slot < kNotesPerBar; ++slot) {
-        const int degree = (slot / 4) * 2 + slot % 4;
-        p[static_cast<std::size_t>(slot)] = walk(bass, falling ? 9 - degree : degree, harmonic);
-      }
-    };
-    // Open chord outline: a bass on the low strings and the bar's chord spread
-    // above it to the tenth, with the step under the tenth as a neighbour. Each
-    // two-beat unit pairs a cell rising from the bass with one falling back, so a
-    // beat spans more than an octave, no step exceeds kMaxLineLeap and no cell
-    // ends on the tenth. The cell extremes are the implied bass and top streams.
-    // Slots are chord members over the bass: 0 bass, 3 third, 5 fifth (the sixth
-    // over a first-inversion bass), 8 octave, 9 the step under the tenth, 10 tenth.
-    static constexpr int kOutlineCells[2][2][4] = {
-        {{0, 5, 10, 9}, {8, 5, 3, 5}},   // the top falls a third, the bass a third.
-        {{0, 5, 10, 9}, {10, 9, 8, 5}},  // the top steps back down to the fifth.
-    };
-    // The outline's bass, or -1 for a chord the scale does not spell (left to
-    // the other figures). A diminished triad takes its third as the bass, since
-    // root to fifth is a diminished fifth.
-    auto outline_bass = [&]() {
-      const int root = low_tone(root_pc);
-      const int third = walk(root, 2, harmonic);
-      if (third - root != (chords[static_cast<std::size_t>(bar)].minor ? 3 : 4))
-        return -1;
-      return walk(root, 4, harmonic) - root == 6 ? low_tone(third % 12) : root;
-    };
-    auto outline_bar = [&](std::array<int, 16>& p, int bass, int variant) {
-      const bool diminished = bass % 12 != root_pc;
-      const auto member = [&](int slot) {
-        if (slot == 0)
-          return bass;
-        const int steps = slot == 3 ? 2 : slot == 5 ? (diminished ? 5 : 4) : slot - 1;
-        return walk(bass, steps, harmonic);
-      };
-      const int shape = variant / 2;
-      const int lead = variant % 2;  // 1: the falling cell opens the bar.
-      for (int cell = 0; cell < 4; ++cell) {
-        const int* cells = kOutlineCells[shape][(cell + lead) % 2];
-        for (int idx = 0; idx < 4; ++idx)
-          p[static_cast<std::size_t>(cell * 4 + idx)] = member(cells[idx]);
-      }
-    };
-    auto broken_thirds_bar = [&](std::array<int, 16>& p, int row) {
-      // Broken-third chains (c-e-d-f): each cell plays degrees
-      // (s, s+2, s+1, s+3) with the cell start s drifting across the bar by
-      // one of four rows. This is the corpus's third-skip vocabulary -- the (third, -step)
-      // / (step, -third) bigram families -- which the three stepwise figures
-      // above cannot produce; without it the line's interval mass sits almost
-      // entirely on seconds while the reference keeps the majority of its
-      // transitions on skips and leaps. Cell extremes are (s, s+3) and every
-      // row moves s one degree per cell, so the implicit streams move at most
-      // one degree per cell seam; every row opens on the anchor.
-      static constexpr int kStartRows[4][4] = {
-          {0, 1, 2, 1},   // wave.
-          {0, 1, 2, 3},   // rising sequence.
-          {0, 1, 0, -1},  // wave dipping under the anchor.
-          {0, -1, 0, 1},  // dip first.
-      };
-      for (int cell = 0; cell < 4; ++cell) {
-        const int s = kStartRows[row][cell];
-        const int degs[4] = {s, s + 2, s + 1, s + 3};
-        for (int idx = 0; idx < 4; ++idx) {
-          p[static_cast<std::size_t>(cell * 4 + idx)] = walk(anchor, degs[idx], harmonic);
-        }
-      }
-    };
-    // BWV1007-style bariolage: a constant pedal under an upper tone that walks
-    // down one scale degree per beat. The implicit bass stream is the pedal
-    // (constant); the top stream is stepwise. Three pedal registers:
-    //   0: the pedal on the anchor, the upper line a seventh down to a fourth above;
-    //   1: the pedal an octave below the anchor, the upper line walking down from
-    //      the anchor, so every pedal leap stays within kMaxLineLeap;
-    //   2: as 1, but the first beat stays in the anchor's register and the
-    //      pedal enters on beat two, for when the incoming seam is too wide.
-    // A dropped register closes a fourth below the anchor, a note no other figure
-    // ends on, so it vets that closing seam itself and returns false where it
-    // fails: into the landing, by size (the landing vets read only the interval
-    // class); otherwise into every opening the next bar can take -- each of its
-    // anchors, or that anchor's dropped pedal -- by the forbidden-leap predicate,
-    // and by size through the window, since without a lift the next anchor is
-    // within a tritone of this one.
-    auto pedal_bariolage_bar = [&](std::array<int, 16>& p, int variant) {
-      if (variant == 0) {
-        for (int cell = 0; cell < 4; ++cell) {
-          const int top = walk(anchor, 6 - cell, harmonic);
-          const int under = walk(anchor, 5 - cell, harmonic);
-          p[static_cast<std::size_t>(cell * 4 + 0)] = anchor;
-          p[static_cast<std::size_t>(cell * 4 + 1)] = top;
-          p[static_cast<std::size_t>(cell * 4 + 2)] = under;
-          p[static_cast<std::size_t>(cell * 4 + 3)] = top;
-        }
-        return true;
-      }
-      const int pedal = anchor - 12;
-      if (pedal < line_floor)
-        return false;
-      const bool opens_low = variant == 1;
-      if (opens_low && prev_last >= 0 && std::abs(prev_last - pedal) > kMaxLineLeap)
-        return false;
-      const int closing = walk(anchor, -3, harmonic);
-      if (landing_lo >= 0) {
-        if (std::abs(closing - landing_lo) > kMaxLineLeap ||
-            std::abs(closing - (landing_hi - 1)) > kMaxLineLeap)
-          return false;
-      } else {
-        if (barWindowLo(bar + 1) > window_lo)
-          return false;
-        int next_anchors[3];
-        realizedAnchorsForBar(bar + 1, anchor, next_anchors);
-        const Tick next_bar_tick = static_cast<Tick>(bar + 1) * kTicksPerBar;
-        for (const int next_anchor : next_anchors) {
-          for (const int opening : {next_anchor, next_anchor - 12}) {
-            if (rule_helpers::isForbiddenMelodicLeap(
-                    static_cast<std::uint8_t>(closing), static_cast<std::uint8_t>(opening),
-                    out.harmony, next_bar_tick - kSix, next_bar_tick))
-              return false;
-          }
-        }
-      }
-      for (int cell = 0; cell < 4; ++cell) {
-        const int top = walk(anchor, -cell, harmonic);
-        const int under = walk(anchor, -cell - 1, harmonic);
-        const bool upper_only = cell == 0 && !opens_low;
-        p[static_cast<std::size_t>(cell * 4 + 0)] = upper_only ? top : pedal;
-        p[static_cast<std::size_t>(cell * 4 + 1)] = upper_only ? under : top;
-        p[static_cast<std::size_t>(cell * 4 + 2)] = upper_only ? top : under;
-        p[static_cast<std::size_t>(cell * 4 + 3)] = upper_only ? under : top;
-      }
-      return true;
-    };
-    // Forbidden note-to-note leaps the line itself would sound, and leaps
-    // wider than kMaxLineLeap: every step in the bar, the seam from the previous
-    // bar's last note, and (final figuration bar) the step into both the
-    // written leading tone and the trill's opening note.
-    auto note_faults = [&](const std::array<int, 16>& p) {
+    // Weighted faults of the bar's steps, its opening seam and (final figuration bar) the
+    // steps into both the written leading tone and the trill's opening note. Forbidden
+    // leaps and leaps wider than kMaxLineLeap outweigh any number of repeated notes.
+    const auto note_faults = [&](const BarPitches& p) {
+      constexpr int kLeapFault = kNotesPerBar + 1;
       int faults = 0;
       const Tick bar_tick = static_cast<Tick>(bar) * kTicksPerBar;
       for (int slot = 0; slot < kNotesPerBar; ++slot) {
@@ -704,8 +550,9 @@ HarnessFixture buildCelloPreludeForm(const ResolvedRequest& req) {
                           rule_helpers::isForbiddenMelodicLeap(
                               static_cast<std::uint8_t>(from), static_cast<std::uint8_t>(to),
                               out.harmony, to_tick - kSix, to_tick))) {
-          ++faults;
+          faults += kLeapFault;
         }
+        faults += to == from ? 1 : 0;
       }
       if (landing_lo >= 0) {
         const Tick to_tick = bar_tick + kTicksPerBar;
@@ -714,12 +561,12 @@ HarnessFixture buildCelloPreludeForm(const ResolvedRequest& req) {
               rule_helpers::isForbiddenMelodicLeap(static_cast<std::uint8_t>(p[15]),
                                                    static_cast<std::uint8_t>(landing), out.harmony,
                                                    to_tick - kSix, to_tick)) {
-            ++faults;
+            faults += kLeapFault;
           }
         }
         // An octave onto the held leading tone ranks behind every other approach.
         if (std::abs(p[15] - (landing_hi - 1)) == 12)
-          ++faults;
+          faults += kLeapFault;
       }
       return faults;
     };
@@ -728,7 +575,7 @@ HarnessFixture buildCelloPreludeForm(const ResolvedRequest& req) {
     // (including the seam from the previous bar's last cell), implicit parallel
     // perfects, and the solo compass -- for the cadential landing too, whose
     // trill spans the lower turn note (tonic - 3) up to the tonic.
-    auto cells_safe = [&](const std::array<int, 16>& p) {
+    const auto cells_safe = [&](const BarPitches& p) {
       int lo[4];
       int hi[4];
       for (int cell = 0; cell < 4; ++cell) {
@@ -783,132 +630,14 @@ HarnessFixture buildCelloPreludeForm(const ResolvedRequest& req) {
       }
       return true;
     };
-    std::array<int, 16> pitches{};
-    bool placed = false;
-    // The figure preference walks with bar AND cycle: a plain bar % 4 stride
-    // is 4-periodic and would hand every cycle's first bar (the 4-bar grid)
-    // the same figure, freezing the cycle-opening contour the rotation
-    // exists to vary. The character orders the first four figures before the
-    // rotation walks them (the outline follows them in every order), so the same
-    // bar reaches for a different texture
-    // per character; the uniform sixteenth flow is the form's identity, so
-    // texture is the only axis on which the characters can differ here.
-    // Unsigned arithmetic: a seed at or above 2^31 cast to int is negative, and
-    // a negative preference would leave every figure branch unmatched.
-    const int pref = static_cast<int>(detail::figureChoice(
-        req.character, 5,
-        req.seed + static_cast<std::uint32_t>(bar) + static_cast<std::uint32_t>(cycle)));
-    // Per-bar variant rotations, each from its own seed-drawn offset. They walk
-    // bar alone, the anchor and the figure preference bar + cycle, so no two
-    // decisions of one bar turn together. The character offsets each rotation:
-    // independent draws from a few members coincide, the offset keeps them apart.
-    const auto rotation = [&](SeedDecision decision, std::uint32_t count) {
-      return static_cast<int>((seedChoice(req.seed, decision, count) +
-                               static_cast<std::uint32_t>(req.character) +
-                               static_cast<std::uint32_t>(bar)) %
-                              count);
-    };
-    const int osc_turn = rotation(SeedDecision::kLinearCellPhase, 3u);
-    const int arch_turn = rotation(SeedDecision::kLinearArchOrder, 4u);
-    const int row_turn = rotation(SeedDecision::kLinearThirdsRow, 4u);
-    const int pedal_turn = rotation(SeedDecision::kLinearPedalTurn, 2u);
-    const int outline_turn = rotation(SeedDecision::kLinearOutlineTurn, 4u);
     // Whether the piece has already stated this bar. Two repeats stay fresh, as
     // the idiom keeps them: an echo of the bar just heard, and the opening bar
     // returning among the last four figuration bars.
-    auto already_stated = [&](const std::array<int, 16>& p) {
+    const auto already_stated = [&](const BarPitches& p) {
       for (std::size_t idx = 0; idx < stated_bars.size(); ++idx) {
         const bool echo = idx + 1 == stated_bars.size();
         const bool reprise = idx == 0 && bar >= bars - 6;
         if (stated_bars[idx] == p && !echo && !reprise)
-          return true;
-      }
-      return false;
-    };
-    // The cell-safe candidate with the fewest faulty note steps, kept for the
-    // case where none is both clean and fresh. A clean bar the piece has
-    // already stated is recorded here too, so restating ranks behind every
-    // fresh candidate and never leaves the bar empty.
-    int best_faults = kNotesPerBar + 3;
-    int best_oidx = -1;
-    std::array<int, 16> best_pitches{};
-    int anchor_idx = 0;
-    bool restated = false;  // the last candidate was clean but already stated.
-    auto accept = [&]() {
-      restated = false;
-      if (!cells_safe(pitches))
-        return false;
-      const int faults = note_faults(pitches);
-      if (faults < best_faults) {
-        best_faults = faults;
-        best_oidx = anchor_idx;
-        best_pitches = pitches;
-      }
-      restated = faults == 0 && already_stated(pitches);
-      return faults == 0 && !restated;
-    };
-    // The dropped pedal registers come first, in a seed-drawn order: they carry
-    // the line's depth and clear their seam vets least often. The anchor-level
-    // pedal follows, so every available register is tried before the figure
-    // falls through.
-    auto try_bariolage = [&]() {
-      for (int turn = 0; turn < 3; ++turn) {
-        const int variant = turn < 2 ? 1 + (pedal_turn + turn) % 2 : 0;
-        if (pedal_bariolage_bar(pitches, variant) && accept())
-          return true;
-      }
-      return false;
-    };
-    // Bariolage follows the oscillation in the walk, so it is the first
-    // fallback of the plainest figure. Each figure offers its drawn variant and
-    // walks on to its others only past a bar already stated; `every_variant`
-    // walks them all regardless.
-    auto try_figures = [&](bool every_variant) {
-      auto try_variants = [&](int count, const auto& write) {
-        for (int turn = 0; turn < count; ++turn) {
-          write(turn);
-          if (accept())
-            return true;
-          if (!every_variant && !restated)
-            return false;
-        }
-        return false;
-      };
-      for (int attempt = 0; attempt < 5; ++attempt) {
-        bool fresh = false;
-        switch ((pref + attempt) % 5) {
-          case 0:
-            // Three cell phases at the drawn reach, then at the other one.
-            fresh = try_variants(6, [&](int turn) {
-              oscillation_at(pitches, turn < 3 ? reach : 5 - reach, (osc_turn + turn) % 3);
-            });
-            break;
-          case 1:
-            fresh = try_bariolage();
-            break;
-          case 2:
-            // The two half-bar arches, then the rising and falling sequences.
-            fresh = try_variants(4, [&](int turn) {
-              const int variant = (arch_turn + turn) % 4;
-              if (variant < 2)
-                run_triangle_bar(pitches, variant != 0);
-              else
-                run_sequence_bar(pitches, variant == 3);
-            });
-            break;
-          case 3:
-            fresh = try_variants(
-                4, [&](int turn) { broken_thirds_bar(pitches, (row_turn + turn) % 4); });
-            break;
-          default: {
-            const int bass = outline_bass();
-            fresh = bass >= 0 && try_variants(4, [&](int turn) {
-                      outline_bar(pitches, bass, (outline_turn + turn) % 4);
-                    });
-            break;
-          }
-        }
-        if (fresh)
           return true;
       }
       return false;
@@ -926,39 +655,49 @@ HarnessFixture buildCelloPreludeForm(const ResolvedRequest& req) {
     const VoiceId solo_flow_voice = 0;
     const bool opens_on_turn =
         final_figuration_bar && cadenceTrillOpensVonUnten(req.seed, bars - 2, solo_flow_voice);
-    auto use_anchor = [&](int oidx) {
-      anchor_idx = oidx;
-      anchor = cand_anchors[anchor_order[oidx]];
+    const auto aim_landing = [&](int anchor) {
       if (final_figuration_bar) {
         landing_hi = landingTonicFor(anchor);
         landing_lo = landing_hi - (opens_on_turn ? 3 : 1);
       }
     };
-    // Realized triad-tone anchors in the drawn order, the four figures per
-    // anchor; a later chord tone only when no figure on an earlier one is fresh.
-    // Restating a clean bar ranks ahead of climbing for a fresh one.
-    for (int oidx = 0; oidx < 3 && !placed; ++oidx) {
-      if (best_faults == 0 && climb(anchor_order[oidx]) > 0)
-        break;
-      use_anchor(oidx);
-      placed = try_figures(/*every_variant=*/false);
+    const auto judge = [&](const BarPitches& candidate, int anchor) {
+      aim_landing(anchor);
+      if (!cells_safe(candidate) || note_faults(candidate) != 0)
+        return BarVerdict::kRefused;
+      return already_stated(candidate) ? BarVerdict::kStated : BarVerdict::kFresh;
+    };
+    const int leading_pc = leadingPcAt(out.harmony, static_cast<Tick>(bar) * kTicksPerBar);
+    const cello::BarFrame frame = {anchors,       chord,     mode,      line_floor,
+                                   window_lo - 2, prev_last, leading_pc};
+    std::optional<cello::ChosenBar> chosen = figures.choose(frame, judge);
+    if (!chosen) {
+      // The oscillation with the fewest faults, a fresh one before one already stated.
+      const int osc_turn = static_cast<int>(
+          (seedChoice(req.seed, SeedDecision::kLinearCellPhase, 3u) +
+           static_cast<std::uint32_t>(req.character) + static_cast<std::uint32_t>(bar)) %
+          3u);
+      chosen = {oscillation_at(anchors[0], reach, osc_turn), anchors[0]};
+      int least = std::numeric_limits<int>::max();
+      for (int turn = 0; turn < 6; ++turn) {
+        const int anchor = anchors[static_cast<std::size_t>(turn % 3)];
+        const int hung = turn < 3 ? anchor : cello::anchorTowardLine(anchor, prev_last);
+        aim_landing(anchor);
+        for (int shape = 0; shape < 6; ++shape) {
+          const BarPitches candidate =
+              oscillation_at(hung, shape < 3 ? reach : 5 - reach, (osc_turn + shape) % 3);
+          if (!cells_safe(candidate))
+            continue;
+          const int cost = 2 * note_faults(candidate) + (already_stated(candidate) ? 1 : 0);
+          if (cost < least) {
+            least = cost;
+            chosen = {candidate, anchor};
+          }
+        }
+      }
     }
-    // No drawn variant is clean on any anchor: walk every variant. That reaches
-    // the third-wide oscillation, which cannot outline the tritone a fourth-wide
-    // one does from the sixth degree.
-    for (int oidx = 0; oidx < 3 && !placed && best_faults != 0; ++oidx) {
-      use_anchor(oidx);
-      placed = try_figures(/*every_variant=*/true);
-    }
-    if (!placed && best_oidx >= 0) {
-      use_anchor(best_oidx);
-      pitches = best_pitches;
-      placed = true;
-    }
-    if (!placed) {
-      use_anchor(0);
-      oscillation_at(pitches, reach, osc_turn);  // constant-stream fallback.
-    }
+    const BarPitches& pitches = chosen->pitches;
+    figures.append(prev_last, pitches, leading_pc);
     for (int slot = 0; slot < kNotesPerBar; ++slot) {
       MaterialNote mn;
       mn.start_tick = static_cast<Tick>(bar) * kTicksPerBar + static_cast<Tick>(slot) * kSix;
@@ -969,7 +708,7 @@ HarnessFixture buildCelloPreludeForm(const ResolvedRequest& req) {
     prev_cell_lo = std::min({pitches[12], pitches[13], pitches[14], pitches[15]});
     prev_cell_hi = std::max({pitches[12], pitches[13], pitches[14], pitches[15]});
     prev_last = pitches[15];
-    prev_anchor = anchor;  // voice-lead the next bar from this bar's anchor.
+    prev_anchor = chosen->anchor;  // voice-lead the next bar from this bar's anchor.
     stated_bars.push_back(pitches);
   }
 

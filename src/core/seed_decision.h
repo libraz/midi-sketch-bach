@@ -45,8 +45,6 @@ enum class SeedDecision : std::uint32_t {
   kLinearAnchor = 28,
   kLinearReach = 29,
   kLinearCellPhase = 30,
-  kLinearArchOrder = 31,
-  kLinearThirdsRow = 32,
   kGroundPassingDirection = 33,
   kGroundPassingSlot = 34,
   kGoldbergFigure = 36,
@@ -55,7 +53,6 @@ enum class SeedDecision : std::uint32_t {
   kEpisodeChainHost = 39,
   kEpisodeChainStart = 40,
   kChoraleNeighbourSide = 41,
-  kLinearOutlineTurn = 42,
   kLinearSpreadForm = 50,
   kLinearSpreadRate = 51,
   kLinearSpread = 52,
@@ -63,6 +60,10 @@ enum class SeedDecision : std::uint32_t {
   kGoldbergBassLayout = 44,
   kTrioShapePhase = 46,
   kTrioBassRoute = 47,
+  kLinearKindMix = 60,
+  kLinearReturnShare = 61,
+  kLinearBarFigure = 62,
+  kLinearBarKind = 63,
 };
 
 /// @brief Independent 32-bit draw for one decision of one piece.

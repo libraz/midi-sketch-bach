@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "composer/arc.h"
+#include "composer/cello_figures.h"
 #include "composer/composer.h"
 #include "composer/figuration.h"
 #include "composer/form_director.h"
@@ -229,7 +230,7 @@ TEST(FormLinearCello, FinalBarHarmonyIsTonic) {
   }
 }
 
-// The cello line mixes running figuration with pedal-point bariolage (the
+// The cello line mixes running figuration with returning tones (the
 // BWV1007 note language): most adjacent sixteenths move by a step or small
 // skip, and the bars opened into two registers add deliberate leaps between
 // them. Across the six solo-cello preludes a work takes 0.09 to 0.205 of its
@@ -264,9 +265,7 @@ TEST(FormLinearCello, StepsStayDominantOverLeaps) {
 // Every note-to-note step of the composed line, bar seams included, is free of
 // the forbidden melodic leaps (tritone, major seventh, augmented second in
 // minor). The figure vet reads single notes as well as the per-cell streams, so
-// a figure whose cells are smooth but whose notes leap -- the bariolage's
-// pedal-to-seventh, a fourth-wide oscillation from the sixth degree -- never
-// ships.
+// a figure whose cells are smooth but whose notes leap never ships.
 TEST(FormLinearCello, EveryNoteStepAvoidsForbiddenLeaps) {
   for (SubjectCharacter character : {SubjectCharacter::Severe, SubjectCharacter::Playful,
                                      SubjectCharacter::Noble, SubjectCharacter::Restless}) {
@@ -322,11 +321,11 @@ constexpr std::array<SubjectCharacter, 4> kCharacters = {
      SubjectCharacter::Restless}};
 
 // The solo-suite preludes span an octave or more in most bars and reach the
-// low strings; the chord outline, the across-bar runs and the bariolage pedal
-// dropped an octave give this line that depth. Across the sweep a share of the
+// low strings; the figures hung an octave lower and the bars opened into two
+// registers give this line that depth. Across the sweep a share of the
 // sixteenth bars spans an octave, and most pieces reach below B2 without
 // leaving the cello's compass.
-TEST(FormLinearCello, BariolagePedalReachesTheLowStrings) {
+TEST(FormLinearCello, LineReachesTheLowStrings) {
   int wide_bars = 0;
   int figuration_bars = 0;
   int low_pieces = 0;
@@ -380,22 +379,29 @@ std::vector<std::vector<int>> figurationBars(const std::vector<NoteEvent>& notes
   return out;
 }
 
-// The step contour of a chord-outline bar's two-beat unit, or empty when the bar
-// is no outline: an outline repeats its two-beat unit and spans more than an
-// octave within a beat.
-std::vector<int> outlineContour(const std::vector<int>& bar) {
-  bool beat_wide = false;
-  for (std::size_t cell = 0; cell < 4; ++cell) {
-    const auto first = bar.begin() + static_cast<std::ptrdiff_t>(cell * 4);
-    const auto [lo, hi] = std::minmax_element(first, first + 4);
-    beat_wide = beat_wide || *hi - *lo > 12;
-  }
-  if (!beat_wide || !std::equal(bar.begin(), bar.begin() + 8, bar.begin() + 8))
-    return {};
-  std::vector<int> contour;
-  for (std::size_t idx = 1; idx < 8; ++idx)
-    contour.push_back(bar[idx] > bar[idx - 1] ? 1 : bar[idx] < bar[idx - 1] ? -1 : 0);
-  return contour;
+cello::BarPitches barPitches(const std::vector<int>& bar) {
+  cello::BarPitches out{};
+  std::copy_n(bar.begin(), out.size(), out.begin());
+  return out;
+}
+
+// The scale letter of a pitch in C, counted across octaves: raised and lowered sixths
+// and sevenths of the minor share a letter.
+int letterOf(int pitch, bool minor) {
+  constexpr std::array<int, 12> kMajorLetters = {{0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6}};
+  constexpr std::array<int, 12> kMinorLetters = {{0, 0, 1, 2, 2, 3, 3, 4, 5, 5, 6, 6}};
+  const auto pitch_class = static_cast<std::size_t>(pitch % 12);
+  return 7 * (pitch / 12) + (minor ? kMinorLetters : kMajorLetters)[pitch_class];
+}
+
+// A half bar as a figure: its seven steps, counted in scale letters.
+using HalfSteps = std::array<int, 7>;
+
+HalfSteps halfSteps(const std::vector<int>& bar, std::size_t half, bool minor) {
+  HalfSteps steps{};
+  for (std::size_t idx = 0; idx < steps.size(); ++idx)
+    steps[idx] = letterOf(bar[half * 8 + idx + 1], minor) - letterOf(bar[half * 8 + idx], minor);
+  return steps;
 }
 
 // Every character in both modes reaches a bar wider than an octave at medium
@@ -415,23 +421,405 @@ TEST(FormLinearCello, EveryCharacterSpansMoreThanAnOctave) {
   }
 }
 
-// The seed reaches the outline itself: across the seeds of one character and
-// mode the outline bars take more than one shape or order.
+// The seed reaches the figures themselves: six seeds in a row trace six different
+// outlines, and few of their half-bar figures are heard in more than one of the six.
+// Bach's six cello preludes keep nine tenths of their half-bar figures to themselves.
 TEST(FormLinearCello, SeedsVaryTheOutline) {
   for (SubjectCharacter character : kCharacters) {
     for (bool minor : kMinorFlags) {
-      std::set<std::vector<int>> contours;
-      for (std::uint32_t seed : kSeeds) {
-        for (const std::vector<int>& bar : figurationBars(celloLine(character, seed, minor, 32))) {
-          std::vector<int> contour = outlineContour(bar);
-          if (!contour.empty())
-            contours.insert(std::move(contour));
+      for (std::uint32_t first_seed : {1u, 6u, 12u}) {
+        std::set<std::vector<int>> outlines;
+        std::map<HalfSteps, int> pieces_with;
+        for (std::uint32_t seed = first_seed; seed < first_seed + 6; ++seed) {
+          std::vector<int> outline;
+          std::set<HalfSteps> own;
+          for (const std::vector<int>& bar :
+               figurationBars(celloLine(character, seed, minor, 32))) {
+            for (std::size_t slot = 1; slot < bar.size(); ++slot)
+              outline.push_back((bar[slot] > bar[slot - 1]) - (bar[slot] < bar[slot - 1]));
+            own.insert(halfSteps(bar, 0, minor));
+            own.insert(halfSteps(bar, 1, minor));
+          }
+          outlines.insert(std::move(outline));
+          for (const HalfSteps& figure : own)
+            ++pieces_with[figure];
         }
+        const std::string where = "character=" + std::to_string(static_cast<int>(character)) +
+                                  " minor=" + std::to_string(minor) +
+                                  " first seed=" + std::to_string(first_seed);
+        EXPECT_EQ(outlines.size(), 6u) << where;
+        const auto shared = std::count_if(pieces_with.begin(), pieces_with.end(),
+                                          [](const auto& entry) { return entry.second > 1; });
+        EXPECT_LE(static_cast<std::size_t>(shared) * 10, pieces_with.size())
+            << where << ": " << shared << " of " << pieces_with.size();
       }
-      EXPECT_GE(contours.size(), 2u)
-          << "character=" << static_cast<int>(character) << " minor=" << minor;
     }
   }
+}
+
+// A returning-tone bar sounds one tone at every other place, now and then leaving one out:
+// nine such bars in ten hold it at six or more of the eight.
+TEST(FormLinearCello, ReturningToneHoldsEveryOtherPlace) {
+  std::size_t returning_bars = 0;
+  std::size_t held_bars = 0;
+  for (SubjectCharacter character : kCharacters) {
+    for (std::uint32_t seed = 1; seed <= 12; ++seed) {
+      for (bool minor : kMinorFlags) {
+        for (const std::vector<int>& bar : figurationBars(celloLine(character, seed, minor, 32))) {
+          if (cello::readBarKind(barPitches(bar)) != cello::BarKind::kReturningTone)
+            continue;
+          ++returning_bars;
+          int most_held = 0;
+          for (const int tone : bar) {
+            int held = 0;
+            for (std::size_t half = 0; half < 2; ++half) {
+              std::array<int, 2> places{};
+              for (std::size_t slot = 0; slot < 8; ++slot)
+                places[slot % 2] += bar[half * 8 + slot] == tone ? 1 : 0;
+              held += std::max(places[0], places[1]);
+            }
+            most_held = std::max(most_held, held);
+          }
+          held_bars += most_held >= 6 ? 1 : 0;
+        }
+      }
+    }
+  }
+  ASSERT_GT(returning_bars, 0u);
+  EXPECT_GE(held_bars * 10, returning_bars * 9) << held_bars << " of " << returning_bars;
+}
+
+// Whether a bar is the fallback oscillation: four cells over one anchor, the step above it
+// and one reach, in three rotating shapes. Read off the finished line, where one opened into
+// two registers no longer shows.
+bool isOscillation(const std::vector<int>& bar) {
+  constexpr int kRoles[3][4] = {{0, 1, 2, 1}, {0, 2, 1, 2}, {0, 1, 0, 2}};
+  for (std::size_t phase = 0; phase < 3; ++phase) {
+    std::array<int, 3> tones = {{-1, -1, -1}};
+    bool matches = true;
+    for (std::size_t slot = 0; slot < bar.size() && matches; ++slot) {
+      int& tone = tones[static_cast<std::size_t>(kRoles[(phase + slot / 4) % 3][slot % 4])];
+      if (tone < 0)
+        tone = bar[slot];
+      matches = tone == bar[slot];
+    }
+    if (matches && tones[0] < tones[1] && tones[1] < tones[2])
+      return true;
+  }
+  return false;
+}
+
+// Every kind of bar is heard across the sweep, and the oscillation a bar falls back to
+// when no figure fits stays under one bar in two hundred.
+TEST(FormLinearCello, EveryKindSoundsAndTheFallbackStaysRare) {
+  std::array<std::size_t, cello::kBarKindCount> kinds{};
+  std::size_t total = 0;
+  std::size_t oscillations = 0;
+  for (SubjectCharacter character : kCharacters) {
+    for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+      for (bool minor : kMinorFlags) {
+        for (const std::vector<int>& bar : figurationBars(celloLine(character, seed, minor, 64))) {
+          ++total;
+          ++kinds[static_cast<std::size_t>(cello::readBarKind(barPitches(bar)))];
+          oscillations += isOscillation(bar) ? 1 : 0;
+        }
+      }
+    }
+  }
+  for (std::size_t kind = 0; kind < kinds.size(); ++kind)
+    EXPECT_GE(kinds[kind] * 10, total) << "kind " << kind;
+  EXPECT_LE(oscillations * 200, total) << oscillations << " of " << total;
+}
+
+TEST(CelloFigures, BarKindIsReadFromItsMoves) {
+  using cello::BarKind;
+  using cello::readBarKind;
+  // Nine places of sixteen under a tone left and taken again; then seven, a run.
+  EXPECT_EQ(readBarKind({48, 50, 48, 52, 48, 50, 48, 52, 48, 53, 55, 57, 59, 60, 62, 64}),
+            BarKind::kReturningTone);
+  EXPECT_EQ(readBarKind({48, 50, 48, 52, 48, 50, 48, 53, 55, 48, 50, 52, 53, 55, 57, 59}),
+            BarKind::kScale);
+  // Nine steps of fifteen moves are a run; eight, with seven skips, a mixture.
+  EXPECT_EQ(readBarKind({48, 50, 52, 53, 55, 57, 59, 60, 62, 64, 60, 64, 67, 64, 60, 55}),
+            BarKind::kScale);
+  EXPECT_EQ(readBarKind({48, 50, 52, 53, 55, 57, 59, 60, 62, 65, 60, 64, 67, 64, 60, 55}),
+            BarKind::kMixed);
+  // Nine skips of fifteen moves break a chord.
+  EXPECT_EQ(readBarKind({48, 52, 55, 60, 64, 67, 64, 60, 55, 52, 50, 52, 53, 55, 57, 59}),
+            BarKind::kBrokenChord);
+}
+
+// A leap is alternating inside a swing between two near-still tones, running when it neither
+// swings nor goes out for one note and back.
+TEST(CelloFigures, LeapsAreCountedByTheirFigure) {
+  const auto counts = [](const std::vector<int>& line) {
+    const cello::LeapCounts found = cello::countLeaps(line, 0);
+    return std::pair<int, int>(found.alternating, found.running);
+  };
+  // Three leaps of a swing; a third of drift on one side still counts, a fourth ends it.
+  EXPECT_EQ(counts({48, 60, 48, 60, 62, 64}), std::make_pair(3, 0));
+  EXPECT_EQ(counts({48, 60, 52, 64, 65, 67}), std::make_pair(2, 0));
+  EXPECT_EQ(counts({48, 60, 48, 65, 67, 69}), std::make_pair(0, 1));
+  // One note out and back is neither; a leap that goes on is running.
+  EXPECT_EQ(counts({48, 50, 62, 50, 52, 53}), std::make_pair(0, 0));
+  EXPECT_EQ(counts({48, 50, 62, 64, 65, 67}), std::make_pair(0, 1));
+  // A leap counts in the bar it lands in.
+  std::vector<int> line(17, 48);
+  line.back() = 60;
+  EXPECT_EQ(cello::countLeaps(line, 0).running, 0);
+  EXPECT_EQ(cello::countLeaps(line, 1).running, 1);
+}
+
+// Eleven bars hold 28 alternating leaps and forty-one hold 36, wherever the bar lies in them.
+TEST(CelloFigures, AlternationIsCappedByTheStretchOfBars) {
+  std::vector<cello::LeapCounts> bars(60);
+  bars[20].alternating = 14;
+  bars[30].alternating = 14;
+  EXPECT_TRUE(cello::alternationWithinIdiom(bars, 20, 20));
+  EXPECT_TRUE(cello::alternationWithinIdiom(bars, 30, 30));
+  bars[25].alternating = 1;
+  for (std::size_t bar = 20; bar <= 30; ++bar)
+    EXPECT_FALSE(cello::alternationWithinIdiom(bars, bar, bar)) << bar;
+  bars[25].alternating = 0;
+  bars[60 - 1].alternating = 8;
+  EXPECT_TRUE(cello::alternationWithinIdiom(bars, 59, 59));
+  bars[59].alternating = 9;
+  EXPECT_FALSE(cello::alternationWithinIdiom(bars, 59, 59));
+  // One bar further apart, no forty-one bars hold all three.
+  bars[20].alternating = 0;
+  bars[18].alternating = 14;
+  EXPECT_TRUE(cello::alternationWithinIdiom(bars, 59, 59));
+}
+
+// A bar can add a leap to the one before it: the stretch that ends there is read as well.
+TEST(CelloFigures, AlternationIsReadAroundEveryBarThatChanged) {
+  std::vector<cello::LeapCounts> bars(13);
+  bars[1].alternating = 28;
+  EXPECT_TRUE(cello::alternationWithinIdiom(bars, 11, 12));
+  bars[11].alternating = 1;
+  EXPECT_TRUE(cello::alternationWithinIdiom(bars, 12, 12));
+  EXPECT_FALSE(cello::alternationWithinIdiom(bars, 11, 12));
+}
+
+// Each aligned block of six seeds draws the six mixes and each of five the five return
+// shares, and no two characters share either at one seed.
+TEST(CelloFigures, DrawsRepeatOnlyAcrossSeedBlocks) {
+  const std::size_t mixes = cello::kKindMixes.size();
+  const std::size_t shares = cello::kReturnPercents.size();
+  for (SubjectCharacter character : kCharacters) {
+    for (std::uint32_t block : {0u, 1u, 7u, 1000u, 700000000u}) {
+      std::set<std::size_t> drawn_mixes;
+      std::set<std::size_t> drawn_shares;
+      for (std::uint32_t pos = 0; pos < mixes; ++pos)
+        drawn_mixes.insert(
+            cello::drawPiece(block * static_cast<std::uint32_t>(mixes) + pos, character).mix);
+      for (std::uint32_t pos = 0; pos < shares; ++pos)
+        drawn_shares.insert(
+            cello::drawPiece(block * static_cast<std::uint32_t>(shares) + pos, character).returns);
+      EXPECT_EQ(drawn_mixes.size(), mixes) << "block " << block;
+      EXPECT_EQ(drawn_shares.size(), shares) << "block " << block;
+    }
+  }
+  for (std::uint32_t seed = 0; seed < 64; ++seed) {
+    std::set<std::size_t> drawn_mixes;
+    std::set<std::size_t> drawn_shares;
+    for (SubjectCharacter character : kCharacters) {
+      const cello::PieceDraw drawn = cello::drawPiece(seed, character);
+      drawn_mixes.insert(drawn.mix);
+      drawn_shares.insert(drawn.returns);
+    }
+    EXPECT_EQ(drawn_mixes.size(), kCharacters.size()) << "seed " << seed;
+    EXPECT_EQ(drawn_shares.size(), kCharacters.size()) << "seed " << seed;
+  }
+}
+
+// A line of figures over I-vi-IV-V in C major, each bar judged on its own steps only.
+std::vector<std::vector<int>> figureLine(std::uint32_t seed, SubjectCharacter character, int bars) {
+  constexpr std::array<detail::ChordSpec, 4> kChords = {
+      {{0, false}, {9, true}, {5, false}, {7, false}}};
+  constexpr std::array<std::array<int, 3>, 4> kAnchors = {
+      {{{48, 52, 55}}, {{57, 48, 52}}, {{53, 57, 48}}, {{55, 47, 50}}}};
+  cello::PieceFigures figures(seed, character);
+  std::vector<std::vector<int>> line;
+  int previous = -1;
+  int wide_steps = 0;
+  for (int bar = 0; bar < bars; ++bar) {
+    const auto place = static_cast<std::size_t>(bar % 4);
+    const int leading_pc = place == 3 ? 11 : -1;
+    const cello::BarFrame frame = {kAnchors[place], kChords[place], detail::Mode::Major, 36, 41,
+                                   previous,        leading_pc};
+    const auto judge = [&](const cello::BarPitches& pitches, int /*anchor*/) {
+      int from = previous;
+      for (const int pitch : pitches) {
+        const int step = std::abs(pitch - from);
+        if (pitch < 36 || pitch > 81 ||
+            (from >= 0 && (step == 0 || step == 6 || step == 11 || step > 12)))
+          return cello::BarVerdict::kRefused;
+        from = pitch;
+      }
+      return cello::BarVerdict::kFresh;
+    };
+    const auto chosen = figures.choose(frame, judge);
+    EXPECT_TRUE(chosen.has_value()) << "seed " << seed << " bar " << bar;
+    if (!chosen)
+      break;
+    figures.append(previous, chosen->pitches, leading_pc);
+    wide_steps += cello::stepsPastFifth(previous, chosen->pitches);
+    EXPECT_FALSE(cello::pastWideStepCap(wide_steps, 16 * (bar + 1)))
+        << "seed " << seed << " bar " << bar << ": " << wide_steps;
+    line.emplace_back(chosen->pitches.begin(), chosen->pitches.end());
+    previous = chosen->pitches.back();
+  }
+  return line;
+}
+
+// No bar takes a line past the cap on steps wider than a fifth (figureLine checks each).
+TEST(CelloFigures, NoPiecePassesTheWideStepCap) {
+  for (SubjectCharacter character : kCharacters) {
+    for (std::uint32_t seed = 0; seed < 30; ++seed)
+      EXPECT_EQ(figureLine(seed, character, 64).size(), 64u) << "seed " << seed;
+  }
+}
+
+// A bar's kind follows from the piece and the bar's place: a line that has to try more
+// figures before one is accepted keeps the same succession of kinds.
+TEST(CelloFigures, KindsDoNotDependOnFiguresTried) {
+  const auto kinds_of = [](std::uint32_t seed, SubjectCharacter character, int refused_first) {
+    cello::PieceFigures figures(seed, character);
+    std::vector<cello::BarKind> kinds;
+    int previous = -1;
+    for (int bar = 0; bar < 32; ++bar) {
+      const cello::BarFrame frame = {{{48, 52, 55}}, {0, false}, detail::Mode::Major, 36, 41,
+                                     previous,       -1};
+      int judged = 0;
+      const auto chosen = figures.choose(frame, [&](const cello::BarPitches&, int /*anchor*/) {
+        return judged++ < refused_first ? cello::BarVerdict::kRefused : cello::BarVerdict::kFresh;
+      });
+      if (!chosen)
+        break;
+      figures.append(previous, chosen->pitches, frame.leading_pc);
+      kinds.push_back(cello::readBarKind(chosen->pitches));
+      previous = chosen->pitches.back();
+    }
+    return kinds;
+  };
+  for (SubjectCharacter character : kCharacters) {
+    for (std::uint32_t seed = 0; seed < 30; ++seed) {
+      const std::vector<cello::BarKind> kinds = kinds_of(seed, character, 0);
+      EXPECT_EQ(kinds.size(), 32u);
+      EXPECT_EQ(kinds, kinds_of(seed, character, 3)) << "seed " << seed;
+    }
+  }
+}
+
+// A leading tone is answered by the next tone of its own strand: the first within a major third
+// that is not the leading tone again, before the bar after next.
+TEST(CelloFigures, LeadingToneIsAnsweredInItsOwnStrand) {
+  struct Case {
+    const char* name;
+    std::size_t bars;
+    std::vector<std::pair<std::size_t, int>> tones;  // Slot and pitch; every other tone lies far.
+    int open;
+  };
+  const std::vector<Case> cases = {
+      {"tonic later in the bar", 3, {{3, 47}, {10, 48}}, 0},
+      {"another strand tone first", 3, {{3, 47}, {5, 43}, {6, 48}}, 1},
+      {"leading tone repeated", 3, {{3, 47}, {5, 47}, {6, 48}}, 0},
+      {"repeated and left", 3, {{3, 47}, {5, 47}, {6, 50}}, 2},
+      {"tonic in another octave only", 3, {{3, 47}, {5, 60}}, 1},
+      {"tonic in the next bar", 3, {{3, 47}, {31, 48}}, 0},
+      {"tonic in the bar after next", 3, {{3, 47}, {32, 48}}, 1},
+      {"line ends before the answer is due", 1, {{3, 47}}, 0},
+      {"no dominant", 3, {{19, 47}}, 0},
+  };
+  for (const Case& entry : cases) {
+    std::vector<int> line(entry.bars * cello::kBarSlots, 36);
+    for (const auto& [slot, pitch] : entry.tones)
+      line[slot] = pitch;
+    std::vector<int> leading_pcs(entry.bars, -1);
+    leading_pcs[0] = 11;
+    EXPECT_EQ(cello::openLeadingTones(line, leading_pcs, 0, entry.bars - 1), entry.open)
+        << entry.name;
+  }
+}
+
+// In Bach's cello preludes the leading tone is answered in its own strand in 19.2% of cases or
+// more in major (BWV 1010) and in 29.7% or more in minor (BWV 1008).
+TEST(FormLinearCello, LeadingTonesAreAnsweredAsOftenAsInBach) {
+  for (bool minor : kMinorFlags) {
+    std::ptrdiff_t leading = 0;
+    std::ptrdiff_t open = 0;
+    for (SubjectCharacter character : kCharacters) {
+      for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+        std::vector<int> line;
+        for (const std::vector<int>& bar : figurationBars(celloLine(character, seed, minor, 64)))
+          line.insert(line.end(), bar.begin(), bar.end());
+        const std::vector<int> leading_pcs(line.size() / cello::kBarSlots, 11);
+        leading +=
+            std::count_if(line.begin(), line.end(), [](int pitch) { return pitch % 12 == 11; });
+        open += cello::openLeadingTones(line, leading_pcs, 0, leading_pcs.size() - 1);
+      }
+    }
+    ASSERT_GT(leading, 0);
+    EXPECT_GE((leading - open) * 1000, leading * (minor ? 297 : 192))
+        << "minor=" << minor << " open " << open << " of " << leading;
+  }
+}
+
+// Bach's densest swings between two registers are BWV 1007's, 29 leaps in 160 notes and 37 in
+// 641; his most running leaps are a tenth of the notes, in BWV 1010. No long piece passes
+// either, the bars opened into two registers included.
+TEST(FormLinearCello, LeapsNeverCrowdPastBachsDensest) {
+  for (SubjectCharacter character : kCharacters) {
+    for (std::uint32_t seed = 1; seed <= 12; ++seed) {
+      for (bool minor : kMinorFlags) {
+        std::vector<int> line;
+        for (const NoteEvent& note : celloLine(character, seed, minor, 128))
+          line.push_back(note.pitch);
+        std::vector<cello::LeapCounts> leaps;
+        int running = 0;
+        for (std::size_t bar = 0; (bar + 1) * cello::kBarSlots <= line.size(); ++bar) {
+          leaps.push_back(cello::countLeaps(line, bar));
+          running += leaps.back().running;
+        }
+        const std::string where = "character=" + std::to_string(static_cast<int>(character)) +
+                                  " seed=" + std::to_string(seed) +
+                                  " minor=" + std::to_string(minor);
+        for (std::size_t bar = 0; bar < leaps.size(); ++bar)
+          EXPECT_TRUE(cello::alternationWithinIdiom(leaps, bar, bar)) << where << " bar " << bar;
+        EXPECT_LE(static_cast<std::size_t>(running) * 10, line.size()) << where;
+      }
+    }
+  }
+}
+
+// A piece returns to its own halves: bars open on a figure already heard about as often as
+// the share the piece drew, and most often where that share is largest.
+TEST(FormLinearCello, PieceReturnsToItsHalvesNearItsDrawnShare) {
+  std::array<double, cello::kReturnPercents.size()> heard_percent{};
+  std::array<int, cello::kReturnPercents.size()> pieces{};
+  for (SubjectCharacter character : kCharacters) {
+    for (std::uint32_t seed = 1; seed <= 30; ++seed) {
+      const auto bars = figurationBars(celloLine(character, seed, /*minor=*/false, 64));
+      ASSERT_FALSE(bars.empty());
+      std::set<HalfSteps> known;
+      int heard = 0;
+      for (const std::vector<int>& bar : bars) {
+        const HalfSteps opening = halfSteps(bar, 0, /*minor=*/false);
+        heard += known.count(opening) > 0 ? 1 : 0;
+        known.insert(opening);
+        known.insert(halfSteps(bar, 1, /*minor=*/false));
+      }
+      const std::size_t share = cello::drawPiece(seed, character).returns;
+      heard_percent[share] += 100.0 * heard / static_cast<double>(bars.size());
+      ++pieces[share];
+    }
+  }
+  for (std::size_t share = 0; share < pieces.size(); ++share) {
+    ASSERT_GT(pieces[share], 0);
+    EXPECT_NEAR(heard_percent[share] / pieces[share], cello::kReturnPercents[share], 15.0);
+  }
+  EXPECT_LT(heard_percent.front() / pieces.front() + 20.0, heard_percent.back() / pieces.back());
 }
 
 // The solo-cello preludes leap past the octave between their two registers: 0.6%
@@ -524,6 +912,28 @@ TEST(FormLinearCello, StepwiseBarsKeepTheirSeams) {
     }
   }
   EXPECT_GT(seams, 0u);
+}
+
+// A returning tone that opens a lower register moves whole or not at all, so few bars strike
+// one tone three times and its lower octave three times; the broken chords that do are left.
+TEST(FormLinearCello, FewBarsStrikeOneToneInTwoOctaves) {
+  std::size_t total = 0;
+  std::size_t split = 0;
+  for (SubjectCharacter character : kCharacters) {
+    for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+      for (bool minor : kMinorFlags) {
+        for (const std::vector<int>& bar : figurationBars(celloLine(character, seed, minor, 64))) {
+          ++total;
+          split += std::any_of(bar.begin(), bar.end(), [&](int tone) {
+            return std::count(bar.begin(), bar.end(), tone) >= 3 &&
+                   std::count(bar.begin(), bar.end(), tone - 12) >= 3;
+          });
+        }
+      }
+    }
+  }
+  ASSERT_GT(total, 0u);
+  EXPECT_LE(split * 18, total) << split << " of " << total;
 }
 
 // The tones of the lower register form a line: next to every step past an octave
@@ -657,12 +1067,9 @@ TEST(FormLinearCello, SoundsInsideTheSoloCompassInEveryKey) {
   }
 }
 
-// The cello's per-beat cell contour rotates per 4-bar cycle: consecutive
-// cycles trace distinct figures, locked via the cell's interval signature
-// (pitch deltas from the cell's first note). Every shape still opens on the
-// anchor, so the implicit-stream invariants (per-cell min/max constant within
-// the bar) keep holding -- asserted by the existing suite; here only the
-// rotation itself is locked.
+// The cello's per-beat cell contour varies across 4-bar cycles: the cycles' opening
+// cells trace distinct figures, read via the cell's interval signature (pitch deltas
+// from the cell's first note).
 TEST(FormLinearCello, CellContourRotatesAcrossCycles) {
   for (std::uint32_t seed : kSeeds) {
     const ComposeResult r = build(FormType::CelloPrelude, seed, /*is_minor=*/false, 32, nullptr);
@@ -689,9 +1096,8 @@ TEST(FormLinearCello, CellContourRotatesAcrossCycles) {
 // A long (64-bar) cello line keeps its melodic-interval BIGRAM surface spread:
 // the reference corpus's most common bigram carries only ~2.6% of the mass,
 // while a single figure looped bar after bar concentrates >12% on one pendulum
-// bigram. The four-figure rotation (oscillation with per-cell shapes, half-bar
-// run arches, broken-third chains, bariolage) holds the top bigram at or below
-// a tenth of all transitions.
+// bigram. The piece's own mix of runs, returning tones, broken chords and mixtures
+// holds the top bigram at or below a tenth of all transitions.
 TEST(FormLinearCello, LongFormBigramSurfaceStaysSpread) {
   for (std::uint32_t seed : {1u, 5u, 42u}) {
     const ComposeResult r = build(FormType::CelloPrelude, seed, /*is_minor=*/false, 64, nullptr);
@@ -734,19 +1140,16 @@ double restatedBarShare(const std::vector<NoteEvent>& notes) {
 }
 
 // A piece rarely states the same bar twice. The solo-suite preludes restate
-// about a tenth of their bars, mostly as an echo of the bar just heard; a line
-// whose bar is fixed by its figure and one held anchor restates two thirds of a
-// 32-bar piece and nine tenths of a 128-bar one. The anchor moving through the
-// chord and the per-bar figure variants keep a 32-bar piece almost free of
-// restatement (worst piece 0.06, mean 0.01) and a 128-bar one near a quarter
-// (worst 0.50, mean 0.25); each ceiling sits just above those shares.
+// about a tenth of their bars, mostly as an echo of the bar just heard. A bar is a
+// figure over a chord and an anchor and ranks behind every fresh one once stated, so
+// a piece of any length stays under that share.
 TEST(FormLinearCello, BarsRarelyRestateWithinAPiece) {
   struct Ceiling {
     std::uint16_t bars;
     double per_piece;
     double mean;
   };
-  for (const Ceiling& ceiling : {Ceiling{32, 0.125, 0.03}, Ceiling{128, 0.55, 0.30}}) {
+  for (const Ceiling& ceiling : {Ceiling{32, 0.125, 0.03}, Ceiling{128, 0.125, 0.03}}) {
     double total = 0.0;
     int pieces = 0;
     for (SubjectCharacter character : kCharacters) {
@@ -765,10 +1168,9 @@ TEST(FormLinearCello, BarsRarelyRestateWithinAPiece) {
   }
 }
 
-// The seed reaches the notes, not only the phase of one rotation: the figure
-// preference and the progression both turn on the seed modulo a divisor of 12,
-// so two seeds twelve apart share them and differ only through the anchor and
-// variant draws.
+// The seed reaches the notes, not only the phase of one rotation: the progression turns
+// on the seed modulo a divisor of 12, so two seeds twelve apart share it and differ
+// through the figures.
 TEST(FormLinearCello, SeedsTwelveApartComposeDifferentPieces) {
   std::vector<std::vector<std::uint8_t>> lines;
   for (std::uint32_t seed = 1; seed <= 24; ++seed) {
@@ -784,11 +1186,8 @@ TEST(FormLinearCello, SeedsTwelveApartComposeDifferentPieces) {
   EXPECT_GE(distinct.size(), 20u) << "of " << lines.size() << " seeds";
 }
 
-// Every character composes its own line. The figure preference alone does not
-// guarantee that: where the vets reject a character's first figures, two
-// preference orders fall through to the same one, and a short piece can agree
-// bar for bar. The character also turns the variant rotations, so the pieces
-// differ at the default length for every pair.
+// Every character composes its own line: no two draw the same mix of bar kinds at one
+// seed, and each reads its own figures, so the pieces differ for every pair.
 TEST(FormLinearCello, EveryCharacterComposesADifferentLine) {
   const std::uint16_t bars = formSpec(FormType::CelloPrelude).natural_bars;
   for (bool minor : kMinorFlags) {

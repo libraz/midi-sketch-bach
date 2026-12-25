@@ -41,6 +41,7 @@ set(BACH_COMPOSER_SOURCES
   form_director.cpp
   form_ground_variations.cpp
   form_linear.cpp
+  cello_figures.cpp
   form_trio_sonata.cpp
   form_cantus.cpp
   form_goldberg.cpp
