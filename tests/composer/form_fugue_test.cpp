@@ -4319,4 +4319,64 @@ TEST(FormFugueChainTest, SeedsPlaceChainsOnDifferentStrides) {
   EXPECT_GE(strides.size(), 2u);
 }
 
+// A figuration line that stepped down onto beat 1 or 3 may hold its upper tone over the beat.
+// Each such suspension is one held note that passes the declared rules as composed, lies in
+// one figuration span, and overlaps no other declared suspension.
+TEST(FormFugueSuspensionTest, FigurationStepsHoldOverStrongBeats) {
+  constexpr Tick kBeat = static_cast<Tick>(kTicksPerBeat);
+  for (FormType form : {FormType::Fugue, FormType::PreludeAndFugue}) {
+    std::size_t holds = 0;
+    for (SubjectCharacter character : kChainCharacters) {
+      for (bool minor : {false, true}) {
+        for (std::uint32_t seed : kSeeds) {
+          const HarnessFixture fx = buildChainFixture(form, character, minor, seed);
+          const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+          const std::string where = std::string(formTypeToString(form)) + " " +
+                                    subjectCharacterToString(character) +
+                                    (minor ? " minor" : " major") + " seed " + std::to_string(seed);
+          EXPECT_TRUE(result.validation.failures.empty()) << where;
+          const std::vector<SuspensionPattern>& patterns = fx.material.suspension_patterns;
+          EXPECT_EQ(test::holdingSuspensions(fx.harmony, result.notes, patterns).size(),
+                    patterns.size())
+              << where << ": a declared suspension does not hold";
+          for (const SuspensionPattern& pattern : patterns) {
+            if (isEpisodeChainPattern(fx, pattern))
+              continue;
+            ++holds;
+            const std::string at = where + " voice " + std::to_string(pattern.voice) + " tick " +
+                                   std::to_string(pattern.suspension_tick);
+            EXPECT_EQ(pattern.suspension_tick % (2 * kBeat), 0u) << at;
+            const Tick delay = pattern.resolution_tick - pattern.suspension_tick;
+            EXPECT_TRUE(delay == kBeat || delay == kBeat / 2) << at << ": delay " << delay;
+            EXPECT_TRUE(std::any_of(result.notes.begin(), result.notes.end(),
+                                    [&](const NoteEvent& note) {
+                                      return note.voice == pattern.voice &&
+                                             note.start_tick == pattern.preparation_tick &&
+                                             note.start_tick + note.duration ==
+                                                 pattern.resolution_tick &&
+                                             note.pitch == pattern.suspension_pitch;
+                                    }))
+                << at << ": the held tone is not one note";
+            EXPECT_TRUE(std::any_of(fx.voice_plan.spans.begin(), fx.voice_plan.spans.end(),
+                                    [&](const Span& span) {
+                                      return span.voice == pattern.voice &&
+                                             span.intent == VoiceIntent::FigurationCarrier &&
+                                             span.start_tick <= pattern.preparation_tick &&
+                                             pattern.resolution_tick < span.end_tick;
+                                    }))
+                << at << ": not inside one figuration span";
+            for (const SuspensionPattern& other : patterns) {
+              EXPECT_FALSE(other.suspension_tick != pattern.suspension_tick &&
+                           other.preparation_tick < pattern.resolution_tick &&
+                           pattern.preparation_tick < other.resolution_tick)
+                  << at << ": overlaps the one at " << other.suspension_tick;
+            }
+          }
+        }
+      }
+    }
+    EXPECT_GT(holds, 0u) << formTypeToString(form);
+  }
+}
+
 }  // namespace bach::composer

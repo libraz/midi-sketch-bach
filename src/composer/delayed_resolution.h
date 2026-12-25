@@ -75,6 +75,11 @@ enum class HeldToneReading {
 HeldToneReading readHeldTone(const HarmonicPlan& plan, const std::vector<TextureVoice>& texture,
                              std::size_t held, const HeldToneFigure& figure, SuspensionType* type);
 
+/// @brief Whether `pattern` shares any time with a suspension of `declared`. A hold taken
+///        there could change the tone an earlier declaration is measured against.
+bool overlapsDeclaredSuspension(const std::vector<SuspensionPattern>& declared,
+                                const SuspensionPattern& pattern);
+
 /// @brief Admit the delayed resolution one voice offers at a strong beat.
 ///
 /// The site is the voice's step down onto `suspension_tick`, held a quarter where both

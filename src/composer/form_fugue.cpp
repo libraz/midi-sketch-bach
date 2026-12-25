@@ -14,6 +14,7 @@
 #include "composer/cadenced_progression.h"
 #include "composer/character_profile.h"
 #include "composer/chord_voicing.h"
+#include "composer/delayed_resolution.h"
 #include "composer/figuration.h"
 #include "composer/figuration_palette.h"
 #include "composer/form_builders.h"
@@ -4916,6 +4917,112 @@ std::vector<PlacedTone> chainEpisodeSuspensions(FugueAssembly& asm_ctx, Tick sec
   return replaced;
 }
 
+/// @brief Hold a figuration line's step down over beat 1 or 3 as a declared suspension.
+///
+/// Every site admitDelayedResolution accepts is taken, in section order. Only figuration is
+/// held: statements, episode sequences, pedal preparations and cadenzas keep their rhythm.
+/// The lower tone must rest a beat or more and the held one belong to the beat's key or
+/// chord. Cadence bars, the bar before each, and any time an earlier declared suspension
+/// covers offer no site, so no declared reading changes afterwards.
+///
+/// @param asm_ctx Assembly whose figuration rhythm is edited in place.
+/// @param section_start Figures starting before this tick are left as their builder wrote them.
+/// @param replaced Tones already moved after their span was built.
+void holdFigurationSteps(FugueAssembly& asm_ctx, Tick section_start,
+                         std::vector<PlacedTone> replaced) {
+  HarnessFixture& out = *asm_ctx.out;
+  const HarmonicPlan& plan = out.harmony;
+  std::vector<SuspensionPattern>& declared = out.material.suspension_patterns;
+  constexpr Tick kBarTicks = static_cast<Tick>(kTicksPerBar);
+  constexpr Tick kBeat = static_cast<Tick>(kTicksPerBeat);
+  // The finest stride any voice of this form attacks on (a diminished entry).
+  constexpr Tick kAttackGrain = kBeat / 8;
+
+  const auto sounding = [&](VoiceId voice, Tick tick) {
+    for (auto rep = replaced.rbegin(); rep != replaced.rend(); ++rep) {
+      if (rep->voice == voice && tick >= rep->start && tick < rep->start + rep->duration)
+        return rep->pitch;
+    }
+    return asm_ctx.theme_tones.soundingPitchInVoice(voice, tick);
+  };
+  // What `voice` sounds over [start, end), a repeated pitch read as one note.
+  const auto sampled = [&](VoiceId voice, Tick start, Tick end) {
+    std::vector<MaterialNote> notes;
+    for (Tick tick = start; tick < end; tick += kAttackGrain) {
+      const int pitch = sounding(voice, tick);
+      if (pitch < 0)
+        continue;
+      if (!notes.empty() && static_cast<int>(notes.back().pitch) == pitch &&
+          notes.back().start_tick + notes.back().duration == tick) {
+        notes.back().duration += kAttackGrain;
+      } else {
+        addNote(notes, tick, kAttackGrain, pitch);
+      }
+    }
+    return notes;
+  };
+
+  std::vector<Tick> closed_bars;
+  // A cadence closes its own bar and the one approaching it.
+  const auto close_cadence = [&](Tick tick) {
+    closed_bars.push_back(tick / kBarTicks);
+    if (tick >= kBarTicks)
+      closed_bars.push_back(tick / kBarTicks - 1);
+  };
+  for (const Tick tick : out.section_cadence_ticks)
+    close_cadence(tick);
+  for (const CadenceEvent& cadence : plan.cadences)
+    close_cadence(cadence.tick);
+  for (const CadentialSixFour& six_four : plan.cadential_six_fours)
+    closed_bars.push_back(six_four.tick / kBarTicks);
+  const auto in_closed_bar = [&](Tick tick) {
+    return std::find(closed_bars.begin(), closed_bars.end(), tick / kBarTicks) != closed_bars.end();
+  };
+
+  for (FigurationSection& section : out.material.figuration_sections) {
+    if (section.is_pedal_prep || section.is_cadenza)
+      continue;
+    for (std::size_t idx = 0; idx + 1 < section.notes.size(); ++idx) {
+      const MaterialNote& held = section.notes[idx];
+      const MaterialNote& lower = section.notes[idx + 1];
+      const Tick beat = lower.start_tick;
+      const int step = static_cast<int>(held.pitch) - static_cast<int>(lower.pitch);
+      if (held.start_tick < section_start || held.start_tick + held.duration != beat ||
+          beat % (2 * kBeat) != 0 || step < 1 || step > 2 || lower.duration < kBeat ||
+          in_closed_bar(held.start_tick) || in_closed_bar(beat))
+        continue;
+      const KeyContext key = localKeyAt(plan, beat);
+      if (!inKey(held.pitch, key) &&
+          (rule_helpers::chordPcsAt(plan, beat) & detail::pcBit(held.pitch % 12)) == 0)
+        continue;
+
+      const Tick window_end = beat + lower.duration + kAttackGrain;
+      std::array<std::vector<MaterialNote>, kFugueVoices> sounds;
+      std::vector<TextureVoice> texture(kFugueVoices);
+      for (VoiceId voice = 0; voice < kFugueVoices; ++voice) {
+        // The held line sounds from its own section, and past the section's end as placed.
+        const bool own = voice == section.voice;
+        sounds[voice] = sampled(voice, own ? section.end_tick : held.start_tick, window_end);
+        texture[voice].voice = voice;
+        if (own)
+          texture[voice].parts.push_back(&section.notes);
+        texture[voice].parts.push_back(&sounds[voice]);
+      }
+      DelayedResolutionSite site;
+      if (!admitDelayedResolution(out.voice_plan, plan, texture, section.voice, beat, &site))
+        continue;
+      const SuspensionPattern& pattern = site.pattern;
+      if (overlapsDeclaredSuspension(declared, pattern))
+        continue;
+      holdOverStrongBeat(site);
+      declared.push_back(pattern);
+      // Later sites read this voice as it now sounds over the beat.
+      replaced.push_back({beat, pattern.resolution_tick - beat, section.voice,
+                          static_cast<int>(pattern.suspension_pitch)});
+    }
+  }
+}
+
 }  // namespace
 
 bool relatedKeyApproachClearsExposition(int entry_bar, int exposition_end_bar) {
@@ -4968,7 +5075,8 @@ void settleFugueSection(FugueAssembly& asm_ctx, int first_bar) {
   replaced = relieveFigurationSeams(asm_ctx, section_start, std::move(replaced));
   replaced = relieveFigurationParallels(asm_ctx, section_start, std::move(replaced));
   retractUnsupportedSevenths(asm_ctx, section_start);
-  chainEpisodeSuspensions(asm_ctx, section_start, std::move(replaced));
+  replaced = chainEpisodeSuspensions(asm_ctx, section_start, std::move(replaced));
+  holdFigurationSteps(asm_ctx, section_start, std::move(replaced));
 }
 
 HarnessFixture buildFugueForm(const ResolvedRequest& req) {

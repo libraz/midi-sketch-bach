@@ -128,6 +128,14 @@ bool soundsRisingLeadingTone(const TextureVoice& voice, std::uint8_t leading_pc,
 
 }  // namespace
 
+bool overlapsDeclaredSuspension(const std::vector<SuspensionPattern>& declared,
+                                const SuspensionPattern& pattern) {
+  return std::any_of(declared.begin(), declared.end(), [&](const SuspensionPattern& earlier) {
+    return pattern.preparation_tick < earlier.resolution_tick &&
+           earlier.preparation_tick < pattern.resolution_tick;
+  });
+}
+
 void holdOverStrongBeat(const DelayedResolutionSite& site) {
   const Tick hold = site.pattern.resolution_tick - site.pattern.suspension_tick;
   site.preparation->duration += hold;

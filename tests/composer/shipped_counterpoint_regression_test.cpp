@@ -1464,7 +1464,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // tone: successions 51369 -> 51365.
     // Hosting episodes chain two prepared suspensions through a stride of their sequence:
     // successions 51365 -> 51179.
-    {FormType::Fugue, 0, 0, 20, 26, 0, 0, 2, 2, 0, 51179, {87, 14, 5, 5}},
+    // Figuration takes delayed resolutions, one tone held over a strong beat:
+    // hidden 20 -> 19, fourths 111 -> 110, successions 51179 -> 51273.
+    {FormType::Fugue, 0, 0, 19, 26, 0, 0, 2, 2, 0, 51273, {86, 14, 5, 5}},
     // The fugue half is assembled by the same section builder as the bare fugue,
     // so every closure above holds here unchanged. The prelude half writes its
     // two voices through the same parallel-aware wave: its bass support tone is
@@ -1578,7 +1580,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // Ornament groups read as their authored tone: fourths 32 -> 37.
     // An ornament that brings a perfect-motion fault or a cross relation yields to its written
     // tone: successions 31968 -> 31942.
-    {FormType::PreludeAndFugue, 0, 0, 16, 13, 0, 0, 3, 2, 0, 31942, {29, 4, 4, 0}},
+    // Figuration takes delayed resolutions, one tone held over a strong beat:
+    // successions 31942 -> 32032.
+    {FormType::PreludeAndFugue, 0, 0, 16, 13, 0, 0, 3, 2, 0, 32032, {29, 4, 4, 0}},
     // Its hidden column is the one with room, and with a denominator in the row
     // that can be said as a rate rather than as a ratio to some other form. Both
     // operands are the columns below rather than figures restated here: a
@@ -2625,7 +2629,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // tone: successions 505847 -> 505612.
     // Hosting episodes chain two prepared suspensions through a stride of their sequence:
     // battuta 168 -> 166, fourths 916 -> 915, successions 505612 -> 502930.
-    {FormType::Fugue, 0, 0, 138, 166, 0, 0, 4, 3, 0, 502930, {723, 79, 73, 40}},
+    // Figuration takes delayed resolutions, one tone held over a strong beat:
+    // hidden 138 -> 130, fourths held 723 -> 721, by leap 73 -> 75, successions 502930 -> 503299.
+    {FormType::Fugue, 0, 0, 130, 166, 0, 0, 4, 3, 0, 503299, {721, 79, 75, 40}},
     // The fugue half carries the same choices and the prelude half adds no true
     // parallel of its own at any length. Its hidden column is the one that rises
     // with the beat anchor's contrary tier reaching past the bar head, and the
@@ -2751,7 +2757,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // covered sound: battuta 114 -> 116.
     // Hosting episodes chain two prepared suspensions through a stride of their sequence:
     // fourths 649 -> 647, successions 647348 -> 645748.
-    {FormType::PreludeAndFugue, 0, 0, 129, 116, 0, 0, 4, 3, 0, 645748, {478, 56, 87, 26}},
+    // Figuration takes delayed resolutions, one tone held over a strong beat:
+    // hidden 129 -> 124, battuta 116 -> 118, fourths 647 -> 641, successions 645748 -> 646159.
+    {FormType::PreludeAndFugue, 0, 0, 124, 118, 0, 0, 4, 3, 0, 646159, {472, 56, 87, 26}},
 }};
 
 // Sweeps `entry`'s form at every shipped length and compares it against the row's pins.

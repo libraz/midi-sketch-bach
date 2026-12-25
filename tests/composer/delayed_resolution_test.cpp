@@ -69,6 +69,21 @@ struct Texture {
   }
 };
 
+TEST(DelayedResolutionTest, OverlapIsSharedTimeAndNotAChainedTone) {
+  SuspensionPattern earlier;
+  earlier.preparation_tick = kBeat;
+  earlier.suspension_tick = 2 * kBeat;
+  earlier.resolution_tick = 3 * kBeat;
+  SuspensionPattern later = earlier;
+  later.preparation_tick = 2 * kBeat;
+  later.resolution_tick = 4 * kBeat;
+  EXPECT_TRUE(overlapsDeclaredSuspension({earlier}, later));
+  later.preparation_tick = 3 * kBeat;
+  later.resolution_tick = 5 * kBeat;
+  EXPECT_FALSE(overlapsDeclaredSuspension({earlier}, later)) << "prepared by the resolution";
+  EXPECT_FALSE(overlapsDeclaredSuspension({}, later));
+}
+
 TEST(DelayedResolutionTest, AdmitsAStepHeldAQuarterAndRewritesOnlyItsTwoNotes) {
   Texture texture;
   DelayedResolutionSite site;
