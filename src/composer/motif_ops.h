@@ -46,6 +46,12 @@ std::vector<MaterialNote> augmentDuration(const std::vector<MaterialNote>& notes
 std::vector<MaterialNote> diminishDuration(const std::vector<MaterialNote>& notes, Tick start_tick,
                                            int factor = 2);
 
+// Move `count` notes from index `first` by whole octaves (negative = down). Every
+// interval class of the line is kept; pitches are clamped to [0, 127]. A range
+// past the end moves the notes that exist.
+std::vector<MaterialNote> displaceOctave(const std::vector<MaterialNote>& notes, std::size_t first,
+                                         std::size_t count, int octaves);
+
 // Composite: dispatch to one of the four ops by name (Original returns
 // the input notes verbatim, re-anchored at `target_start_tick`).
 // `key` and `invert_pivot` are used only for Invert. `factor` is used only for

@@ -1,9 +1,11 @@
 #include "composer/motif_ops.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 
 #include "composer/figuration.h"
+#include "core/pitch_utils.h"
 
 namespace bach::composer::motif_ops {
 
@@ -119,6 +121,14 @@ std::vector<MaterialNote> reanchorMelody(const std::vector<MaterialNote>& notes,
     m.start_tick = start_tick + (n.start_tick - original_start);
     out.push_back(m);
   }
+  return out;
+}
+
+std::vector<MaterialNote> displaceOctave(const std::vector<MaterialNote>& notes, std::size_t first,
+                                         std::size_t count, int octaves) {
+  std::vector<MaterialNote> out = notes;
+  for (std::size_t idx = first; idx < out.size() && idx - first < count; ++idx)
+    out[idx].pitch = clampPitch(static_cast<int>(out[idx].pitch) + octaves * interval::kOctave);
   return out;
 }
 

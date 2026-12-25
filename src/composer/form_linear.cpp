@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -8,6 +9,7 @@
 #include "composer/character_profile.h"
 #include "composer/figuration.h"
 #include "composer/form_builders.h"
+#include "composer/motif_ops.h"
 #include "composer/ornament_pass.h"
 #include "composer/rule_helpers.h"
 #include "composer/texture_helpers.h"
@@ -21,6 +23,252 @@ using detail::ChordSpec;
 using detail::Mode;
 using rng::seedChoice;
 using rng::SeedDecision;
+
+namespace {
+
+constexpr std::size_t kBarSixteenths = 16;
+constexpr std::size_t kCellSixteenths = 4;
+
+/// @brief Lowest and highest pitch of one per-beat cell: the implied bass and top.
+struct CellRange {
+  int low = 0;
+  int high = 0;
+};
+
+/// @brief Whether the implied bass or top leaps by a forbidden interval from one
+///        cell to the next, or the two move in parallel perfects.
+bool cellStreamsBreak(const CellRange& from, const CellRange& to, const HarmonicPlan& plan,
+                      Tick from_tick, Tick to_tick) {
+  return rule_helpers::isForbiddenMelodicLeap(static_cast<std::uint8_t>(from.low),
+                                              static_cast<std::uint8_t>(to.low), plan, from_tick,
+                                              to_tick) ||
+         rule_helpers::isForbiddenMelodicLeap(static_cast<std::uint8_t>(from.high),
+                                              static_cast<std::uint8_t>(to.high), plan, from_tick,
+                                              to_tick) ||
+         isParallelPerfectMotion(from.high, to.high, from.low, to.low);
+}
+
+CellRange cellRange(const std::vector<MaterialNote>& line, std::size_t cell) {
+  const auto first = line.begin() + static_cast<std::ptrdiff_t>(cell * kCellSixteenths);
+  const auto [low, high] = std::minmax_element(
+      first, first + static_cast<std::ptrdiff_t>(kCellSixteenths),
+      [](const MaterialNote& lhs, const MaterialNote& rhs) { return lhs.pitch < rhs.pitch; });
+  return {static_cast<int>(low->pitch), static_cast<int>(high->pitch)};
+}
+
+enum class BarTexture : std::uint8_t { kReturningTone, kBrokenChord, kOther };
+
+/// @brief Read a sixteenth bar as a returning tone under a moving one, a broken
+///        chord, or neither (a run, or a mixture).
+BarTexture barTexture(const std::vector<MaterialNote>& bar) {
+  std::array<int, 128> uses{};
+  for (const MaterialNote& note : bar)
+    ++uses[note.pitch];
+  std::array<bool, kBarSixteenths> returning{};
+  int steps = 0;
+  int skips = 0;
+  for (std::size_t slot = 0; slot + 1 < kBarSixteenths; ++slot) {
+    const int move = std::abs(static_cast<int>(bar[slot + 1].pitch) - bar[slot].pitch);
+    steps += move == 1 || move == 2 ? 1 : 0;
+    skips += move > 2 ? 1 : 0;
+    // A tone holding three tenths of the bar, left for one note and taken again.
+    if (slot + 2 < kBarSixteenths && move != 0 && bar[slot].pitch == bar[slot + 2].pitch &&
+        uses[bar[slot].pitch] >= 5)
+      returning[slot] = returning[slot + 1] = returning[slot + 2] = true;
+  }
+  constexpr int kMoves = static_cast<int>(kBarSixteenths) - 1;
+  if (std::count(returning.begin(), returning.end(), true) * 100 >= 45 * (kMoves + 1))
+    return BarTexture::kReturningTone;
+  if (steps * 100 < 60 * kMoves && skips * 100 >= 55 * kMoves)
+    return BarTexture::kBrokenChord;
+  return BarTexture::kOther;
+}
+
+enum class RegisterSpread : std::uint8_t { kLowest, kHighest, kLowPair };
+
+/// @brief Move one part of every cell of a bar down an octave.
+std::vector<MaterialNote> spreadBar(const std::vector<MaterialNote>& bar, RegisterSpread spread) {
+  std::vector<MaterialNote> out = bar;
+  for (std::size_t cell = 0; cell * kCellSixteenths < bar.size(); ++cell) {
+    const std::size_t first = cell * kCellSixteenths;
+    if (spread == RegisterSpread::kLowPair) {
+      std::size_t pair = first;
+      for (std::size_t slot = first; slot + 1 < first + kCellSixteenths; ++slot) {
+        if (bar[slot].pitch + bar[slot + 1].pitch < bar[pair].pitch + bar[pair + 1].pitch)
+          pair = slot;
+      }
+      out = motif_ops::displaceOctave(out, pair, 2, -1);
+      continue;
+    }
+    const CellRange range = cellRange(bar, cell);
+    const int moved = spread == RegisterSpread::kLowest ? range.low : range.high;
+    for (std::size_t slot = first; slot < first + kCellSixteenths; ++slot) {
+      if (bar[slot].pitch == moved)
+        out = motif_ops::displaceOctave(out, slot, 1, -1);
+    }
+  }
+  return out;
+}
+
+struct BarFaults {
+  int rule = 0;   // forbidden steps and broken implied streams, which validation rejects.
+  int idiom = 0;  // repeated notes and over-wide steps.
+};
+
+/// @brief Faults of one bar with both its seams.
+BarFaults barFaults(const std::vector<MaterialNote>& line, std::size_t bar,
+                    const HarmonicPlan& plan) {
+  constexpr int kWidestStep = 27;  // the widest step of Bach's six cello preludes.
+  const std::size_t first = bar * kBarSixteenths;
+  BarFaults faults;
+  for (std::size_t idx = std::max<std::size_t>(first, 1); idx <= first + kBarSixteenths; ++idx) {
+    const MaterialNote& from = line[idx - 1];
+    const MaterialNote& to = line[idx];
+    if (from.pitch == to.pitch || std::abs(static_cast<int>(to.pitch) - from.pitch) > kWidestStep)
+      ++faults.idiom;
+    if (rule_helpers::isForbiddenMelodicLeap(from.pitch, to.pitch, plan, from.start_tick,
+                                             to.start_tick))
+      ++faults.rule;
+  }
+  const std::size_t first_cell = first / kCellSixteenths;
+  const std::size_t cells = kBarSixteenths / kCellSixteenths;
+  for (std::size_t cell = std::max<std::size_t>(first_cell, 1); cell <= first_cell + cells;
+       ++cell) {
+    if (cellStreamsBreak(cellRange(line, cell - 1), cellRange(line, cell), plan,
+                         line[(cell - 1) * kCellSixteenths].start_tick,
+                         line[cell * kCellSixteenths].start_tick))
+      ++faults.rule;
+  }
+  return faults;
+}
+
+/// @brief Whether a cell of the bar, or the one before it, spans more than an octave,
+///        ends on its top and leaps further than an octave into the next cell, a
+///        seam Bach's sixteenth cells never write.
+bool leapsFromWideCellTop(const std::vector<MaterialNote>& line, std::size_t bar) {
+  const std::size_t cells = kBarSixteenths / kCellSixteenths;
+  const std::size_t first = bar * cells;
+  for (std::size_t cell = first == 0 ? 0 : first - 1; cell < first + cells; ++cell) {
+    const CellRange range = cellRange(line, cell);
+    const std::size_t next = (cell + 1) * kCellSixteenths;
+    const int last = line[next - 1].pitch;
+    if (range.high - range.low > interval::kOctave && last == range.high &&
+        std::abs(static_cast<int>(line[next].pitch) - last) > interval::kOctave)
+      return true;
+  }
+  return false;
+}
+
+/// @brief Leaps (a major sixth or wider) at the bar's two seams, each 0 unless it leaps
+///        there and the neighbour is a run or a mixed bar.
+struct SeamLeaps {
+  int entry = 0;
+  int exit = 0;
+};
+
+SeamLeaps leapsBesideOtherTexture(const std::vector<MaterialNote>& line, std::size_t bar,
+                                  const std::vector<BarTexture>& textures) {
+  const auto leap_into = [&](std::size_t idx) {
+    const int step = std::abs(static_cast<int>(line[idx].pitch) - line[idx - 1].pitch);
+    return step >= interval::kMajor6th ? step : 0;
+  };
+  const std::size_t first = bar * kBarSixteenths;
+  SeamLeaps leaps;
+  if (bar > 0 && textures[bar - 1] == BarTexture::kOther)
+    leaps.entry = leap_into(first);
+  if (textures[bar + 1] == BarTexture::kOther)
+    leaps.exit = leap_into(first + kBarSixteenths);
+  return leaps;
+}
+
+/// @brief Whether the line keeps its wide steps within the shares Bach's cello
+///        preludes reach at most: 20% past a fifth (BWV 1009), 8% past an octave (BWV 1010).
+bool wideStepsWithinIdiom(const std::vector<MaterialNote>& line) {
+  int past_fifth = 0;
+  int past_octave = 0;
+  for (std::size_t idx = 1; idx < line.size(); ++idx) {
+    const int step = std::abs(static_cast<int>(line[idx].pitch) - line[idx - 1].pitch);
+    past_fifth += step > interval::kPerfect5th ? 1 : 0;
+    past_octave += step > interval::kOctave ? 1 : 0;
+  }
+  const int steps = static_cast<int>(line.size()) - 1;
+  return past_fifth * 100 <= steps * 20 && past_octave * 100 <= steps * 8;
+}
+
+/// @brief Open the finished figuration into two registers in drawn bars.
+///
+/// Bars that return to one tone or break a chord have their lowest tone, their
+/// highest tone or their lowest pair moved down an octave in every cell, so the
+/// figure stays the piece's own and gains a second register. Returning tones are
+/// opened more often than broken chords, by three to one or by about four to three.
+/// A move that would leave the compass, gain a fault, leap from the top of a wide cell, add or
+/// widen a leap beside a run or a mixed bar or pass the idiom's shares gives way to the next; with
+/// none left the bar keeps its written form.
+///
+/// @param line Whole sixteenth bars, then the landing's held notes. The last bar is
+///             left alone, as the landing was chosen against it.
+/// @param plan Harmony the melodic predicates read.
+/// @param seed Resolved request seed.
+/// @param line_floor Lowest composed pitch inside the solo compass in this key.
+void spreadRegister(std::vector<MaterialNote>& line, const HarmonicPlan& plan, std::uint32_t seed,
+                    int line_floor) {
+  // Odds in thousandths of a bar's draw, before the piece's and the texture's factors (tenths).
+  constexpr std::uint32_t kLowestOdds = 45;
+  constexpr std::uint32_t kHighestOdds = 95;
+  constexpr std::uint32_t kLowPairOdds = 40;
+  // A returning tone put lower is mostly reached against the leap, as in Bach; a chord tone is not.
+  const bool pedal_piece = seedChoice(seed, SeedDecision::kLinearSpreadForm, 2u) == 0;
+  const std::uint32_t returning_factor = pedal_piece ? 24 : 22;
+  const std::uint32_t broken_factor = pedal_piece ? 8 : 16;
+  const std::uint32_t piece_factor = 4 + seedChoice(seed, SeedDecision::kLinearSpreadRate, 13u);
+  const std::size_t bars = line.size() / kBarSixteenths;
+  // Read before any move, so a moved bar does not change how its neighbours count.
+  std::vector<BarTexture> textures;
+  textures.reserve(bars);
+  for (std::size_t bar = 0; bar < bars; ++bar) {
+    const auto first = line.begin() + static_cast<std::ptrdiff_t>(bar * kBarSixteenths);
+    textures.push_back(barTexture({first, first + static_cast<std::ptrdiff_t>(kBarSixteenths)}));
+  }
+  for (std::size_t bar = 0; bar + 1 < bars; ++bar) {
+    const auto first = line.begin() + static_cast<std::ptrdiff_t>(bar * kBarSixteenths);
+    const std::vector<MaterialNote> written(first,
+                                            first + static_cast<std::ptrdiff_t>(kBarSixteenths));
+    const BarTexture texture = textures[bar];
+    if (texture == BarTexture::kOther)
+      continue;
+    const std::uint32_t factor =
+        piece_factor * (texture == BarTexture::kReturningTone ? returning_factor : broken_factor);
+    const std::uint32_t draw =
+        100 * seedChoice(seed, SeedDecision::kLinearSpread, 1000u, static_cast<std::uint32_t>(bar));
+    if (draw >= factor * (kLowestOdds + kHighestOdds + kLowPairOdds))
+      continue;
+    const RegisterSpread drawn = draw < factor * kLowestOdds ? RegisterSpread::kLowest
+                                 : draw < factor * (kLowestOdds + kHighestOdds)
+                                     ? RegisterSpread::kHighest
+                                     : RegisterSpread::kLowPair;
+    const BarFaults before = barFaults(line, bar, plan);
+    const SeamLeaps written_seams = leapsBesideOtherTexture(line, bar, textures);
+    // The drawn part first, then the others: the first that keeps the line clean.
+    for (const RegisterSpread spread :
+         {drawn, RegisterSpread::kHighest, RegisterSpread::kLowest, RegisterSpread::kLowPair}) {
+      const std::vector<MaterialNote> moved = spreadBar(written, spread);
+      if (std::any_of(moved.begin(), moved.end(), [&](const MaterialNote& note) {
+            return static_cast<int>(note.pitch) < line_floor;
+          }))
+        continue;
+      std::copy(moved.begin(), moved.end(), first);
+      const BarFaults after = barFaults(line, bar, plan);
+      const SeamLeaps seams = leapsBesideOtherTexture(line, bar, textures);
+      if (after.rule <= before.rule && after.idiom <= before.idiom &&
+          seams.entry <= written_seams.entry && seams.exit <= written_seams.exit &&
+          !leapsFromWideCellTop(line, bar) && wideStepsWithinIdiom(line))
+        break;
+      std::copy(written.begin(), written.end(), first);
+    }
+  }
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // CelloPrelude (BWV1007 Prelude style): a single monophonic running line laid
@@ -39,7 +287,8 @@ using rng::SeedDecision;
 // broken chords on every note. The register depth of the solo suites comes from
 // the open chord outline, whose bass sits on the low strings under the chord
 // spread to the tenth, from the across-bar run sequences, and from the bariolage
-// pedal dropped an octave; no note-to-note leap exceeds an octave.
+// pedal dropped an octave. No written figure leaps wider than an octave; the wider
+// leaps come from spreadRegister, which opens finished bars into two registers.
 //
 // A bar is its figure variant hung on an anchor. The anchor rotates through the
 // members of the bar's chord and each figure draws its variant per bar, so a
@@ -61,7 +310,7 @@ HarnessFixture buildCelloPreludeForm(const ResolvedRequest& req) {
   const Tick kSix = kTicksPerBeat / 4;  // sixteenth note.
   constexpr int kGroup = 4;             // four sixteenths per implicit cell.
   constexpr int kNotesPerBar = 16;      // sixteen sixteenths per bar.
-  constexpr int kMaxLineLeap = 12;      // widest note-to-note leap the line takes.
+  constexpr int kMaxLineLeap = 12;      // widest note-to-note leap a written figure takes.
   // The solo cello compass in this frame: the output transposes by the key
   // offset, so the line must sit that far inside it to sound within it.
   const int line_floor = string_range::kCelloLow - req.key_transposition_semitones;
@@ -505,15 +754,7 @@ HarnessFixture buildCelloPreludeForm(const ResolvedRequest& req) {
                                                  static_cast<Tick>(cell - 1) * kTicksPerBeat;
           const Tick to_tick =
               static_cast<Tick>(bar) * kTicksPerBar + static_cast<Tick>(cell) * kTicksPerBeat;
-          if (rule_helpers::isForbiddenMelodicLeap(static_cast<std::uint8_t>(pl),
-                                                   static_cast<std::uint8_t>(lo[cell]), out.harmony,
-                                                   from_tick, to_tick) ||
-              rule_helpers::isForbiddenMelodicLeap(static_cast<std::uint8_t>(ph),
-                                                   static_cast<std::uint8_t>(hi[cell]), out.harmony,
-                                                   from_tick, to_tick)) {
-            return false;
-          }
-          if (isParallelPerfectMotion(ph, hi[cell], pl, lo[cell]))
+          if (cellStreamsBreak({pl, ph}, {lo[cell], hi[cell]}, out.harmony, from_tick, to_tick))
             return false;
         }
         pl = lo[cell];
@@ -747,6 +988,8 @@ HarnessFixture buildCelloPreludeForm(const ResolvedRequest& req) {
                                   static_cast<Tick>(bars - 2) * kTicksPerBar, 2 * kTicksPerBar,
                                   final_tonic - 1, final_tonic);
   }
+  // Last, so no choice above reads a moved tone and the wide-step shares count the landing's seams.
+  spreadRegister(out.material.arpeggio_template.notes, out.harmony, req.seed, line_floor);
 
   // VoicePlan: one ArpeggioFlow span covering the whole piece on voice 0.
   out.voice_plan.num_voices = 1;

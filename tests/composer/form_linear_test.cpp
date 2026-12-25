@@ -231,12 +231,12 @@ TEST(FormLinearCello, FinalBarHarmonyIsTonic) {
 
 // The cello line mixes running figuration with pedal-point bariolage (the
 // BWV1007 note language): most adjacent sixteenths move by a step or small
-// skip, the bariolage bars add deliberate pedal-to-top leaps, and there are
-// no remote (> octave) leaps. The real BWV1007/1 prelude's leap (> P5) share
-// is 0.162; the 0.20 ceiling keeps the line inside that envelope while still
-// guarding the catastrophic broken-chord regression (constant 7-16 semitone
-// root-fifth-third jumps on every note, leap share ~0.5+).
-TEST(FormLinearCello, IsStepwiseDominantWithNoRemoteLeaps) {
+// skip, and the bars opened into two registers add deliberate leaps between
+// them. Across the six solo-cello preludes a work takes 0.09 to 0.205 of its
+// steps past a fifth; the 0.20 ceiling keeps the line inside that envelope while
+// still guarding the catastrophic broken-chord regression (constant 7-16
+// semitone root-fifth-third jumps on every note, leap share ~0.5+).
+TEST(FormLinearCello, StepsStayDominantOverLeaps) {
   for (std::uint32_t seed : kSeeds) {
     for (bool minor : kMinorFlags) {
       for (std::uint16_t bars : testLengths(FormType::CelloPrelude)) {
@@ -246,20 +246,16 @@ TEST(FormLinearCello, IsStepwiseDominantWithNoRemoteLeaps) {
           return x.start_tick < y.start_tick;
         });
         int leaps = 0;
-        int remote = 0;
         for (std::size_t idx = 1; idx < notes.size(); ++idx) {
           const int interval =
               static_cast<int>(notes[idx].pitch) - static_cast<int>(notes[idx - 1].pitch);
           if (std::abs(interval) > 7)
             ++leaps;
-          if (std::abs(interval) > 12)
-            ++remote;
         }
         const double leap_ratio =
             notes.size() > 1 ? static_cast<double>(leaps) / static_cast<double>(notes.size() - 1)
                              : 0.0;
         EXPECT_LE(leap_ratio, 0.20) << "seed=" << seed << " minor=" << minor << " bars=" << bars;
-        EXPECT_EQ(remote, 0) << "seed=" << seed << " minor=" << minor << " bars=" << bars;
       }
     }
   }
@@ -419,27 +415,6 @@ TEST(FormLinearCello, EveryCharacterSpansMoreThanAnOctave) {
   }
 }
 
-// A cell wider than an octave never ends on its top note (the outline's tenth),
-// so the cell that follows opens within an octave of where it ends.
-TEST(FormLinearCello, NoWideCellEndsOnItsTop) {
-  for (SubjectCharacter character : kCharacters) {
-    for (std::uint32_t seed : kSeeds) {
-      for (bool minor : kMinorFlags) {
-        for (const std::vector<int>& bar : figurationBars(celloLine(character, seed, minor, 32))) {
-          for (std::size_t cell = 0; cell < 4; ++cell) {
-            const auto first = bar.begin() + static_cast<std::ptrdiff_t>(cell * 4);
-            const auto [lo, hi] = std::minmax_element(first, first + 4);
-            if (*hi - *lo > 12) {
-              EXPECT_LT(bar[cell * 4 + 3], *hi) << "character=" << static_cast<int>(character)
-                                                << " seed=" << seed << " minor=" << minor;
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
 // The seed reaches the outline itself: across the seeds of one character and
 // mode the outline bars take more than one shape or order.
 TEST(FormLinearCello, SeedsVaryTheOutline) {
@@ -459,26 +434,128 @@ TEST(FormLinearCello, SeedsVaryTheOutline) {
   }
 }
 
-// No note-to-note leap of the line, bar seams and the cadential landing
-// included, is wider than an octave: the dropped pedal is placed only where
-// both of its seams stay within that bound.
-TEST(FormLinearCello, NoLeapIsWiderThanAnOctave) {
+// The solo-cello preludes leap past the octave between their two registers: 0.6%
+// to 8.1% of a work's steps, the widest 18 to 27 semitones. No piece of the line
+// passes either limit, bar seams and the cadential landing included, and across
+// the sweep at least one step in two hundred and fifty is that wide.
+TEST(FormLinearCello, StepsPastAnOctaveStayInsideTheIdiom) {
+  std::size_t wide_total = 0;
+  std::size_t steps_total = 0;
   for (SubjectCharacter character : kCharacters) {
     for (std::uint32_t seed : kSeeds) {
       for (bool minor : kMinorFlags) {
         for (std::uint16_t bars : testLengths(FormType::CelloPrelude)) {
           const std::vector<NoteEvent> notes = celloLine(character, seed, minor, bars);
+          const std::string where = "character=" + std::to_string(static_cast<int>(character)) +
+                                    " seed=" + std::to_string(seed) +
+                                    " minor=" + std::to_string(minor) +
+                                    " bars=" + std::to_string(bars);
+          ASSERT_GT(notes.size(), 1u) << where;
+          std::size_t wide = 0;
           for (std::size_t idx = 1; idx < notes.size(); ++idx) {
             const int leap = std::abs(static_cast<int>(notes[idx].pitch) -
                                       static_cast<int>(notes[idx - 1].pitch));
-            EXPECT_LE(leap, 12) << "character=" << static_cast<int>(character) << " seed=" << seed
-                                << " minor=" << minor << " bars=" << bars << " tick "
-                                << notes[idx].start_tick;
+            EXPECT_LE(leap, 27) << where << " tick " << notes[idx].start_tick;
+            wide += leap > 12 ? 1 : 0;
+          }
+          EXPECT_LE(static_cast<double>(wide) / static_cast<double>(notes.size() - 1), 0.081)
+              << where;
+          wide_total += wide;
+          steps_total += notes.size() - 1;
+        }
+      }
+    }
+  }
+  EXPECT_GE(wide_total * 250, steps_total) << wide_total << " of " << steps_total;
+}
+
+// A cell wider than an octave that ends on its top opens the next cell within an
+// octave. The solo-cello preludes end one such sixteenth cell in six on its top and
+// leave it by a tritone at most.
+TEST(FormLinearCello, WideCellEndingOnItsTopIsLeftWithinAnOctave) {
+  std::size_t wide_cells = 0;
+  for (SubjectCharacter character : kCharacters) {
+    for (std::uint32_t seed : kSeeds) {
+      for (bool minor : kMinorFlags) {
+        const std::vector<NoteEvent> notes = celloLine(character, seed, minor, 32);
+        for (std::size_t next = 4; next < notes.size(); next += 4) {
+          const auto [lo, hi] = std::minmax({notes[next - 4].pitch, notes[next - 3].pitch,
+                                             notes[next - 2].pitch, notes[next - 1].pitch});
+          if (hi - lo <= 12)
+            continue;
+          ++wide_cells;
+          if (notes[next - 1].pitch == hi) {
+            EXPECT_LE(std::abs(static_cast<int>(notes[next].pitch) - hi), 12)
+                << "character=" << static_cast<int>(character) << " seed=" << seed
+                << " minor=" << minor << " tick " << notes[next].start_tick;
           }
         }
       }
     }
   }
+  EXPECT_GT(wide_cells, 0u);
+}
+
+// Only bars with a returning tone or a broken chord open into two registers, and they
+// keep their seams with the running bars beside them: a stepwise bar is never entered
+// or left by a step past an octave.
+TEST(FormLinearCello, StepwiseBarsKeepTheirSeams) {
+  constexpr int kMostSkips = 3;
+  const auto stepwise = [](const std::vector<int>& bar) {
+    int skips = 0;
+    for (std::size_t slot = 1; slot < bar.size(); ++slot)
+      skips += std::abs(bar[slot] - bar[slot - 1]) > 2 ? 1 : 0;
+    return skips <= kMostSkips;
+  };
+  std::size_t seams = 0;
+  for (SubjectCharacter character : kCharacters) {
+    for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+      for (bool minor : kMinorFlags) {
+        const auto bars = figurationBars(celloLine(character, seed, minor, 64));
+        for (std::size_t bar = 1; bar < bars.size(); ++bar) {
+          if (!stepwise(bars[bar - 1]) && !stepwise(bars[bar]))
+            continue;
+          ++seams;
+          EXPECT_LE(std::abs(bars[bar].front() - bars[bar - 1].back()), 12)
+              << "character=" << static_cast<int>(character) << " seed=" << seed
+              << " minor=" << minor << " bar=" << bar;
+        }
+      }
+    }
+  }
+  EXPECT_GT(seams, 0u);
+}
+
+// The tones of the lower register form a line: next to every step past an octave
+// the lower tone has a neighbour in its own register, another note within a fourth
+// of it no more than a bar away.
+TEST(FormLinearCello, LowTonesOfWideStepsBelongToALine) {
+  std::size_t wide = 0;
+  std::size_t alone = 0;
+  for (SubjectCharacter character : kCharacters) {
+    for (std::uint32_t seed : kSeeds) {
+      for (bool minor : kMinorFlags) {
+        const std::vector<NoteEvent> notes = celloLine(character, seed, minor, 64);
+        for (std::size_t idx = 1; idx < notes.size(); ++idx) {
+          const int step = static_cast<int>(notes[idx].pitch) - notes[idx - 1].pitch;
+          if (std::abs(step) <= 12)
+            continue;
+          const NoteEvent& low = step < 0 ? notes[idx] : notes[idx - 1];
+          const bool accompanied =
+              std::any_of(notes.begin(), notes.end(), [&](const NoteEvent& note) {
+                return note.start_tick != low.start_tick &&
+                       note.start_tick + kTicksPerBar >= low.start_tick &&
+                       note.start_tick <= low.start_tick + kTicksPerBar &&
+                       std::abs(static_cast<int>(note.pitch) - low.pitch) <= 5;
+              });
+          ++wide;
+          alone += accompanied ? 0 : 1;
+        }
+      }
+    }
+  }
+  ASSERT_GT(wide, 0u);
+  EXPECT_LE(alone * 30, wide) << alone << " of " << wide;
 }
 
 // The held leading tone of the landing is never approached from its own
@@ -532,8 +609,7 @@ TEST(FormLinearCello, NoOctaveDropIntoTheLanding) {
 // The line sounds inside the solo cello compass in every output key: the
 // builder bounds its register by the key's transposition, so the lowest and
 // highest sounding pitches (composed pitch plus that offset; the output octave
-// shift is zero for a line already inside the compass) stay within C2-A5, and
-// no leap, bar seams included, exceeds an octave.
+// shift is zero for a line already inside the compass) stay within C2-A5.
 TEST(FormLinearCello, SoundsInsideTheSoloCompassInEveryKey) {
   constexpr std::array<Key, 12> kKeys = {{Key::C, Key::Cs, Key::D, Key::Eb, Key::E, Key::F, Key::Fs,
                                           Key::G, Key::Ab, Key::A, Key::Bb, Key::B}};
@@ -566,12 +642,6 @@ TEST(FormLinearCello, SoundsInsideTheSoloCompassInEveryKey) {
               const int pitch = static_cast<int>(notes[idx].pitch);
               lowest = std::min(lowest, pitch + offset);
               highest = std::max(highest, pitch + offset);
-              if (idx > 0) {
-                EXPECT_LE(std::abs(pitch - static_cast<int>(notes[idx - 1].pitch)), 12)
-                    << "key=" << keyToString(key) << " character=" << static_cast<int>(character)
-                    << " seed=" << seed << " minor=" << minor << " bars=" << bars << " tick "
-                    << notes[idx].start_tick;
-              }
             }
             const std::string where = std::string("key=") + keyToString(key) +
                                       " character=" + std::to_string(static_cast<int>(character)) +

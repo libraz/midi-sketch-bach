@@ -166,6 +166,27 @@ TEST(MotifOpsTest, ApplyTransformOriginalIsIdentityShifted) {
   }
 }
 
+TEST(MotifOpsTest, DisplaceOctaveMovesOnlyTheGivenNotes) {
+  const auto src = ascendingScale4();
+  const auto out = displaceOctave(src, 1, 2, -1);
+  ASSERT_EQ(out.size(), src.size());
+  for (std::size_t idx = 0; idx < src.size(); ++idx) {
+    const int moved = idx == 1 || idx == 2 ? -12 : 0;
+    EXPECT_EQ(static_cast<int>(out[idx].pitch), static_cast<int>(src[idx].pitch) + moved);
+    EXPECT_EQ(out[idx].start_tick, src[idx].start_tick);
+    EXPECT_EQ(out[idx].duration, src[idx].duration);
+  }
+}
+
+TEST(MotifOpsTest, DisplaceOctaveStopsAtTheEndAndClamps) {
+  const std::vector<MaterialNote> src = {mn(0, kQuarter, 5), mn(kQuarter, kQuarter, 120)};
+  EXPECT_EQ(displaceOctave(src, 0, 9, -1)[0].pitch, 0);
+  EXPECT_EQ(displaceOctave(src, 1, 9, 1)[1].pitch, 127);
+  EXPECT_EQ(displaceOctave(src, 2, 1, 1)[1].pitch, 120);
+  EXPECT_EQ(displaceOctave(src, 0, 0, 1)[0].pitch, 5);
+  EXPECT_TRUE(displaceOctave({}, 0, 1, 1).empty());
+}
+
 TEST(MotifOpsTest, ApplyTransformInvertUsesPivotAndShift) {
   const auto src = ascendingScale4();
   // Invert around C4 in C major then shift to bar 2.
