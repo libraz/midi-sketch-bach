@@ -2140,7 +2140,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // Ornament groups read as their authored tone: fourths 20 -> 18.
     // The ornament ceiling is the instrument's top read in the composed frame of the placed key:
     // successions 30873 -> 30885.
-    {FormType::FantasiaAndFugue, 0, 0, 15, 1, 16, 0, 2, 1, 1, 30861, {12, 6, 0, 0}},
+    // The free section's top voice stays under the ceiling its arc cycle has opened:
+    // successions 30861 -> 30823.
+    {FormType::FantasiaAndFugue, 0, 0, 15, 1, 16, 0, 2, 1, 1, 30823, {12, 6, 0, 0}},
     {FormType::CelloPrelude, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0, 0, 0, 0}},
     // Two voices only, so an arrival on a perfect interval meets a fixed bass
     // with no third part to hide behind. No true parallel of either class
@@ -2809,7 +2811,7 @@ TEST(ShippedCounterpointRatchet, PerfectMotionMatchesPinnedCountsAtEveryLength) 
 // length, so its pedal, punctuation and register work reach bars the natural length never has.
 constexpr std::array<LengthCeiling, 2> kSectionalLengthCeilings = {{
     {FormType::ToccataAndFugue, 336, 336, 41, 1, 0, 7, 2, 1, 0, 295303, {56, 14, 0, 0}},
-    {FormType::FantasiaAndFugue, 0, 0, 59, 1, 40, 0, 2, 1, 1, 330918, {71, 26, 0, 0}},
+    {FormType::FantasiaAndFugue, 0, 0, 59, 1, 40, 0, 2, 1, 1, 331165, {71, 26, 0, 0}},
 }};
 
 TEST(ShippedCounterpointRatchet, SectionalFormsMatchPinnedCountsAtEveryLength) {

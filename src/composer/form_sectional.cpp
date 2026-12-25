@@ -2535,6 +2535,11 @@ HarnessFixture buildFantasiaAndFugueForm(const ResolvedRequest& req) {
     for (int bar = sec_start; bar <= sec_last; ++bar) {
       FreeLayerPlan& lp = layout[static_cast<std::size_t>(bar)];
       lp.pedal = true;  // every style carries the pedal.
+      // Every V0 device of the bar stays under the ceiling the bar's arc cycle has opened.
+      // The last fantasia bar takes the full band so its join into the fugue tail keeps its span.
+      const int reach_top =
+          bar == free_bars - 1 ? kBandHi[0] : reachCeiling(arcForBar(req, bar), kBandHi[0]);
+      const int style_top = std::min(base + kWaveSpan, reach_top);
       // Where this bar's notes start, so the scalar material just written can be
       // restated in the key sounding at it (the palette walks a fixed C
       // collection and would otherwise keep the whole section in the home key).
@@ -2545,7 +2550,7 @@ HarnessFixture buildFantasiaAndFugueForm(const ResolvedRequest& req) {
         // other bar -- the odd bars answer with the running wave so the chordal
         // rhetoric arrives without flooding the section with half notes.
         appendChordBlockBarAlternating(section.notes, bar, plan[static_cast<std::size_t>(bar)],
-                                       mode, base + kWaveSpan, chordal_prev_top);
+                                       mode, style_top, chordal_prev_top);
         lp.homophonic = true;  // V1 + V2 strike together (half-note chordal).
         prev_pitch = -1;
         continue;
@@ -2554,14 +2559,14 @@ HarnessFixture buildFantasiaAndFugueForm(const ResolvedRequest& req) {
         // A Free section opens with a rhetorical gesture (mordent onset +
         // descending run, the bar tail silent) before the quarter-note wave.
         appendGestureBar(section.notes, bar, plan[static_cast<std::size_t>(bar)], mode, base,
-                         base + kWaveSpan);
+                         style_top);
         bendIntoLocalKeys(section.notes, before, out.harmony, plan);
         lp.answer_tail = true;
         prev_pitch = -1;
         continue;
       }
       appendScalarWaveBar(section.notes, bar, plan[static_cast<std::size_t>(bar)], mode,
-                          sp.notes_per_beat, base, base + kWaveSpan, fig_offset, prev_pitch);
+                          sp.notes_per_beat, base, style_top, fig_offset, prev_pitch);
       bendIntoLocalKeys(section.notes, before, out.harmony, plan);
       if (sp.style == FantasiaStyle::Free) {
         lp.held_punct = true;
