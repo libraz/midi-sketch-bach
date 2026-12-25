@@ -2437,8 +2437,7 @@ HarnessFixture buildFantasiaAndFugueForm(const ResolvedRequest& req) {
   // Generalize Fantasia's contrasting-section cycle to free_bars: contiguous
   // 4-bar sections cycling the styles {Free, Fugal, Toccata, Chordal} starting
   // at a (seed % 4) rotation. Per-section density + register come from Fantasia's
-  // proven tiers (notes-per-bar 4 / 8 / 16 / 2; centers C3 / C4 / C5 / C4),
-  // shifted up by the arc register shift. Contrast is achieved via distinct
+  // proven tiers (notes-per-bar 4 / 8 / 16 / 2). Contrast is achieved via distinct
   // density + register per section, not via wide leaps, so the melodic-interval
   // cost stays low. The validator's section_contrast_required rule passes
   // because every adjacent pair differs by density >= 2 OR register >= 5: the
@@ -2475,23 +2474,7 @@ HarnessFixture buildFantasiaAndFugueForm(const ResolvedRequest& req) {
       {FantasiaStyle::Chordal, 2, 4, 64},   // mid eighths (declamatory).
   }};
   const int rotation = static_cast<int>(req.seed % 4);
-  // One uniform register lift for the whole fantasia, taken from the climax
-  // cycle's arc point, so adjacent-section register deltas stay at the proven
-  // 12-semitone spacing (preserving section_contrast_required margins).
-  // The lift is compressed so the highest style's wave stays on the manual.
   constexpr int kWaveSpan = 14;  // a style's wave ceiling above its base.
-  int highest_base = 0;
-  for (const StyleSpec& style : kStyles)
-    highest_base = std::max(highest_base, style.base_midi);
-  int free_register_lift = 0;
-  for (std::size_t cyc = 0; cyc < req.cycle_count; ++cyc) {
-    const ArcPoint pt = req.arc(cyc);
-    if (pt.is_climax) {
-      free_register_lift = std::clamp<int>(pt.register_shift, 0,
-                                           organ_range::kManualHigh - kWaveSpan - highest_base);
-      break;
-    }
-  }
 
   // Per-section-style accompaniment matrix. The added layers STRENGTHEN the
   // density contrast section_contrast_required measures (the rule samples only
@@ -2521,13 +2504,7 @@ HarnessFixture buildFantasiaAndFugueForm(const ResolvedRequest& req) {
     section.is_section_head = true;
     section.style = sp.style;
     section.density_level = sp.density_level;
-    // The whole fantasia is lifted by ONE uniform register shift (the climax
-    // cycle's, applied to every section) so the proven per-section register
-    // deltas (12 semitones between adjacent styles) are preserved exactly; a
-    // per-section shift could compress the Chordal -> Free wrap below the
-    // 5-semitone contrast margin. The proven density deltas (4/8/16/4) already
-    // satisfy section_contrast_required for the non-wrap adjacencies.
-    const int base = sp.base_midi + free_register_lift;
+    const int base = sp.base_midi;
     // The wave chains conjunctly within the section (reset at the section head so
     // each style keeps its own register identity, preserving the per-section
     // register contrast section_contrast_required measures).
