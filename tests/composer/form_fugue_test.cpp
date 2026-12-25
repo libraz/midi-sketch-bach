@@ -33,6 +33,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -51,11 +52,15 @@
 #include "composer/ornament_pass.h"
 #include "composer/rule_helpers.h"
 #include "composer/subject_catalog.h"
+#include "composer/suspension_declaration.h"
 #include "composer/texture_helpers.h"
 #include "composer/validator.h"
 #include "composer/voice_intent.h"
+#include "composer/voice_onset_index.h"
 #include "core/basic_types.h"
 #include "core/pitch_utils.h"
+#include "core/seed_decision.h"
+#include "declared_suspension_test_util.h"
 #include "product_gate_test_util.h"
 
 namespace bach::composer {
@@ -2266,20 +2271,38 @@ int latestSoundingPitch(const std::vector<NoteEvent>& notes, VoiceId voice, Tick
   return pitch;
 }
 
-// Sample every beat and count the fraction that contain a dissonant pair,
-// replicating the external scorer's vertical_dissonance_ratio.
-double verticalDissonanceRatio(const std::vector<NoteEvent>& notes) {
+struct VerticalDissonance {
+  double all = 0.0;       // Beats with a dissonant pair, as the external scorer counts them.
+  double narrowed = 0.0;  // The same without pairs holding an excused suspended tone.
+  int excused = 0;        // Declared suspensions whose held tone sounds on a beat read.
+};
+
+// Sample every beat and count the fraction that contain a dissonant pair, with and without
+// the pairs that hold the suspended tone of a declared suspension whose rules hold. Any other
+// dissonant pair on the same beat counts in both.
+VerticalDissonance verticalDissonance(const HarnessFixture& fx,
+                                      const std::vector<NoteEvent>& notes) {
+  const std::vector<SuspensionPattern> holding =
+      test::holdingSuspensions(fx.harmony, notes, fx.material.suspension_patterns);
+  std::vector<bool> heard(holding.size(), false);
   Tick total = 0;
   for (const auto& note : notes) {
     total = std::max(total, note.start_tick + note.duration);
   }
   int samples = 0;
   int dissonant = 0;
+  int unexcused = 0;
   for (Tick tick = 0; tick < total; tick += kTicksPerBeat) {
     std::vector<int> pitches;
+    std::vector<bool> suspended;
     for (const auto& note : notes) {
-      if (note.start_tick <= tick && tick < note.start_tick + note.duration) {
-        pitches.push_back(note.pitch);
+      if (note.start_tick > tick || tick >= note.start_tick + note.duration)
+        continue;
+      pitches.push_back(note.pitch);
+      suspended.push_back(test::isSuspendedTone(holding, note, tick));
+      for (std::size_t idx = 0; idx < holding.size(); ++idx) {
+        if (test::isSuspendedTone({holding[idx]}, note, tick))
+          heard[idx] = true;
       }
     }
     if (pitches.size() < 2) {
@@ -2287,21 +2310,119 @@ double verticalDissonanceRatio(const std::vector<NoteEvent>& notes) {
     }
     ++samples;
     bool bad = false;
+    bool bad_unexcused = false;
     for (std::size_t idx = 0; idx < pitches.size(); ++idx) {
       for (std::size_t jdx = idx + 1; jdx < pitches.size(); ++jdx) {
-        if (!consonantInterval(pitches[idx] - pitches[jdx])) {
-          bad = true;
-        }
+        if (consonantInterval(pitches[idx] - pitches[jdx]))
+          continue;
+        bad = true;
+        bad_unexcused = bad_unexcused || (!suspended[idx] && !suspended[jdx]);
       }
     }
-    if (bad) {
-      ++dissonant;
-    }
+    dissonant += bad ? 1 : 0;
+    unexcused += bad_unexcused ? 1 : 0;
   }
-  return samples > 0 ? static_cast<double>(dissonant) / samples : 0.0;
+  VerticalDissonance out;
+  if (samples > 0) {
+    out.all = static_cast<double>(dissonant) / samples;
+    out.narrowed = static_cast<double>(unexcused) / samples;
+  }
+  out.excused = static_cast<int>(std::count(heard.begin(), heard.end(), true));
+  return out;
+}
+
+// Declared suspensions whose dissonance spans a beat, whether or not they hold.
+int suspensionsDeclaredOnBeats(const std::vector<SuspensionPattern>& patterns) {
+  return static_cast<int>(
+      std::count_if(patterns.begin(), patterns.end(), [](const SuspensionPattern& pattern) {
+        const Tick beat =
+            (pattern.suspension_tick + kTicksPerBeat - 1) / kTicksPerBeat * kTicksPerBeat;
+        return beat < pattern.resolution_tick;
+      }));
+}
+
+// The suspensions a dissonance reading excuses are those the Validator finds holding: its own
+// tally, given one pattern, counts the held tone on every accent where it is foreign to the
+// chord, or on none.
+// The tally says nothing of a held tone inside the chord, so such a pattern is not cross-checked.
+void expectHoldingAsTheValidatorFinds(const HarnessFixture& fx, const ComposeResult& result,
+                                      const std::string& where) {
+  for (const SuspensionPattern& pattern : fx.material.suspension_patterns) {
+    NoteEvent held;
+    held.voice = pattern.voice;
+    held.pitch = pattern.suspension_pitch;
+    held.start_tick = pattern.suspension_tick;
+    held.duration = pattern.resolution_tick - pattern.suspension_tick;
+    const int foreign =
+        computeStrongBeatTally({held}, std::vector<NoteProvenance>(1), fx.harmony, {}, {}).sounding;
+    const int counted =
+        computeStrongBeatTally(result.notes, result.provenance, fx.harmony, {pattern}, {})
+            .declared_suspension;
+    const bool holds = !test::holdingSuspensions(fx.harmony, result.notes, {pattern}).empty();
+    EXPECT_EQ(counted, holds ? foreign : 0) << where << " at " << pattern.suspension_tick;
+  }
+}
+
+// Bounds the narrowed ratio and requires every declared suspension on a beat to be excused.
+void expectVerticalDissonanceWithin(const HarnessFixture& fx, double bound,
+                                    const std::string& where) {
+  const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+  const VerticalDissonance ratio = verticalDissonance(fx, result.notes);
+  EXPECT_LE(ratio.narrowed, bound) << where << " with every pair " << ratio.all;
+  EXPECT_EQ(ratio.excused, suspensionsDeclaredOnBeats(fx.material.suspension_patterns)) << where;
+  expectHoldingAsTheValidatorFinds(fx, result, where);
 }
 
 }  // namespace
+
+// The dissonance ratio excuses the suspended tone's own pairs and nothing else on its beat.
+TEST(FormFugueTest, VerticalDissonanceExcusesOnlyHoldingSuspensions) {
+  constexpr Tick kBeat = static_cast<Tick>(kTicksPerBeat);
+  const auto add = [](std::vector<NoteEvent>& notes, VoiceId voice, Tick start, Tick duration,
+                      std::uint8_t pitch) {
+    NoteEvent note;
+    note.voice = voice;
+    note.start_tick = start;
+    note.duration = duration;
+    note.pitch = pitch;
+    notes.push_back(note);
+  };
+  // Three two-voice beats: E-C, then D under the held C, then D-B.
+  std::vector<NoteEvent> notes;
+  add(notes, 0, 3 * kBeat, 2 * kBeat, 72);
+  add(notes, 0, 5 * kBeat, kBeat, 71);
+  add(notes, 2, 3 * kBeat, kBeat, 64);
+  add(notes, 2, 4 * kBeat, 2 * kBeat, 62);
+  HarnessFixture fx;
+  fx.harmony.chords.push_back(ChordEvent{});
+  const auto expect_reading = [&fx](const std::vector<NoteEvent>& sounding, double narrowed,
+                                    int excused, const char* label) {
+    const VerticalDissonance ratio = verticalDissonance(fx, sounding);
+    EXPECT_DOUBLE_EQ(ratio.all, 1.0 / 3.0) << label;
+    EXPECT_DOUBLE_EQ(ratio.narrowed, narrowed) << label;
+    EXPECT_EQ(ratio.excused, excused) << label;
+  };
+  expect_reading(notes, 1.0 / 3.0, 0, "undeclared");
+
+  SuspensionPattern pattern;
+  pattern.type = SuspensionType::Sus7_6;
+  pattern.preparation_tick = 3 * kBeat;
+  pattern.suspension_tick = 4 * kBeat;
+  pattern.resolution_tick = 5 * kBeat;
+  pattern.preparation_pitch = 72;
+  pattern.suspension_pitch = 72;
+  pattern.resolution_pitch = 71;
+  fx.material.suspension_patterns = {pattern};
+  EXPECT_EQ(suspensionsDeclaredOnBeats(fx.material.suspension_patterns), 1);
+  expect_reading(notes, 0.0, 1, "declared and holding");
+
+  std::vector<NoteEvent> clashing = notes;
+  add(clashing, 1, 4 * kBeat, kBeat, 68);
+  expect_reading(clashing, 1.0 / 3.0, 1, "a tritone between the other voices");
+
+  fx.material.suspension_patterns[0].type = SuspensionType::Sus4_3;
+  expect_reading(notes, 1.0 / 3.0, 0, "declared but not holding");
+}
 
 TEST(FormFugueTest, VerticalDissonanceStaysLow) {
   // The consonance-aware figuration anchors every accompaniment beat on a chord
@@ -2315,10 +2436,10 @@ TEST(FormFugueTest, VerticalDissonanceStaysLow) {
     for (bool minor : {false, true}) {
       for (std::uint16_t bars : {std::uint16_t{16}, std::uint16_t{44}, std::uint16_t{128}}) {
         const HarnessFixture fx = buildFixture(FormType::Fugue, seed, minor, bars);
-        const ComposeResult r = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
-        const double vdr = verticalDissonanceRatio(r.notes);
-        EXPECT_LE(vdr, 0.17) << "Fugue seed " << seed << (minor ? " minor" : " major") << " bars "
-                             << bars << " vdr=" << vdr;
+        expectVerticalDissonanceWithin(fx, 0.17,
+                                       "Fugue seed " + std::to_string(seed) +
+                                           (minor ? " minor" : " major") + " bars " +
+                                           std::to_string(bars));
       }
     }
   }
@@ -2329,10 +2450,10 @@ TEST(FormFuguePreludeAndFugueTest, VerticalDissonanceStaysLow) {
     for (bool minor : {false, true}) {
       for (std::uint16_t bars : {std::uint16_t{24}, std::uint16_t{64}}) {
         const HarnessFixture fx = buildFixture(FormType::PreludeAndFugue, seed, minor, bars);
-        const ComposeResult r = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
-        const double vdr = verticalDissonanceRatio(r.notes);
-        EXPECT_LE(vdr, 0.15) << "P&F seed " << seed << (minor ? " minor" : " major") << " bars "
-                             << bars << " vdr=" << vdr;
+        expectVerticalDissonanceWithin(fx, 0.15,
+                                       "P&F seed " + std::to_string(seed) +
+                                           (minor ? " minor" : " major") + " bars " +
+                                           std::to_string(bars));
       }
     }
   }
@@ -3527,6 +3648,17 @@ std::vector<std::array<int, 4>> entryTexture(const std::vector<NoteEvent>& notes
   return texture;
 }
 
+// True for a suspension declared on an episode's V0 sequence (a chain link) rather than on
+// a figuration line.
+bool isEpisodeChainPattern(const HarnessFixture& fx, const SuspensionPattern& pattern) {
+  for (const Span& span : fx.voice_plan.spans) {
+    if (span.voice == pattern.voice && span.intent == VoiceIntent::FortspinnungSpan &&
+        span.start_tick <= pattern.suspension_tick && pattern.suspension_tick < span.end_tick)
+      return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 // Consecutive middle entries carried by the same voice take their free line at
@@ -3688,6 +3820,503 @@ TEST(FormFugueTest, SeamReliefIsNotRefusedForAPassingFourthOverTheBass) {
           << "against voice " << static_cast<int>(other);
     }
   }
+}
+
+namespace {
+
+HarnessFixture buildChainFixture(FormType form, SubjectCharacter character, bool is_minor,
+                                 std::uint32_t seed, DurationScale scale = DurationScale::Medium,
+                                 std::uint16_t bars = 0, Key tonic = Key::C) {
+  ComposeRequest req;
+  req.tonic = tonic;
+  req.form = form;
+  req.seed = seed;
+  req.is_minor = is_minor;
+  req.character = character;
+  req.target_bars = resolveBars(form, scale, bars);
+  HarnessFixture fx;
+  EXPECT_EQ(buildFormFixture(req, &fx), FormDirectorStatus::Ok);
+  return fx;
+}
+
+// V0 episode spans in tick order; the k-th one is development cycle k.
+std::vector<Span> episodeSpans(const HarnessFixture& fx) {
+  std::vector<Span> spans;
+  for (const Span& span : fx.voice_plan.spans) {
+    if (span.voice == 0 && span.intent == VoiceIntent::FortspinnungSpan)
+      spans.push_back(span);
+  }
+  std::sort(spans.begin(), spans.end(),
+            [](const Span& lhs, const Span& rhs) { return lhs.start_tick < rhs.start_tick; });
+  return spans;
+}
+
+// Chain links of a fixture, paired: a barline link and, where it continues, the half-bar
+// link whose preparation is the barline link's resolution (nullptr otherwise).
+std::vector<std::pair<SuspensionPattern, const SuspensionPattern*>> chainLinks(
+    const HarnessFixture& fx) {
+  std::vector<std::pair<SuspensionPattern, const SuspensionPattern*>> links;
+  for (const SuspensionPattern& first : fx.material.suspension_patterns) {
+    if (!isEpisodeChainPattern(fx, first) || first.suspension_tick % kBar != 0)
+      continue;
+    const SuspensionPattern* second = nullptr;
+    for (const SuspensionPattern& next : fx.material.suspension_patterns) {
+      if (isEpisodeChainPattern(fx, next) && next.preparation_tick == first.resolution_tick)
+        second = &next;
+    }
+    links.emplace_back(first, second);
+  }
+  return links;
+}
+
+constexpr std::array<SubjectCharacter, 4> kChainCharacters = {
+    SubjectCharacter::Severe, SubjectCharacter::Playful, SubjectCharacter::Noble,
+    SubjectCharacter::Restless};
+
+}  // namespace
+
+// A hosted episode stride chains a 7-6 over the barline into a half-bar 7-6: each link is
+// one held V0 note that classifies as the declared 7-6 against the lowest accompanying
+// voice, the first link resolves onto the second's preparation, and a two-link chain steps
+// out to the next head by at most a fourth.
+TEST(FormFugueChainTest, HostedEpisodesChainTwoSevenSixLinks) {
+  constexpr Tick kBeat = static_cast<Tick>(kTicksPerBeat);
+  for (FormType form : {FormType::Fugue, FormType::PreludeAndFugue}) {
+    int two_link_chains = 0;
+    for (SubjectCharacter character : kChainCharacters) {
+      for (bool minor : {false, true}) {
+        for (std::uint32_t seed : kSeeds) {
+          for (DurationScale scale :
+               {DurationScale::Short, DurationScale::Medium, DurationScale::Full}) {
+            const HarnessFixture fx = buildChainFixture(form, character, minor, seed, scale);
+            const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+            const std::string where = std::string(formTypeToString(form)) + " " +
+                                      subjectCharacterToString(character) +
+                                      (minor ? " minor" : " major") + " seed " +
+                                      std::to_string(seed) + " " + durationScaleToString(scale);
+            EXPECT_TRUE(result.validation.failures.empty()) << where;
+            const VoiceOnsetIndex index(result.notes);
+            for (const auto& [first, second] : chainLinks(fx)) {
+              std::vector<SuspensionPattern> chain = {first};
+              if (second != nullptr)
+                chain.push_back(*second);
+              for (const SuspensionPattern& link : chain) {
+                const std::string at = where + " link at " + std::to_string(link.suspension_tick);
+                EXPECT_EQ(link.voice, 0) << at;
+                EXPECT_EQ(link.type, SuspensionType::Sus7_6) << at;
+                EXPECT_EQ(link.preparation_pitch, link.suspension_pitch) << at;
+                EXPECT_EQ(link.resolution_tick - link.suspension_tick, kBeat) << at;
+                SuspensionType classified = SuspensionType::Sus4_3;
+                EXPECT_TRUE(classifyDeclaredSuspension(
+                    fx.harmony, test::declaredReading(index, link), &classified))
+                    << at << ": no suspension type holds";
+                EXPECT_EQ(classified, SuspensionType::Sus7_6) << at;
+                bool held = false;
+                bool resolved = false;
+                for (const NoteEvent& note : result.notes) {
+                  if (note.voice != 0)
+                    continue;
+                  held = held || (note.start_tick == link.preparation_tick &&
+                                  note.start_tick + note.duration == link.resolution_tick &&
+                                  note.pitch == link.suspension_pitch);
+                  resolved = resolved || (note.start_tick == link.resolution_tick &&
+                                          note.pitch == link.resolution_pitch);
+                }
+                EXPECT_TRUE(held) << at << ": the held tone is not one note";
+                EXPECT_TRUE(resolved) << at << ": no resolution onset";
+              }
+              if (second == nullptr)
+                continue;
+              ++two_link_chains;
+              const std::string at = where + " chain at " + std::to_string(first.suspension_tick);
+              EXPECT_EQ(first.resolution_tick, second->preparation_tick) << at;
+              EXPECT_EQ(first.resolution_pitch, second->preparation_pitch) << at;
+              EXPECT_EQ(second->suspension_tick, first.suspension_tick + 2 * kBeat) << at;
+              const Tick head_tick = second->resolution_tick + kBeat;
+              for (const NoteEvent& note : result.notes) {
+                if (note.voice == 0 && note.start_tick == head_tick)
+                  EXPECT_LE(std::abs(static_cast<int>(note.pitch) -
+                                     static_cast<int>(second->resolution_pitch)),
+                            5)
+                      << at << ": the chain leaves for the next head by more than a fourth";
+              }
+            }
+          }
+        }
+      }
+    }
+    EXPECT_GT(two_link_chains, 0) << formTypeToString(form);
+  }
+}
+
+// A chain under two accompanying voices re-voices the middle one, whose bar heads must stay on
+// the chord; each of these pieces hosts such a stride.
+TEST(FormFugueChainTest, MiddleVoiceUnderAChainOpensItsBarsOnTheChord) {
+  struct Piece {
+    FormType form;
+    bool minor;
+    std::uint32_t seed;
+  };
+  constexpr std::array<Piece, 9> kPieces = {{{FormType::Fugue, false, 96},
+                                             {FormType::PreludeAndFugue, false, 12},
+                                             {FormType::PreludeAndFugue, false, 26},
+                                             {FormType::PreludeAndFugue, false, 55},
+                                             {FormType::PreludeAndFugue, false, 82},
+                                             {FormType::PreludeAndFugue, true, 5},
+                                             {FormType::PreludeAndFugue, true, 16},
+                                             {FormType::PreludeAndFugue, true, 61},
+                                             {FormType::PreludeAndFugue, true, 87}}};
+  for (const Piece& piece : kPieces) {
+    const std::uint16_t bars = piece.form == FormType::Fugue ? 44 : 48;
+    const HarnessFixture fx = buildChainFixture(piece.form, SubjectCharacter::Severe, piece.minor,
+                                                piece.seed, DurationScale::Medium, bars);
+    const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+    const std::string where = std::string(formTypeToString(piece.form)) +
+                              (piece.minor ? " minor" : " major") + " seed " +
+                              std::to_string(piece.seed);
+    EXPECT_TRUE(result.validation.failures.empty()) << where;
+    // The last episode keeps all three voices.
+    const Tick last_episode = episodeSpans(fx).back().start_tick;
+    const auto links = chainLinks(fx);
+    EXPECT_TRUE(
+        std::any_of(links.begin(), links.end(),
+                    [&](const auto& link) { return link.first.suspension_tick >= last_episode; }))
+        << where << ": no chain under two accompanying voices";
+    for (const FigurationSection& section : fx.material.figuration_sections) {
+      for (const MaterialNote& note : section.notes) {
+        const auto& relaxed = section.relaxed_anchor_ticks;
+        if (note.start_tick % kBar != 0 || section.is_pedal_prep ||
+            std::find(relaxed.begin(), relaxed.end(), note.start_tick) != relaxed.end())
+          continue;
+        EXPECT_TRUE(rule_helpers::isFigurationAnchorTone(fx.harmony, note.start_tick, note.pitch))
+            << where << " voice " << static_cast<int>(section.voice) << " tick " << note.start_tick;
+      }
+    }
+  }
+}
+
+// The sixteenths leading into a chain start on a beat, so the first of them never stands an
+// unresolved fourth above a bass that holds; each of these pieces offers such a stride.
+TEST(FormFugueChainTest, TheLeadIntoAChainWritesNoFourthOverAHeldBass) {
+  struct Piece {
+    Key tonic;
+    bool minor;
+    std::uint16_t bars;
+    std::uint32_t seed;
+  };
+  constexpr std::array<Piece, 4> kPieces = {{{Key::Eb, false, 124, 9},
+                                             {Key::E, false, 124, 16},
+                                             {Key::Ab, true, 124, 8},
+                                             {Key::F, false, 128, 11}}};
+  int chains = 0;
+  for (const Piece& piece : kPieces) {
+    ComposeRequest req;
+    req.form = FormType::Fugue;
+    req.character = SubjectCharacter::Noble;
+    req.tonic = piece.tonic;
+    req.is_minor = piece.minor;
+    req.target_bars = piece.bars;
+    req.seed = piece.seed;
+    HarnessFixture fx;
+    ASSERT_EQ(buildFormFixture(req, &fx), FormDirectorStatus::Ok);
+    const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+    const VoiceOnsetIndex index(result.notes);
+    const auto lowest = [&](Tick tick) {
+      int pitch = -1;
+      for (VoiceId voice = 0; voice < 3; ++voice) {
+        index.forEachSoundingAt(voice, tick, [&](std::size_t idx) {
+          const int tone = result.notes[idx].pitch;
+          pitch = pitch < 0 ? tone : std::min(pitch, tone);
+          return true;
+        });
+      }
+      return pitch;
+    };
+    for (const auto& [first, second] : chainLinks(fx)) {
+      ++chains;
+      constexpr Tick kOneBeat = kTicksPerBeat;
+      const Tick beat = first.preparation_tick - kOneBeat;
+      const auto top_at = [&](Tick tick) {
+        const std::size_t idx = index.soundingAt(0, tick);
+        return idx < result.notes.size() ? static_cast<int>(result.notes[idx].pitch) : -1;
+      };
+      const int lead = top_at(beat);
+      const int bass = lowest(beat);
+      const int fall = lead - top_at(beat + kOneBeat / 4);
+      EXPECT_FALSE((lead - bass) % 12 == interval::kPerfect4th && fall != 1 && fall != 2 &&
+                   lowest(beat + kOneBeat) == bass)
+          << "seed " << piece.seed << " tick " << beat << " pitch " << lead << " over " << bass;
+    }
+  }
+  EXPECT_GT(chains, 0);
+}
+
+// A voice that rests a bar after a chain is heard to come back from the chain's last tone; its
+// re-entry makes no hidden perfect with the other upper voice.
+TEST(FormFugueChainTest, AChainLeavesNoHiddenPerfectAcrossABarOfRest) {
+  for (SubjectCharacter character : {SubjectCharacter::Noble, SubjectCharacter::Severe}) {
+    ComposeRequest req;
+    req.form = FormType::PreludeAndFugue;
+    req.character = character;
+    req.tonic = Key::G;
+    req.is_minor = true;
+    req.target_bars = 96;
+    req.seed = 13;
+    HarnessFixture fx;
+    ASSERT_EQ(buildFormFixture(req, &fx), FormDirectorStatus::Ok);
+    const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+    const Tick entry = 72 * kBar;
+    std::array<int, 2> before = {{-1, -1}};
+    std::array<int, 2> after = {{-1, -1}};
+    std::array<Tick, 2> latest = {{0, 0}};
+    for (const NoteEvent& note : result.notes) {
+      if (note.voice > 1)
+        continue;
+      if (note.start_tick == entry)
+        after[note.voice] = note.pitch;
+      if (note.start_tick < entry && note.start_tick >= latest[note.voice]) {
+        latest[note.voice] = note.start_tick;
+        before[note.voice] = note.pitch;
+      }
+    }
+    ASSERT_GE(after[0], 0);
+    ASSERT_GE(after[1], 0);
+    EXPECT_NE(perfectMotionRank(before[0], after[0], before[1], after[1]), kMotionRankHidden);
+  }
+}
+
+// The tones a chain is free to choose hear the other voices: the walk into the preparation forms
+// no cross relation, and the last resolution forms one only where its other inflection would
+// form one too, leave for the next head by an augmented step, or no longer be a 7-6. The held
+// tones and the first resolution take the pitch the next head gives them; those are counted.
+TEST(FormFugueChainTest, AChainsFreeTonesFormNoCrossRelation) {
+  constexpr Tick kBeat = static_cast<Tick>(kTicksPerBeat);
+  constexpr Tick kSixteenth = kBeat / 4;
+  struct Expected {
+    FormType form;
+    int chains;
+    int fixed_sites;
+  };
+  // What the sweep composes: seeds 1 to 16, both modes, 88 and 124 bars.
+  constexpr std::array<Expected, 2> kExpected = {
+      {{FormType::Fugue, 158, 4}, {FormType::PreludeAndFugue, 115, 1}}};
+  for (const Expected& expected : kExpected) {
+    int chains = 0;
+    int fixed_sites = 0;
+    for (bool minor : {false, true}) {
+      for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+        for (std::uint16_t bars : {std::uint16_t{88}, std::uint16_t{124}}) {
+          const HarnessFixture fx = buildChainFixture(expected.form, SubjectCharacter::Severe,
+                                                      minor, seed, DurationScale::Medium, bars);
+          const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+          ThemeToneRegistry sounding;
+          for (const NoteEvent& note : result.notes)
+            sounding.record(note.start_tick, note.voice, note.pitch, note.duration);
+          const VoiceOnsetIndex index(result.notes);
+          const auto crosses = [&](Tick onset, Tick duration, int pitch) {
+            std::vector<HeardTone> heard;
+            sounding.tonesHeardAgainst(onset, duration, /*voice=*/0, /*num_voices=*/3, heard);
+            return formsCrossRelation(pitch, heard, fx.harmony);
+          };
+          const std::string where = std::string(formTypeToString(expected.form)) +
+                                    (minor ? " minor" : " major") + " seed " +
+                                    std::to_string(seed) + " bars " + std::to_string(bars);
+          for (const auto& [first, second] : chainLinks(fx)) {
+            ++chains;
+            const std::string at = where + " chain at " + std::to_string(first.suspension_tick);
+            for (Tick onset = first.preparation_tick - kBeat; onset < first.preparation_tick;
+                 onset += kSixteenth) {
+              EXPECT_FALSE(crosses(onset, kSixteenth, index.pitchAt(0, onset)))
+                  << at << ": walk tone at " << onset;
+            }
+            fixed_sites += crosses(first.preparation_tick, 2 * kBeat, first.suspension_pitch);
+            fixed_sites += crosses(first.resolution_tick, second != nullptr ? 2 * kBeat : kBeat,
+                                   first.resolution_pitch);
+            if (second == nullptr ||
+                !crosses(second->resolution_tick, kBeat, second->resolution_pitch))
+              continue;
+            ++fixed_sites;
+            const int step = second->suspension_pitch - second->resolution_pitch;
+            const int inflected = second->suspension_pitch - (3 - step);
+            const Tick head_tick = second->resolution_tick + kBeat;
+            DeclaredSuspensionReading reading = test::declaredReading(index, *second);
+            reading.resolution_pitch = inflected;
+            EXPECT_TRUE(
+                crosses(second->resolution_tick, kBeat, inflected) ||
+                isAugmentedStep(inflected, index.pitchAt(0, head_tick), fx.harmony, head_tick) ||
+                !declaredSuspensionHolds(fx.harmony, reading, SuspensionType::Sus7_6))
+                << at << ": the last resolution has an inflection that agrees";
+          }
+        }
+      }
+    }
+    EXPECT_EQ(chains, expected.chains) << formTypeToString(expected.form);
+    EXPECT_EQ(fixed_sites, expected.fixed_sites) << formTypeToString(expected.form);
+  }
+}
+
+// An accompanying tone that a chain drives into a perfect fault is not moved to a tone in a
+// cross relation. In this piece no other tone was left before bar 124, so that stride keeps its
+// figure and the lowest voice its own tones.
+TEST(FormFugueChainTest, AToneMovedForAChainFormsNoCrossRelation) {
+  const HarnessFixture fx =
+      buildChainFixture(FormType::Fugue, SubjectCharacter::Severe, /*is_minor=*/true, 11,
+                        DurationScale::Medium, 128, Key::F);
+  const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+  EXPECT_TRUE(result.validation.failures.empty());
+  ThemeToneRegistry sounding;
+  for (const NoteEvent& note : result.notes)
+    sounding.record(note.start_tick, note.voice, note.pitch, note.duration);
+  int examined = 0;
+  for (const NoteEvent& note : result.notes) {
+    if (note.voice != 2 || note.start_tick < barToTick(121) || note.start_tick >= barToTick(123))
+      continue;
+    ++examined;
+    std::vector<HeardTone> heard;
+    sounding.tonesHeardAgainst(note.start_tick, note.duration, note.voice, /*num_voices=*/3, heard);
+    EXPECT_FALSE(formsCrossRelation(note.pitch, heard, fx.harmony))
+        << static_cast<int>(note.pitch) << " at " << note.start_tick;
+  }
+  EXPECT_GT(examined, 0);
+}
+
+TEST(FormFugueChainTest, ABlockOfSeedsDrawsEachReferenceRateOnce) {
+  const std::vector<int> kReference = {0,  0,  0,  0,  0,   0,   0,   0,   0,   0,   0,   23,  34,
+                                       45, 59, 61, 97, 107, 114, 177, 204, 234, 239, 252, 261, 440};
+  const auto block_size = static_cast<std::uint32_t>(kReference.size());
+  for (std::uint32_t block = 0; block < 4; ++block) {
+    std::vector<int> drawn;
+    for (std::uint32_t seed = block * block_size; seed < (block + 1) * block_size; ++seed)
+      drawn.push_back(episodeChainRate(seed));
+    std::sort(drawn.begin(), drawn.end());
+    EXPECT_EQ(drawn, kReference) << "block " << block;
+  }
+}
+
+TEST(FormFugueChainTest, APieceHostsAsManyChainsAsItsRateGives) {
+  constexpr int kFullyHostedRate = 335;
+  for (std::uint32_t seed = 0; seed < 52; ++seed) {
+    const int rate = episodeChainRate(seed);
+    for (int episodes = 1; episodes <= 14; ++episodes) {
+      int hosting = 0;
+      for (int episode = 0; episode < episodes; ++episode)
+        hosting += episodeHostsChain(seed, episode, episodes) ? 1 : 0;
+      const std::string at = "seed " + std::to_string(seed) + " of " + std::to_string(episodes);
+      EXPECT_EQ(hosting, episodeChainHosts(seed, episodes)) << at;
+      EXPECT_EQ(hosting == 0, rate == 0) << at;
+      if (hosting > 1 && hosting < episodes)
+        EXPECT_LE(std::abs(2 * hosting * kFullyHostedRate - 2 * rate * episodes), kFullyHostedRate)
+            << at;
+    }
+    EXPECT_FALSE(episodeHostsChain(seed, 0, 0));
+  }
+}
+
+// An episode outside the drawn set keeps every full stride's sixteen-note model and declares
+// nothing, so a piece of rate 0 has no chain; a hosting one rewrites a single stride at most.
+TEST(FormFugueChainTest, OnlyHostingEpisodesRewriteAStride) {
+  constexpr Tick kStride = 2 * kBar;
+  for (FormType form : {FormType::Fugue, FormType::PreludeAndFugue}) {
+    int rewritten_episodes = 0;
+    for (bool minor : {false, true}) {
+      for (std::uint32_t seed : kSeeds) {
+        const HarnessFixture fx = buildChainFixture(form, SubjectCharacter::Severe, minor, seed);
+        const std::vector<Span> spans = episodeSpans(fx);
+        const int episodes =
+            static_cast<int>(std::count_if(spans.begin(), spans.end(), [](const Span& span) {
+              return span.end_tick - span.start_tick >= kStride;
+            }));
+        for (int episode = 0; episode < static_cast<int>(spans.size()); ++episode) {
+          const Span& span = spans[static_cast<std::size_t>(episode)];
+          int rewritten = 0;
+          for (const SequenceTemplate& tmpl : fx.material.sequence_templates) {
+            if (tmpl.voice == 0 && tmpl.target_start_tick >= span.start_tick &&
+                tmpl.target_start_tick < span.end_tick && tmpl.step_length_ticks == kStride &&
+                tmpl.seed_pitches.size() != 16)
+              ++rewritten;
+          }
+          int links = 0;
+          for (const SuspensionPattern& pattern : fx.material.suspension_patterns) {
+            if (pattern.voice == 0 && pattern.suspension_tick >= span.start_tick &&
+                pattern.suspension_tick < span.end_tick && pattern.suspension_tick % kBar == 0)
+              ++links;
+          }
+          const std::string at = std::string(formTypeToString(form)) +
+                                 (minor ? " minor" : " major") + " seed " + std::to_string(seed) +
+                                 " episode at " + std::to_string(span.start_tick);
+          EXPECT_EQ(rewritten, links) << at;
+          EXPECT_LE(links, episodeHostsChain(seed, episode, episodes) ? 1 : 0) << at;
+          rewritten_episodes += rewritten != 0 ? 1 : 0;
+        }
+      }
+    }
+    EXPECT_GT(rewritten_episodes, 0) << formTypeToString(form);
+  }
+}
+
+// Eleven of the 26 reference fugues hold no episode chain, and one block of seeds draws each
+// reference rate once. The rest of the pieces differ widely in how many episodes host one.
+TEST(FormFugueChainTest, PiecesDifferInHowManyEpisodesHostAChain) {
+  constexpr std::uint32_t kBlock = 26;
+  int without = 0;
+  std::set<std::size_t> counts;
+  for (std::uint32_t seed = kBlock; seed < 2 * kBlock; ++seed) {
+    const std::size_t chains =
+        chainLinks(buildChainFixture(FormType::Fugue, SubjectCharacter::Severe, /*is_minor=*/false,
+                                     seed, DurationScale::Full))
+            .size();
+    without += chains == 0 ? 1 : 0;
+    counts.insert(chains);
+  }
+  EXPECT_GE(without, 11);
+  EXPECT_LE(without, 16);
+  EXPECT_GE(counts.size(), 5u);
+}
+
+TEST(FormFugueChainTest, ChainsAreDeterministicPerSeed) {
+  for (std::uint32_t seed : kSeeds) {
+    const HarnessFixture lhs = buildChainFixture(FormType::Fugue, SubjectCharacter::Noble,
+                                                 /*is_minor=*/true, seed);
+    const HarnessFixture rhs = buildChainFixture(FormType::Fugue, SubjectCharacter::Noble,
+                                                 /*is_minor=*/true, seed);
+    ASSERT_EQ(lhs.material.suspension_patterns.size(), rhs.material.suspension_patterns.size());
+    for (std::size_t idx = 0; idx < lhs.material.suspension_patterns.size(); ++idx) {
+      const SuspensionPattern& left = lhs.material.suspension_patterns[idx];
+      const SuspensionPattern& right = rhs.material.suspension_patterns[idx];
+      EXPECT_EQ(std::tie(left.voice, left.preparation_tick, left.suspension_tick,
+                         left.resolution_tick, left.suspension_pitch, left.resolution_pitch),
+                std::tie(right.voice, right.preparation_tick, right.suspension_tick,
+                         right.resolution_tick, right.suspension_pitch, right.resolution_pitch))
+          << "seed " << seed << " pattern " << idx;
+    }
+    ASSERT_EQ(lhs.material.sequence_templates.size(), rhs.material.sequence_templates.size());
+    for (std::size_t idx = 0; idx < lhs.material.sequence_templates.size(); ++idx) {
+      EXPECT_EQ(lhs.material.sequence_templates[idx].seed_pitches,
+                rhs.material.sequence_templates[idx].seed_pitches)
+          << "seed " << seed << " template " << idx;
+      EXPECT_EQ(lhs.material.sequence_templates[idx].seed_durations,
+                rhs.material.sequence_templates[idx].seed_durations)
+          << "seed " << seed << " template " << idx;
+    }
+  }
+}
+
+// The start stride is drawn per episode, so the chain does not sit on the same stride of
+// every episode in every piece.
+TEST(FormFugueChainTest, SeedsPlaceChainsOnDifferentStrides) {
+  std::set<Tick> strides;
+  for (std::uint32_t seed = 1; seed <= 8; ++seed) {
+    const HarnessFixture fx =
+        buildChainFixture(FormType::Fugue, SubjectCharacter::Severe, /*is_minor=*/false, seed);
+    const std::vector<Span> spans = episodeSpans(fx);
+    for (const auto& [first, second] : chainLinks(fx)) {
+      for (const Span& span : spans) {
+        if (span.start_tick <= first.suspension_tick && first.suspension_tick < span.end_tick)
+          strides.insert((first.suspension_tick - span.start_tick) / (2 * kBar));
+      }
+    }
+  }
+  EXPECT_GE(strides.size(), 2u);
 }
 
 }  // namespace bach::composer

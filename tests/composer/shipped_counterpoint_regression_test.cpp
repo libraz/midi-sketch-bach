@@ -1462,7 +1462,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // Ornament groups read as their authored tone: fourths 114 -> 111.
     // An ornament that brings a perfect-motion fault or a cross relation yields to its written
     // tone: successions 51369 -> 51365.
-    {FormType::Fugue, 0, 0, 20, 26, 0, 0, 2, 2, 0, 51365, {87, 14, 5, 5}},
+    // Hosting episodes chain two prepared suspensions through a stride of their sequence:
+    // successions 51365 -> 51179.
+    {FormType::Fugue, 0, 0, 20, 26, 0, 0, 2, 2, 0, 51179, {87, 14, 5, 5}},
     // The fugue half is assembled by the same section builder as the bare fugue,
     // so every closure above holds here unchanged. The prelude half writes its
     // two voices through the same parallel-aware wave: its bass support tone is
@@ -2621,7 +2623,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // successions 505829 -> 505847.
     // An ornament that brings a perfect-motion fault or a cross relation yields to its written
     // tone: successions 505847 -> 505612.
-    {FormType::Fugue, 0, 0, 138, 168, 0, 0, 4, 3, 0, 505612, {724, 79, 73, 40}},
+    // Hosting episodes chain two prepared suspensions through a stride of their sequence:
+    // battuta 168 -> 166, fourths 916 -> 915, successions 505612 -> 502930.
+    {FormType::Fugue, 0, 0, 138, 166, 0, 0, 4, 3, 0, 502930, {723, 79, 73, 40}},
     // The fugue half carries the same choices and the prelude half adds no true
     // parallel of its own at any length. Its hidden column is the one that rises
     // with the beat anchor's contrary tier reaching past the bar head, and the
@@ -2745,7 +2749,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // An ornament that brings a perfect-motion fault or a cross relation yields to its written
     // tone: successions 647575 -> 647348, and two composed battutas it had
     // covered sound: battuta 114 -> 116.
-    {FormType::PreludeAndFugue, 0, 0, 129, 116, 0, 0, 4, 3, 0, 647348, {480, 56, 87, 26}},
+    // Hosting episodes chain two prepared suspensions through a stride of their sequence:
+    // fourths 649 -> 647, successions 647348 -> 645748.
+    {FormType::PreludeAndFugue, 0, 0, 129, 116, 0, 0, 4, 3, 0, 645748, {478, 56, 87, 26}},
 }};
 
 // Sweeps `entry`'s form at every shipped length and compares it against the row's pins.

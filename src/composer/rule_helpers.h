@@ -36,6 +36,10 @@ const ChordEvent& activeChord(const HarmonicPlan& plan, Tick at);
 // Like activeChord, but null before the first chord instead of a fallback.
 const ChordEvent* chordAt(const HarmonicPlan& plan, Tick tick);
 
+/// @brief True when `pitch` is a tone of the chord active at `tick`, its declared seventh
+///        included: what a figuration note opening a bar must be.
+bool isFigurationAnchorTone(const HarmonicPlan& plan, Tick tick, int pitch);
+
 // Beat / pitch primitives.
 
 // Returns true iff `tick` lands on a bar downbeat. `ticks_per_bar` is the

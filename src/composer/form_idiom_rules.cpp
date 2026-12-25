@@ -17,7 +17,6 @@ namespace bach::composer {
 
 namespace {
 
-using rule_helpers::activeChord;
 using rule_helpers::isStructuralAccent;
 
 // Organ Toccata. Self-contained (character, archetype) compatibility
@@ -798,8 +797,7 @@ void checkFormIdiomRules(const FormIdiomContext& context, ValidationReport* out_
   // For each note stamped FigurationCommitted (and not PedalPreparation)
   // whose onset lands on a bar downbeat (start_tick % ticks_per_bar == 0), resolve
   // the active ChordEvent (latest plan.chords entry with start_tick <= the note's
-  // onset) and reuse the same chord-tone arithmetic the doubling/spacing rules use: triadFor
-  // for the root/third/fifth and hasSeventh/seventhOffset for the seventh. If any
+  // onset) and read isFigurationAnchorTone, the predicate the builders admit by. If any
   // bar-downbeat figuration note's pitch class is not a chord tone, push ONE
   // MusicalFail. The rule is inert when no FigurationCommitted note exists
   // (fixtures that declare no figuration sections).
@@ -820,16 +818,7 @@ void checkFormIdiomRules(const FormIdiomContext& context, ValidationReport* out_
           provenance[i].has_authored_note ? provenance[i].authored_pitch : note.pitch;
       if (authored_tick % ticks_per_bar != 0)
         continue;  // only the bar downbeat is harmonically anchored.
-      const auto& chord = activeChord(harmonic_plan, authored_tick);
-      const auto triad = triadFor(chord);
-      const std::uint8_t pc = static_cast<std::uint8_t>(authored_pitch % 12);
-      bool is_chord_tone = (pc == triad[0] || pc == triad[1] || pc == triad[2]);
-      if (!is_chord_tone && hasSeventh(chord.quality)) {
-        const std::uint8_t seventh_pc =
-            static_cast<std::uint8_t>((chord.root_pc + seventhOffset(chord.quality)) % 12);
-        is_chord_tone = (pc == seventh_pc);
-      }
-      if (!is_chord_tone) {
+      if (!rule_helpers::isFigurationAnchorTone(harmonic_plan, authored_tick, authored_pitch)) {
         figuration_inconsistent = true;
         inconsistent_span = provenance[i].span_id;
       }

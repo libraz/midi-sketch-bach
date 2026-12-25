@@ -5,6 +5,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
+#include <set>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -21,6 +24,7 @@
 #include "composer/rule_helpers.h"
 #include "composer/span.h"
 #include "composer/subject_catalog.h"
+#include "composer/suspension_declaration.h"
 #include "composer/texture_helpers.h"
 #include "composer/tonal_answer.h"
 #include "composer/voice_intent.h"
@@ -2319,6 +2323,7 @@ void appendFugueSection(FugueAssembly& asm_ctx, int first_bar, int bars,
       const Tick stride = barTick(2);
       const Tick span_lo = barTick(ep_start);
       const Tick span_hi = barTick(ep_start + ep_len);
+      const std::size_t first_template = out.material.sequence_templates.size();
       for (int kstep = 0; kstep < steps; ++kstep) {
         SequenceTemplate tmpl;
         tmpl.pattern = SequencePattern::DescendingStep;
@@ -2406,14 +2411,37 @@ void appendFugueSection(FugueAssembly& asm_ctx, int first_bar, int bars,
       const bool episode_keeps_all = cycle + 1 >= static_cast<int>(development_windows.size());
       const bool bass_rests = !episode_keeps_all && cycle % 3 == 2;
       const bool middle_rests = !episode_keeps_all && !bass_rests;
+      std::array<int, 3> section_index = {-1, -1, -1};
       if (!middle_rests) {
         const int v1_notes_per_beat = bass_rests ? 4 : ((cycle % 2 == 1) ? 4 : 2);
         addFigurationSpan(asm_ctx, 1, ep_start, ep_start + ep_len - 1, plan, first_bar, mode,
                           v1_notes_per_beat, (fig_offset + cycle) % 4);
+        section_index[1] = static_cast<int>(out.material.figuration_sections.size()) - 1;
       }
       if (!bass_rests) {
         addFigurationSpan(asm_ctx, 2, ep_start, ep_start + ep_len - 1, plan, first_bar, mode,
                           middle_rests ? ((cycle % 2 == 0) ? 4 : 2) : 1, fig_offset);
+        section_index[2] = static_cast<int>(out.material.figuration_sections.size()) - 1;
+      }
+
+      // A hosting episode takes its suspension chain on one full stride drawn per episode;
+      // chainEpisodeSuspensions decides whether it fits. Only the last window can fall short of
+      // a full stride, so the cycle is also the episode's index.
+      const int full_strides = ep_len / 2;
+      const int chain_episodes = static_cast<int>(
+          std::count_if(development_windows.begin(), development_windows.end(),
+                        [](const DevelopmentWindow& each) { return each.episode_len >= 2; }));
+      if (full_strides > 0 && episodeHostsChain(section_seed, cycle, chain_episodes)) {
+        const int chain_stride = static_cast<int>(rng::seedChoice(
+            section_seed, rng::SeedDecision::kEpisodeChainStart,
+            static_cast<std::uint32_t>(full_strides), static_cast<std::uint32_t>(cycle)));
+        EpisodeChainSite site;
+        site.bar_a = barTick(ep_start + 2 * chain_stride);
+        site.template_index = first_template + static_cast<std::size_t>(chain_stride);
+        site.section_index = section_index;
+        site.mode = mode;
+        site.chord_b = plan[static_cast<std::size_t>(window.episode_start + 2 * chain_stride + 1)];
+        asm_ctx.chain_sites.push_back(site);
       }
     }
   }
@@ -3950,8 +3978,9 @@ std::vector<PlacedTone> relieveFigurationSeams(FugueAssembly& asm_ctx, Tick sect
 /// @param asm_ctx Assembly whose figuration is re-aimed in place.
 /// @param section_start Tones starting before this tick are left as their builder wrote them.
 /// @param replaced Tones already moved after their span was built.
-void relieveFigurationParallels(FugueAssembly& asm_ctx, Tick section_start,
-                                std::vector<PlacedTone> replaced) {
+/// @return `replaced` extended by every tone this pass moved.
+std::vector<PlacedTone> relieveFigurationParallels(FugueAssembly& asm_ctx, Tick section_start,
+                                                   std::vector<PlacedTone> replaced) {
   const HarmonicPlan& plan = asm_ctx.out->harmony;
   auto sounding = [&](VoiceId voice, Tick tick) {
     for (auto rep = replaced.rbegin(); rep != replaced.rend(); ++rep) {
@@ -4033,6 +4062,7 @@ void relieveFigurationParallels(FugueAssembly& asm_ctx, Tick section_start,
       }
     }
   }
+  return replaced;
 }
 
 /// @brief Take the seventh back out of any chord the voices do not support.
@@ -4088,10 +4118,835 @@ void retractUnsupportedSevenths(FugueAssembly& asm_ctx, Tick section_start) {
   }
 }
 
+/// @brief One note of a voice inside a suspension-chain window.
+struct ChainNote {
+  Tick start = 0;
+  Tick duration = 0;
+  int pitch = -1;
+  bool authored = false;  // copied from the episode's own material and written back to it.
+};
+
+/// @brief The three voices around one chain stride, each sorted by onset.
+using ChainLines = std::array<std::vector<ChainNote>, 3>;
+
+/// @brief Index of the note of `line` sounding at `tick`, or -1 when the voice is silent.
+int chainNoteAt(const std::vector<ChainNote>& line, Tick tick) {
+  auto iter = std::upper_bound(line.begin(), line.end(), tick,
+                               [](Tick at, const ChainNote& note) { return at < note.start; });
+  if (iter == line.begin()) {
+    return -1;
+  }
+  --iter;
+  return tick < iter->start + iter->duration ? static_cast<int>(iter - line.begin()) : -1;
+}
+
+/// @brief Pitch `line` sounds at `tick`, or -1.
+int chainPitchAt(const std::vector<ChainNote>& line, Tick tick) {
+  const int idx = chainNoteAt(line, tick);
+  return idx < 0 ? -1 : line[static_cast<std::size_t>(idx)].pitch;
+}
+
+/// @brief `lines` as the registry a tone is heard against.
+ThemeToneRegistry chainRegistry(const ChainLines& lines) {
+  ThemeToneRegistry registry;
+  for (VoiceId voice = 0; voice < kFugueVoices; ++voice) {
+    for (const ChainNote& note : lines[voice])
+      registry.record(note.start, voice, note.pitch, note.duration);
+  }
+  return registry;
+}
+
+/// @brief Make the note sounding at `tick` sound `pitch` from `tick` to its end.
+/// @return False when the voice is silent there or the note is not the episode's to rewrite.
+bool chainRepitch(std::vector<ChainNote>& line, Tick tick, int pitch) {
+  const int idx = chainNoteAt(line, tick);
+  if (idx < 0) {
+    return false;
+  }
+  ChainNote& note = line[static_cast<std::size_t>(idx)];
+  if (note.pitch == pitch) {
+    return true;
+  }
+  if (!note.authored) {
+    return false;
+  }
+  if (note.start == tick) {
+    note.pitch = pitch;
+    return true;
+  }
+  const ChainNote tail{tick, note.start + note.duration - tick, pitch, note.authored};
+  note.duration = tick - note.start;
+  line.insert(line.begin() + idx + 1, tail);
+  return true;
+}
+
+/// @brief True when every note of `line` sounding in [start, end) is the episode's own.
+bool chainAuthored(const std::vector<ChainNote>& line, Tick start, Tick end) {
+  return std::all_of(line.begin(), line.end(), [&](const ChainNote& note) {
+    return note.authored || note.start >= end || note.start + note.duration <= start;
+  });
+}
+
+/// @brief Replace what `line` sounds over [start, end) with `notes`.
+///
+/// A note sounding into `start` is cut there; one starting inside the span keeps only what it
+/// sounds past `end`.
+void chainOverwrite(std::vector<ChainNote>& line, Tick start, Tick end,
+                    const std::vector<ChainNote>& notes) {
+  std::vector<ChainNote> kept;
+  kept.reserve(line.size() + notes.size());
+  for (ChainNote note : line) {
+    const Tick note_end = note.start + note.duration;
+    if (note.start >= end || note_end <= start) {
+      kept.push_back(note);
+      continue;
+    }
+    if (note.start < start) {
+      kept.push_back({note.start, start - note.start, note.pitch, note.authored});
+    }
+    if (note_end > end) {
+      kept.push_back({end, note_end - end, note.pitch, note.authored});
+    }
+  }
+  kept.insert(kept.end(), notes.begin(), notes.end());
+  std::sort(kept.begin(), kept.end(),
+            [](const ChainNote& lhs, const ChainNote& rhs) { return lhs.start < rhs.start; });
+  line = std::move(kept);
+}
+
+/// @brief Perfect-motion rank by (upper voice, lower voice, arrival tick), clean sites omitted.
+using ChainFaults = std::map<std::tuple<std::size_t, std::size_t, Tick>, int>;
+
+/// @brief Rank the perfect motion between every voice pair, onset to onset. A voice is read from
+/// its last tone across a rest of up to a bar; a longer rest breaks the succession.
+ChainFaults chainFaultsBySite(const ChainLines& lines) {
+  std::vector<Tick> ticks;
+  for (const std::vector<ChainNote>& line : lines) {
+    for (const ChainNote& note : line) {
+      ticks.push_back(note.start);
+    }
+  }
+  std::sort(ticks.begin(), ticks.end());
+  ticks.erase(std::unique(ticks.begin(), ticks.end()), ticks.end());
+  ChainFaults faults;
+  for (std::size_t upper = 0; upper < lines.size(); ++upper) {
+    for (std::size_t lower = upper + 1; lower < lines.size(); ++lower) {
+      const ChainNote* upper_prev = nullptr;
+      const ChainNote* lower_prev = nullptr;
+      const auto heard = [](const ChainNote* prev, Tick tick) {
+        return prev != nullptr &&
+               tick <= prev->start + prev->duration + static_cast<Tick>(kTicksPerBar);
+      };
+      for (const Tick tick : ticks) {
+        const int upper_idx = chainNoteAt(lines[upper], tick);
+        const int lower_idx = chainNoteAt(lines[lower], tick);
+        const ChainNote* upper_now =
+            upper_idx < 0 ? nullptr : &lines[upper][static_cast<std::size_t>(upper_idx)];
+        const ChainNote* lower_now =
+            lower_idx < 0 ? nullptr : &lines[lower][static_cast<std::size_t>(lower_idx)];
+        if (upper_now != nullptr && lower_now != nullptr && heard(upper_prev, tick) &&
+            heard(lower_prev, tick)) {
+          const int rank = perfectMotionRank(upper_prev->pitch, upper_now->pitch, lower_prev->pitch,
+                                             lower_now->pitch);
+          if (rank != kMotionRankClean) {
+            faults[{upper, lower, tick}] = rank;
+          }
+        }
+        upper_prev = upper_now != nullptr ? upper_now : upper_prev;
+        lower_prev = lower_now != nullptr ? lower_now : lower_prev;
+      }
+    }
+  }
+  return faults;
+}
+
+/// @brief True when some site of `after` ranks worse than the same site of `before`.
+bool worsensAnyChainSite(const ChainFaults& before, const ChainFaults& after) {
+  return std::any_of(after.begin(), after.end(), [&](const auto& site) {
+    const auto prior = before.find(site.first);
+    return site.second > (prior == before.end() ? kMotionRankClean : prior->second);
+  });
+}
+
+/// @brief Every (voice, beat) whose tone is part of an unresolved fourth over a held bass.
+std::set<std::pair<VoiceId, Tick>> chainFourths(const ChainLines& lines) {
+  const auto sounding = [&](VoiceId voice, Tick tick) { return chainPitchAt(lines[voice], tick); };
+  std::set<std::pair<VoiceId, Tick>> fourths;
+  for (VoiceId voice = 0; voice < kFugueVoices; ++voice) {
+    if (lines[voice].empty()) {
+      continue;
+    }
+    const ChainNote& last = lines[voice].back();
+    for (Tick beat = lines[voice].front().start / kTicksPerBeat * kTicksPerBeat;
+         beat < last.start + last.duration; beat += kTicksPerBeat) {
+      const int pitch = sounding(voice, beat);
+      if (pitch >= 0 && leavesBassFourth(sounding, voice, pitch, beat, beat + 1)) {
+        fourths.insert({voice, beat});
+      }
+    }
+  }
+  return fourths;
+}
+
+/// @brief Chain two 7-6 suspensions through the drawn stride of each hosting episode.
+///
+/// In a stride over bars A and B the Spielfigur is cut to four sixteenths walking into a
+/// preparation on A beat 4, a step above bar B's root, held over the barline as a seventh
+/// over the lowest accompanying voice, which is pinned to bar B's third, and resolved on B
+/// beat 2. In a two-voice episode that resolution is held again over beat 3 while the lowest
+/// voice steps down to the suspension's pitch class, and resolves by step on beat 4 in place
+/// of the half-note close. The chain is pitched from the next stride's head, so it steps into
+/// that head, wherever the pinned bar-head tone stays a chord tone; elsewhere it sits on bar
+/// B's root and drops the second link when that link would leave for the head by more than a
+/// fourth. A link is kept only when the declared-suspension rules hold, the tie lasts at least
+/// as long as its resolution, every tone it re-pitches is the episode's own, no voice pair's
+/// perfect motion at any onset around it ranks worse, across a rest of up to a bar included, and it
+/// writes no unresolved fourth over a held bass; a refused link leaves the stride as it was.
+/// The accompanying lines around the chain are re-voiced against it in place, and at a bar head
+/// only to a tone the figuration's bar-head rule accepts. The walk into the preparation, the
+/// step out of the second link and a tone moved off a perfect fault form no cross relation with
+/// what sounds against them; the held tones and their resolutions keep the pitch the link
+/// gives them. A stride in a
+/// section-close bar never hosts one: that bar's landing takes the cadence trill.
+///
+/// @param asm_ctx Assembly whose episode material is rewritten in place.
+/// @param section_start Strides starting before this tick are left as their builder wrote them.
+/// @param replaced Tones already moved after their span was built.
+/// @return `replaced` extended by every tone this pass moved.
+std::vector<PlacedTone> chainEpisodeSuspensions(FugueAssembly& asm_ctx, Tick section_start,
+                                                std::vector<PlacedTone> replaced) {
+  HarnessFixture& out = *asm_ctx.out;
+  constexpr Tick kBeat = static_cast<Tick>(kTicksPerBeat);
+  constexpr Tick kBar = static_cast<Tick>(kTicksPerBar);
+  constexpr Tick kSixteenth = kBeat / 4;
+  constexpr Tick kEighth = kBeat / 2;
+  // The finest stride any voice of this form attacks on (a diminished entry).
+  constexpr Tick kAttackGrain = kBeat / 8;
+  // A second link leaving for the next head by more than a fourth is not taken.
+  constexpr int kMaxChainExit = 5;
+  // The stride rhythm the chain rewrites: head, Spielfigur, arrival, approach, close.
+  constexpr std::array<Tick, 16> kStrideRhythm = {kEighth,    kEighth,    kEighth,    kEighth,
+                                                  kSixteenth, kSixteenth, kSixteenth, kSixteenth,
+                                                  kSixteenth, kSixteenth, kSixteenth, kSixteenth,
+                                                  kBeat,      kEighth,    kEighth,    2 * kBeat};
+  constexpr std::uint16_t kMajorPcs = 0xAB5;         // C D E F G A B
+  constexpr std::uint16_t kNaturalMinorPcs = 0x5AD;  // C D Eb F G Ab Bb
+  // The home mode's natural scale, which the chain tones come from; set per site.
+  std::uint16_t mode_pcs = kMajorPcs;
+  const auto pc_of = [](int semis) { return ((semis % 12) + 12) % 12; };
+  const auto in_set = [&](std::uint16_t pcs, int pitch) {
+    return ((pcs >> pc_of(pitch)) & 1U) != 0;
+  };
+  const auto consonant = [](int upper, int lower) {
+    return upper >= 0 && lower >= 0 &&
+           rule_helpers::isConsonantAboveBass(static_cast<std::uint8_t>(std::max(upper, lower)),
+                                              static_cast<std::uint8_t>(std::min(upper, lower)));
+  };
+  const auto step_up = [&](int pitch) {
+    for (int delta = 1; delta <= 3; ++delta) {
+      if (in_set(mode_pcs, pitch + delta)) {
+        return pitch + delta;
+      }
+    }
+    return pitch + 1;
+  };
+  const auto step_down = [&](int pitch) {
+    for (int delta = 1; delta <= 3; ++delta) {
+      if (in_set(mode_pcs, pitch - delta)) {
+        return pitch - delta;
+      }
+    }
+    return pitch - 1;
+  };
+  const auto sounding = [&](VoiceId voice, Tick tick) {
+    for (auto rep = replaced.rbegin(); rep != replaced.rend(); ++rep) {
+      if (rep->voice == voice && tick >= rep->start && tick < rep->start + rep->duration)
+        return rep->pitch;
+    }
+    return asm_ctx.theme_tones.soundingPitchInVoice(voice, tick);
+  };
+  const auto link_holds = [&](const DeclaredSuspensionReading& reading) {
+    return declaredSuspensionHolds(out.harmony, reading, SuspensionType::Sus7_6);
+  };
+  // The band tone of `pc` below `ceiling` nearest `near`, the lower one on a tie; -1 if none.
+  const auto nearest_in_band = [](VoiceId voice, int pc, int near, int ceiling) {
+    int best = -1;
+    for (int pitch = kBandLo[voice]; pitch <= kBandHi[voice]; ++pitch) {
+      if (pitch % 12 == pc && pitch < ceiling &&
+          (best < 0 || std::abs(pitch - near) < std::abs(best - near)))
+        best = pitch;
+    }
+    return best;
+  };
+
+  for (const EpisodeChainSite& site : asm_ctx.chain_sites) {
+    SequenceTemplate& tmpl = out.material.sequence_templates[site.template_index];
+    const Tick bar_a = site.bar_a;
+    const Tick bar_b = bar_a + kBar;
+    mode_pcs = site.mode == Mode::Minor ? kNaturalMinorPcs : kMajorPcs;
+    if (bar_a < section_start || tmpl.target_start_tick != bar_a ||
+        tmpl.seed_durations.size() != kStrideRhythm.size() ||
+        !std::equal(kStrideRhythm.begin(), kStrideRhythm.end(), tmpl.seed_durations.begin()) ||
+        std::any_of(out.section_cadence_ticks.begin(), out.section_cadence_ticks.end(),
+                    [&](Tick tick) { return tick >= bar_a && tick < bar_b + kBar; })) {
+      continue;
+    }
+
+    // The three voices from the bar before the stride to two bars after it, where a voice that
+    // rests a bar comes back: the stride and the episode figuration verbatim, the rest as each
+    // voice sounds.
+    const Tick win_lo = bar_a - kBar;
+    const Tick win_hi = bar_a + 4 * kBar;
+    ChainLines lines;
+    Tick cursor = bar_a;
+    for (std::size_t slot = 0; slot < tmpl.seed_pitches.size(); ++slot) {
+      lines[0].push_back({cursor, tmpl.seed_durations[slot], tmpl.seed_pitches[slot], true});
+      cursor += tmpl.seed_durations[slot];
+    }
+    for (VoiceId voice = 1; voice < kFugueVoices; ++voice) {
+      const int section = site.section_index[voice];
+      if (section < 0) {
+        continue;
+      }
+      for (const MaterialNote& note :
+           out.material.figuration_sections[static_cast<std::size_t>(section)].notes) {
+        if (note.start_tick >= win_lo && note.start_tick < win_hi)
+          lines[voice].push_back({note.start_tick, note.duration, note.pitch, true});
+      }
+    }
+    for (VoiceId voice = 0; voice < kFugueVoices; ++voice) {
+      std::vector<ChainNote> filled;
+      for (Tick tick = win_lo; tick < win_hi; tick += kAttackGrain) {
+        const int pitch = chainNoteAt(lines[voice], tick) >= 0 ? -1 : sounding(voice, tick);
+        if (pitch < 0) {
+          continue;
+        }
+        if (!filled.empty() && filled.back().pitch == pitch &&
+            filled.back().start + filled.back().duration == tick) {
+          filled.back().duration += kAttackGrain;
+        } else {
+          filled.push_back({tick, kAttackGrain, pitch, false});
+        }
+      }
+      lines[voice].insert(lines[voice].end(), filled.begin(), filled.end());
+      std::sort(lines[voice].begin(), lines[voice].end(),
+                [](const ChainNote& lhs, const ChainNote& rhs) { return lhs.start < rhs.start; });
+    }
+    const auto pitch_at = [&](int voice, Tick tick) {
+      return voice < 0 ? -1 : chainPitchAt(lines[static_cast<std::size_t>(voice)], tick);
+    };
+    const auto lowest_other = [&](Tick tick) {
+      int lowest_pitch = -1;
+      for (VoiceId voice = 1; voice < kFugueVoices; ++voice) {
+        const int pitch = pitch_at(voice, tick);
+        if (pitch >= 0 && (lowest_pitch < 0 || pitch < lowest_pitch))
+          lowest_pitch = pitch;
+      }
+      return lowest_pitch;
+    };
+
+    // Plan level: the scale tone a step above bar B's root at the V0 octave nearest the
+    // model's tone, resolving to the root over the chord third.
+    const int root_b = site.chord_b.root_pc % 12;
+    const int third_offset = site.chord_b.minor ? 3 : 4;
+    int third_pc = (root_b + third_offset) % 12;
+    const int step_pc = in_set(mode_pcs, root_b + 2) ? (root_b + 2) % 12 : (root_b + 1) % 12;
+    // The preparation keeps a step of room above the band floor for the chain's descent.
+    int sus = -1;
+    for (int pitch = kBandLo[0] + 2; pitch <= kBandHi[0]; ++pitch) {
+      const int model = tmpl.seed_pitches[14];
+      if (pitch % 12 == step_pc && (sus < 0 || std::abs(pitch - model) < std::abs(sus - model)))
+        sus = pitch;
+    }
+    if (sus < 0) {
+      continue;
+    }
+    int res = pc_of(sus - 1) == root_b ? sus - 1 : sus - 2;
+    // Head level: resolve a step above (or below) the next head, each tone a step above the
+    // next, wherever the tone pinned a seventh under the suspension is a chord tone of bar B.
+    const Tick next_head_tick = bar_a + 2 * kBar;
+    const int head_idx = chainNoteAt(lines[0], next_head_tick);
+    const int next_head =
+        head_idx >= 0 && lines[0][static_cast<std::size_t>(head_idx)].start == next_head_tick
+            ? lines[0][static_cast<std::size_t>(head_idx)].pitch
+            : -1;
+    if (next_head >= 0) {
+      std::array<int, 3> level = {-1, -1, -1};
+      for (const int last : {step_up(next_head), step_down(next_head)}) {
+        const int held = step_up(last);
+        const int first = step_up(held);
+        if (first <= kBandHi[0] && last >= kBandLo[0] && first - held <= 2 && held - last <= 2) {
+          level = {first, held, last};
+          break;
+        }
+      }
+      if (level[0] < 0) {
+        continue;
+      }
+      const int pin_pc = step_up(level[0]) % 12;
+      const int pin_role = pc_of(pin_pc - root_b);
+      // Over a pinned fifth no chord tone is left for a middle voice.
+      const bool middle_sounds = pitch_at(1, bar_b) >= 0 && pitch_at(2, bar_b) >= 0;
+      if (pin_role == 0 || pin_role == third_offset || (pin_role == 7 && !middle_sounds)) {
+        sus = level[0];
+        res = level[1];
+        third_pc = pin_pc;
+      }
+    }
+    const int second_step = in_set(mode_pcs, res - 1) ? 1 : (in_set(mode_pcs, res - 2) ? 2 : 0);
+    const int chain_exit =
+        next_head >= 0 ? std::abs(next_head - (res - std::max(1, second_step))) : 0;
+    if (!suspensionIntervalClassesHold(SuspensionType::Sus7_6, pc_of(sus - third_pc),
+                                       pc_of(res - third_pc))) {
+      continue;
+    }
+
+    std::vector<VoiceId> accompaniment;
+    for (VoiceId voice = 1; voice < kFugueVoices; ++voice) {
+      if (pitch_at(voice, bar_b) >= 0)
+        accompaniment.push_back(voice);
+    }
+    bool supported = !accompaniment.empty();
+    for (const VoiceId voice : accompaniment) {
+      supported = supported && pitch_at(voice, bar_b + kBeat) >= 0 &&
+                  pitch_at(voice, bar_a + 3 * kBeat) >= 0;
+    }
+    if (!supported) {
+      continue;
+    }
+    const VoiceId lowest = accompaniment.back();
+    const int partner = accompaniment.size() > 1 ? static_cast<int>(accompaniment.front()) : -1;
+
+    // Bridge: four sixteenths from the head's last tone to a step or third off the
+    // preparation, fewest cross relations, then fewest thirds, turns, unanswered leading tones
+    // and augmented steps, then nearest, then from above.
+    std::uint16_t scale_pcs = mode_pcs;
+    for (std::size_t slot = 0; slot < 4; ++slot) {
+      scale_pcs |= static_cast<std::uint16_t>(1U << (tmpl.seed_pitches[slot] % 12));
+    }
+    std::vector<int> ladder;
+    for (int pitch = 40; pitch < 100; ++pitch) {
+      if (in_set(scale_pcs, pitch))
+        ladder.push_back(pitch);
+    }
+    const auto rung_of = [&](int pitch) {
+      return static_cast<int>(std::lower_bound(ladder.begin(), ladder.end(), pitch) -
+                              ladder.begin());
+    };
+    const int head_rung = rung_of(tmpl.seed_pitches[3]);
+    const int sus_rung = rung_of(sus);
+    constexpr std::array<int, 4> kMoves = {1, -1, 2, -2};
+    std::array<int, 4> bridge = {-1, -1, -1, -1};
+    std::array<int, 10> best_key{};
+    const Tick bridge_tick = bar_a + 2 * kBeat;
+    const auto bridge_onset = [&](std::size_t idx) {
+      return bridge_tick + static_cast<Tick>(idx) * kSixteenth;
+    };
+    ChainLines walked = lines;
+    std::vector<ChainNote> walk;
+    for (std::size_t idx = 0; idx < bridge.size(); ++idx) {
+      walk.push_back({bridge_onset(idx), kSixteenth, sus, true});
+    }
+    chainOverwrite(walked[0], bridge_tick, bridge_tick + kBeat, walk);
+    const ThemeToneRegistry walked_against = chainRegistry(walked);
+    std::array<std::vector<HeardTone>, 4> bridge_heard;
+    for (std::size_t idx = 0; idx < bridge.size(); ++idx) {
+      walked_against.tonesHeardAgainst(bridge_onset(idx), kSixteenth, /*voice=*/0, kFugueVoices,
+                                       bridge_heard[idx]);
+    }
+    for (int code = 0; code < 256; ++code) {
+      std::array<int, 4> moves{};
+      std::array<int, 4> path{};
+      int rung = head_rung;
+      bool inside = true;
+      for (int idx = 0; idx < 4; ++idx) {
+        moves[static_cast<std::size_t>(idx)] =
+            kMoves[static_cast<std::size_t>((code >> (6 - 2 * idx)) & 3)];
+        rung += moves[static_cast<std::size_t>(idx)];
+        inside = inside && rung >= 0 && rung < static_cast<int>(ladder.size());
+        path[static_cast<std::size_t>(idx)] = rung;
+      }
+      const int gap = std::abs(path[3] - sus_rung);
+      if (!inside || gap < 1 || gap > 2 ||
+          std::find(path.begin(), path.end(), sus_rung) != path.end()) {
+        continue;
+      }
+      const auto [low_rung, high_rung] = std::minmax_element(path.begin(), path.end());
+      if (ladder[static_cast<std::size_t>(*high_rung)] > kBandHi[0] ||
+          ladder[static_cast<std::size_t>(*low_rung)] < kBandLo[0]) {
+        continue;
+      }
+      int thirds = 0;
+      int turns = 0;
+      for (int idx = 0; idx < 4; ++idx) {
+        thirds += std::abs(moves[static_cast<std::size_t>(idx)]) == 2 ? 1 : 0;
+        turns += idx > 0 && (moves[static_cast<std::size_t>(idx - 1)] > 0) !=
+                                (moves[static_cast<std::size_t>(idx)] > 0)
+                     ? 1
+                     : 0;
+      }
+      int clashes = 0;
+      int loose = 0;
+      std::uint8_t from = tmpl.seed_pitches[3];
+      Tick from_tick = bridge_tick - kEighth;
+      for (std::size_t idx = 0; idx <= bridge.size(); ++idx) {
+        const int tone = idx < bridge.size() ? ladder[static_cast<std::size_t>(path[idx])] : sus;
+        const Tick onset = bridge_onset(idx);
+        if (idx < bridge.size() && formsCrossRelation(tone, bridge_heard[idx], out.harmony))
+          ++clashes;
+        if (rule_helpers::isContextualLeadingTone(from, out.harmony, from_tick) &&
+            !rule_helpers::isContextualLeadingToneResolution(from, tone, out.harmony, from_tick))
+          ++loose;
+        if (rule_helpers::isContextualAugmentedMelodicInterval(
+                from, static_cast<std::uint8_t>(tone), out.harmony, from_tick, onset))
+          ++loose;
+        from = static_cast<std::uint8_t>(tone);
+        from_tick = onset;
+      }
+      const std::array<int, 10> key = {
+          clashes,   thirds,    turns,     loose,    gap, path[3] > sus_rung ? 0 : 1,
+          -moves[0], -moves[1], -moves[2], -moves[3]};
+      if (bridge[0] < 0 || key < best_key) {
+        best_key = key;
+        for (std::size_t idx = 0; idx < 4; ++idx) {
+          bridge[idx] = ladder[static_cast<std::size_t>(path[idx])];
+        }
+      }
+    }
+    if (bridge[0] < 0) {
+      continue;
+    }
+    const int pin_one = nearest_in_band(lowest, third_pc, pitch_at(lowest, bar_b), sus);
+    const int pin_two = nearest_in_band(lowest, third_pc, pitch_at(lowest, bar_b + kBeat), sus);
+    if (pin_one < 0 || pin_two < 0) {
+      continue;
+    }
+
+    const auto opens_bar_off_chord = [&](Tick tick, int pitch) {
+      return tick % kBar == 0 && !rule_helpers::isFigurationAnchorTone(out.harmony, tick, pitch);
+    };
+    const ChainLines unchained = lines;
+
+    // Link 1: bridge, the preparation held over the barline, the resolution on B beat 2.
+    const ChainFaults before = chainFaultsBySite(lines);
+    const std::set<std::pair<VoiceId, Tick>> fourths_before = chainFourths(lines);
+    const auto adds_fourth = [&]() {
+      const std::set<std::pair<VoiceId, Tick>> fourths = chainFourths(lines);
+      return !std::includes(fourths_before.begin(), fourths_before.end(), fourths.begin(),
+                            fourths.end());
+    };
+    const Tick prep_tick = bar_a + 3 * kBeat;
+    std::vector<ChainNote> link_one;
+    for (std::size_t idx = 0; idx < 4; ++idx) {
+      link_one.push_back(
+          {bar_a + 2 * kBeat + static_cast<Tick>(idx) * kSixteenth, kSixteenth, bridge[idx], true});
+    }
+    link_one.push_back({prep_tick, 2 * kBeat, sus, true});
+    link_one.push_back({bar_b + kBeat, kBeat, res, true});
+    chainOverwrite(lines[0], bar_a + 2 * kBeat, bar_b + 2 * kBeat, link_one);
+    // A link judged over a tone the write-back leaves alone would not sound as declared.
+    bool rewritable = chainRepitch(lines[lowest], bar_b, pin_one);
+    rewritable = chainRepitch(lines[lowest], bar_b + kBeat, pin_two) && rewritable;
+
+    // An unprepared preparation re-anchors the lowest voice under it to the consonance that
+    // adds the least perfect-interval fault, then the nearest.
+    const int prep_bass = pitch_at(lowest, prep_tick);
+    if (!consonant(sus, prep_bass) || sus < prep_bass) {
+      int best = -1;
+      std::pair<int, int> best_cost;
+      for (int pitch = kBandLo[lowest]; pitch <= kBandHi[lowest]; ++pitch) {
+        if (!in_set(scale_pcs, pitch) || pitch > sus || !consonant(sus, pitch)) {
+          continue;
+        }
+        int faults = 0;
+        for (const int upper : {0, partner}) {
+          faults += perfectMotionRank(pitch_at(upper, prep_tick - 1), pitch_at(upper, prep_tick),
+                                      pitch_at(lowest, prep_tick - 1), pitch);
+        }
+        const std::pair<int, int> cost = {faults, std::abs(pitch - prep_bass)};
+        if (best < 0 || cost < best_cost) {
+          best = pitch;
+          best_cost = cost;
+        }
+      }
+      if (best >= 0) {
+        rewritable = chainRepitch(lines[lowest], prep_tick, best) && rewritable;
+      }
+    }
+    // A middle voice sounds between the bass and the held tone, consonant with both.
+    if (partner >= 0) {
+      const std::array<std::pair<Tick, int>, 3> held_tones = {
+          std::pair<Tick, int>{prep_tick, sus}, {bar_b, sus}, {bar_b + kBeat, res}};
+      for (const auto& [tick, tone] : held_tones) {
+        const int upper = pitch_at(partner, tick);
+        const int bass = pitch_at(lowest, tick);
+        if (upper < 0 ||
+            (upper >= bass && upper <= tone &&
+             (consonant(tone, upper) || (tone - upper) % 12 == 5) && consonant(upper, bass))) {
+          continue;
+        }
+        int best = -1;
+        std::pair<int, int> best_cost;
+        for (int pitch = std::max(kBandLo[partner], bass);
+             pitch <= std::min(kBandHi[partner], tone); ++pitch) {
+          if (!in_set(scale_pcs, pitch) || !consonant(tone, pitch) || !consonant(pitch, bass) ||
+              opens_bar_off_chord(tick, pitch)) {
+            continue;
+          }
+          const int faults = perfectMotionRank(pitch_at(0, tick - 1), pitch_at(0, tick),
+                                               pitch_at(partner, tick - 1), pitch) +
+                             perfectMotionRank(pitch_at(partner, tick - 1), pitch,
+                                               pitch_at(lowest, tick - 1), bass);
+          const std::pair<int, int> cost = {faults, std::abs(pitch - upper)};
+          if (best < 0 || cost < best_cost) {
+            best = pitch;
+            best_cost = cost;
+          }
+        }
+        rewritable = best >= 0 &&
+                     chainRepitch(lines[static_cast<std::size_t>(partner)], tick, best) &&
+                     rewritable;
+      }
+    }
+    // Every other accompaniment onset from A beat 3 to the next stride moves off a perfect
+    // fault it now makes, to a consonant tone within a fifth.
+    for (Tick tick = bar_a + 2 * kBeat; tick <= bar_b + kBar; tick += kSixteenth) {
+      for (const VoiceId voice : accompaniment) {
+        const int idx = chainNoteAt(lines[voice], tick);
+        if ((voice == lowest && (tick == bar_b || tick == bar_b + kBeat)) || idx < 0 ||
+            lines[voice][static_cast<std::size_t>(idx)].start != tick ||
+            !lines[voice][static_cast<std::size_t>(idx)].authored) {
+          continue;
+        }
+        const int current = lines[voice][static_cast<std::size_t>(idx)].pitch;
+        const int previous = pitch_at(voice, tick - 1);
+        std::vector<VoiceId> others;
+        for (VoiceId other = 0; other < kFugueVoices; ++other) {
+          if (other != voice && pitch_at(other, tick) >= 0)
+            others.push_back(other);
+        }
+        const auto relief_cost = [&](int pitch) {
+          int faults = 0;
+          for (const VoiceId other : others) {
+            faults += other < voice ? perfectMotionRank(pitch_at(other, tick - 1),
+                                                        pitch_at(other, tick), previous, pitch)
+                                    : perfectMotionRank(previous, pitch, pitch_at(other, tick - 1),
+                                                        pitch_at(other, tick));
+          }
+          return faults;
+        };
+        const int current_cost = relief_cost(current);
+        if (current_cost == 0) {
+          continue;
+        }
+        int band_floor = kBandLo[voice];
+        int band_ceiling = kBandHi[voice];
+        int low_now = 128;
+        for (const VoiceId other : others) {
+          const int other_pitch = pitch_at(other, tick);
+          band_floor = other > voice ? std::max(band_floor, other_pitch) : band_floor;
+          band_ceiling = other < voice ? std::min(band_ceiling, other_pitch) : band_ceiling;
+          low_now = std::min(low_now, other_pitch);
+        }
+        std::vector<HeardTone> heard;
+        chainRegistry(lines).tonesHeardAgainst(
+            tick, lines[voice][static_cast<std::size_t>(idx)].duration, voice, kFugueVoices, heard);
+        // At a bar head no second voice joins the chord's seventh.
+        const ChordEvent* chord =
+            tick % kBar == 0 ? rule_helpers::chordAt(out.harmony, tick) : nullptr;
+        const int seventh_pc = chord != nullptr && hasSeventh(chord->quality)
+                                   ? (chord->root_pc + seventhOffset(chord->quality)) % 12
+                                   : -1;
+        const bool seventh_taken = std::any_of(others.begin(), others.end(), [&](VoiceId other) {
+          return pitch_at(other, tick) % 12 == seventh_pc;
+        });
+        int best = -1;
+        std::pair<int, int> best_cost;
+        for (int pitch = band_floor; pitch <= band_ceiling; ++pitch) {
+          if (!in_set(scale_pcs, pitch) || std::abs(pitch - current) > 7 ||
+              (seventh_taken && pitch % 12 == seventh_pc) || opens_bar_off_chord(tick, pitch)) {
+            continue;
+          }
+          bool agrees = !formsCrossRelation(pitch, heard, out.harmony);
+          for (const VoiceId other : others) {
+            const int other_pitch = pitch_at(other, tick);
+            // A fourth stands only between tones above the lowest sounding one.
+            const bool fourth_stands = std::min(pitch, other_pitch) > std::min(pitch, low_now);
+            agrees = agrees && (consonant(pitch, other_pitch) ||
+                                (fourth_stands && std::abs(pitch - other_pitch) % 12 == 5));
+          }
+          const std::pair<int, int> cost = {relief_cost(pitch), std::abs(pitch - current)};
+          if (agrees && (best < 0 || cost < best_cost)) {
+            best = pitch;
+            best_cost = cost;
+          }
+        }
+        if (best >= 0 && best_cost.first < current_cost) {
+          lines[voice][static_cast<std::size_t>(idx)].pitch = best;
+        }
+      }
+    }
+    for (const VoiceId voice : accompaniment) {
+      for (const ChainNote& note : lines[voice]) {
+        const int unchained_idx = chainNoteAt(unchained[voice], note.start);
+        const bool as_built =
+            unchained_idx >= 0 &&
+            unchained[voice][static_cast<std::size_t>(unchained_idx)].start == note.start &&
+            unchained[voice][static_cast<std::size_t>(unchained_idx)].pitch == note.pitch;
+        rewritable = rewritable && (as_built || !opens_bar_off_chord(note.start, note.pitch));
+      }
+    }
+    const DeclaredSuspensionReading first_link{prep_tick,
+                                               bar_b,
+                                               bar_b + kBeat,
+                                               sus,
+                                               res,
+                                               lowest_other(prep_tick),
+                                               lowest_other(bar_b),
+                                               lowest_other(bar_b + kBeat)};
+    const ChainFaults linked = chainFaultsBySite(lines);
+    if (!rewritable || !link_holds(first_link) || worsensAnyChainSite(before, linked) ||
+        adds_fourth()) {
+      continue;
+    }
+
+    // Link 2, two voices only: the resolution held over beat 3 above the bass stepping down to
+    // the suspension's pitch class, resolving by step on beat 4 in place of the close.
+    bool second_link = false;
+    int second_res = res - second_step;
+    if (partner < 0 && chain_exit <= kMaxChainExit && second_step > 0 &&
+        pitch_at(lowest, bar_b + 2 * kBeat) >= 0 && pitch_at(lowest, bar_b + 3 * kBeat) >= 0 &&
+        chainAuthored(lines[lowest], bar_b + 2 * kBeat, bar_b + kBar)) {
+      const int bass_three =
+          nearest_in_band(lowest, sus % 12, pitch_at(lowest, bar_b + kBeat), res);
+      if (bass_three >= 0) {
+        const ChainLines single = lines;
+        const Tick last_tick = bar_b + 3 * kBeat;
+        chainOverwrite(lines[0], bar_b + kBeat, last_tick, {{bar_b + kBeat, 2 * kBeat, res, true}});
+        chainOverwrite(lines[lowest], bar_b + 2 * kBeat, bar_b + kBar,
+                       {{bar_b + 2 * kBeat, 2 * kBeat, bass_three, true}});
+        const auto resolves_to = [&](int last) {
+          chainOverwrite(lines[0], last_tick, bar_b + kBar, {{last_tick, kBeat, last, true}});
+          const DeclaredSuspensionReading next_link{bar_b + kBeat,
+                                                    bar_b + 2 * kBeat,
+                                                    last_tick,
+                                                    res,
+                                                    last,
+                                                    lowest_other(bar_b + kBeat),
+                                                    lowest_other(bar_b + 2 * kBeat),
+                                                    lowest_other(last_tick)};
+          return link_holds(next_link) && !worsensAnyChainSite(linked, chainFaultsBySite(lines)) &&
+                 !adds_fourth();
+        };
+        // The step's other inflection where that one alone agrees with what sounds against it,
+        // unless it would leave for the next head by an augmented step.
+        const int inflected = res - (3 - second_step);
+        std::vector<HeardTone> heard;
+        chainRegistry(lines).tonesHeardAgainst(last_tick, kBeat, /*voice=*/0, kFugueVoices, heard);
+        if (formsCrossRelation(second_res, heard, out.harmony) &&
+            !formsCrossRelation(inflected, heard, out.harmony) &&
+            (next_head < 0 ||
+             !isAugmentedStep(inflected, next_head, out.harmony, next_head_tick)) &&
+            resolves_to(inflected)) {
+          second_link = true;
+          second_res = inflected;
+        } else {
+          second_link = resolves_to(second_res);
+        }
+        if (!second_link) {
+          lines = single;
+        }
+      }
+    }
+
+    // Write the stride, the re-voiced figuration and the declarations back.
+    tmpl.seed_pitches.clear();
+    tmpl.seed_durations.clear();
+    for (const ChainNote& note : lines[0]) {
+      if (note.start >= bar_a && note.start < bar_a + 2 * kBar) {
+        tmpl.seed_pitches.push_back(static_cast<std::uint8_t>(note.pitch));
+        tmpl.seed_durations.push_back(note.duration);
+        if (note.start >= bar_a + 2 * kBeat)
+          replaced.push_back({note.start, note.duration, 0, note.pitch});
+      }
+    }
+    for (const VoiceId voice : accompaniment) {
+      const int section = site.section_index[voice];
+      if (section < 0) {
+        continue;
+      }
+      std::vector<MaterialNote>& notes =
+          out.material.figuration_sections[static_cast<std::size_t>(section)].notes;
+      std::vector<MaterialNote> rebuilt;
+      for (const MaterialNote& note : notes) {
+        if (note.start_tick < win_lo || note.start_tick >= win_hi)
+          rebuilt.push_back(note);
+      }
+      for (const ChainNote& note : lines[voice]) {
+        if (!note.authored) {
+          continue;
+        }
+        addNote(rebuilt, note.start, note.duration, note.pitch);
+        if (note.start >= bar_a + 2 * kBeat && note.start <= bar_b + kBar)
+          replaced.push_back({note.start, note.duration, voice, note.pitch});
+      }
+      std::sort(rebuilt.begin(), rebuilt.end(),
+                [](const MaterialNote& lhs, const MaterialNote& rhs) {
+                  return lhs.start_tick < rhs.start_tick;
+                });
+      notes = std::move(rebuilt);
+    }
+    const auto declare = [&](Tick preparation, Tick suspension, int held, int resolved) {
+      SuspensionPattern pattern;
+      pattern.type = SuspensionType::Sus7_6;
+      pattern.preparation_tick = preparation;
+      pattern.suspension_tick = suspension;
+      pattern.resolution_tick = suspension + kBeat;
+      pattern.preparation_pitch = static_cast<std::uint8_t>(held);
+      pattern.suspension_pitch = static_cast<std::uint8_t>(held);
+      pattern.resolution_pitch = static_cast<std::uint8_t>(resolved);
+      pattern.voice = 0;
+      out.material.suspension_patterns.push_back(pattern);
+    };
+    declare(prep_tick, bar_b, sus, res);
+    if (second_link) {
+      declare(bar_b + kBeat, bar_b + 2 * kBeat, res, second_res);
+    }
+  }
+  return replaced;
+}
+
 }  // namespace
 
 bool relatedKeyApproachClearsExposition(int entry_bar, int exposition_end_bar) {
   return entry_bar - kRelatedKeyApproachBars >= exposition_end_bar;
+}
+
+int episodeChainRate(std::uint32_t seed) {
+  // Episode 7-6 suspensions per 1000 episode bars in the 26 reference three-voice fugues.
+  constexpr std::array<int, 26> kRates = {0,   0,   0,   0,   0,   0,   0,   0,  0,
+                                          0,   0,   23,  34,  45,  59,  61,  97, 107,
+                                          114, 177, 204, 234, 239, 252, 261, 440};
+  return kRates[rng::seedBlockChoice(seed, rng::SeedDecision::kEpisodeChainHost,
+                                     static_cast<std::uint32_t>(kRates.size()))];
+}
+
+int episodeChainHosts(std::uint32_t seed, int episodes) {
+  // The same rate measured in pieces whose every episode hosts a chain.
+  constexpr int kFullyHostedRate = 335;
+  const int rate = episodeChainRate(seed);
+  if (rate == 0 || episodes < 1)
+    return 0;
+  return std::clamp((2 * rate * episodes + kFullyHostedRate) / (2 * kFullyHostedRate), 1, episodes);
+}
+
+bool episodeHostsChain(std::uint32_t seed, int episode, int episodes) {
+  const int hosts = episodeChainHosts(seed, episodes);
+  if (hosts == 0 || episode >= episodes)
+    return false;
+  const int phase = static_cast<int>(rng::seedChoice(seed, rng::SeedDecision::kEpisodeChainHost,
+                                                     static_cast<std::uint32_t>(episodes), 1));
+  return (episode * hosts + phase) % episodes < hosts;
 }
 
 int fugueSectionOrdinal(FormType form) {
@@ -4111,8 +4966,9 @@ void settleFugueSection(FugueAssembly& asm_ctx, int first_bar) {
   replaced = agreeWithThemeInflections(asm_ctx, section_start, std::move(replaced));
   replaced = relieveFigurationHandoffs(asm_ctx, section_start, std::move(replaced));
   replaced = relieveFigurationSeams(asm_ctx, section_start, std::move(replaced));
-  relieveFigurationParallels(asm_ctx, section_start, std::move(replaced));
+  replaced = relieveFigurationParallels(asm_ctx, section_start, std::move(replaced));
   retractUnsupportedSevenths(asm_ctx, section_start);
+  chainEpisodeSuspensions(asm_ctx, section_start, std::move(replaced));
 }
 
 HarnessFixture buildFugueForm(const ResolvedRequest& req) {

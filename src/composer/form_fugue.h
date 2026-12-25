@@ -5,6 +5,12 @@
 /// @brief Layout rules the fugue-family builders share, and the fugue section
 ///        every builder that states one assembles through.
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "composer/figuration.h"
 #include "composer/form_builders.h"
 #include "composer/harness_fixture.h"
 #include "composer/span.h"
@@ -30,6 +36,28 @@ constexpr int kMinFugueSectionBars = 20;
 /// @param exposition_end_bar First bar after the exposition.
 bool relatedKeyApproachClearsExposition(int entry_bar, int exposition_end_bar);
 
+/// @brief Episode 7-6 suspensions per 1000 episode bars drawn for a piece: one reference
+///        fugue's own rate, without replacement over each block of 26 seeds.
+int episodeChainRate(std::uint32_t seed);
+
+/// @brief How many of a piece's `episodes` host a suspension chain: its rate's share, none for
+///        a rate of 0 and at least one for any other.
+int episodeChainHosts(std::uint32_t seed, int episodes);
+
+/// @brief Whether episode `episode` of `episodes` is one of those, spread evenly from a drawn
+///        phase.
+bool episodeHostsChain(std::uint32_t seed, int episode, int episodes);
+
+/// @brief One episode stride drawn to host a suspension chain.
+struct EpisodeChainSite {
+  Tick bar_a = 0;                  ///< First bar of the stride (A); the chain sits over A -> B.
+  std::size_t template_index = 0;  ///< The stride's SequenceTemplate.
+  /// Episode figuration section per voice, or -1 where that voice rests.
+  std::array<int, 3> section_index = {-1, -1, -1};
+  detail::ChordSpec chord_b{0, false};      ///< Plan chord of the stride's second bar (B).
+  detail::Mode mode = detail::Mode::Major;  ///< Home mode of the section.
+};
+
 /// @brief Accumulator every builder that states a fugue section writes into.
 ///
 /// Span ids and the next-id counter are shared, so sections concatenated into
@@ -42,6 +70,8 @@ struct FugueAssembly {
   /// voice sounds at a tick: the figuration anchor picks a tone consonant with
   /// the concurrent theme tone and avoids parallel fifths and octaves against it.
   ThemeToneRegistry theme_tones;
+  /// Episode strides drawn to host a suspension chain, in build order.
+  std::vector<EpisodeChainSite> chain_sites = {};
 };
 
 /// @brief Position of a form among the forms that attach a fugue section.

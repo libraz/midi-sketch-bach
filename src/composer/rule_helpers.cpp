@@ -57,6 +57,16 @@ const ChordEvent& activeChord(const HarmonicPlan& plan, Tick at) {
   return next == plan.chords.begin() ? plan.chords.front() : *std::prev(next);
 }
 
+bool isFigurationAnchorTone(const HarmonicPlan& plan, Tick tick, int pitch) {
+  const ChordEvent& chord = activeChord(plan, tick);
+  const int pc = pitch % 12;
+  for (const std::uint8_t triad_pc : triadPitchClasses(chord)) {
+    if (triad_pc == pc)
+      return true;
+  }
+  return hasSeventh(chord.quality) && pc == (chord.root_pc + seventhOffset(chord.quality)) % 12;
+}
+
 bool isStrongBeat(Tick tick, Tick ticks_per_bar) {
   if (ticks_per_bar == 0)
     ticks_per_bar = kTicksPerBar;  // defensive: never modulo by zero.

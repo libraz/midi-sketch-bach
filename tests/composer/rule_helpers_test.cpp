@@ -765,4 +765,19 @@ TEST(RuleHelpersTest, BassFourthKindReadsTheBearingNotesDurationThenItsLine) {
   EXPECT_EQ(classifyBassFourth(240, 1, std::nullopt), BassFourthKind::ShortOther);
 }
 
+TEST(RuleHelpersTest, FigurationAnchorToneIsATriadToneOrTheDeclaredSeventh) {
+  HarmonicPlan plan;
+  ChordEvent chord;
+  chord.root_pc = 7;
+  plan.chords.push_back(chord);
+  chord.start_tick = kTicksPerBar;
+  chord.quality = ChordQuality::Dominant7;
+  plan.chords.push_back(chord);
+  for (const int pitch : {55, 59, 62})
+    EXPECT_TRUE(rule_helpers::isFigurationAnchorTone(plan, 0, pitch)) << pitch;
+  EXPECT_FALSE(rule_helpers::isFigurationAnchorTone(plan, kTicksPerBar - 1, 65));
+  EXPECT_TRUE(rule_helpers::isFigurationAnchorTone(plan, kTicksPerBar, 65));
+  EXPECT_FALSE(rule_helpers::isFigurationAnchorTone(plan, kTicksPerBar, 60));
+}
+
 }  // namespace bach::composer::rule_helpers
