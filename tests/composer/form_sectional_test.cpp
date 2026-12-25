@@ -961,6 +961,25 @@ int soundingIn(const ComposeResult& result, VoiceId voice, Tick tick) {
   return pitch;
 }
 
+struct LastTone {
+  int pitch = -1;
+  Tick end = 0;
+};
+
+// The latest tone `voice` struck before `tick`, however long it has rested since.
+LastTone lastToneBefore(const ComposeResult& result, VoiceId voice, Tick tick) {
+  LastTone last;
+  Tick latest = 0;
+  for (const NoteEvent& note : result.notes) {
+    if (note.voice == voice && note.start_tick < tick &&
+        (last.pitch < 0 || note.start_tick >= latest)) {
+      latest = note.start_tick;
+      last = {static_cast<int>(note.pitch), note.start_tick + note.duration};
+    }
+  }
+  return last;
+}
+
 // The free section's top voice sounding at `tick` (toccata or fantasia material), -1 if silent.
 int topVoiceAt(const HarnessFixture& fx, Tick tick) {
   int pitch = -1;
@@ -1103,6 +1122,64 @@ TEST(FormSectionalTest, FreeSectionPunctuationForcedPairHasNoCleanDeparture) {
       EXPECT_FALSE(clean_here && clean_next) << "bars " << bars << " head " << head;
     }
   }
+}
+
+// A rest shorter than two bars does not hide a voice's last tone: a V1 strike reaches a hidden or
+// parallel perfect against a voice that rested into it only when no cleaner chord tone is
+// consonant with both others.
+TEST(FormSectionalTest, FreeSectionPunctuationHearsVoicesAcrossShortRests) {
+  int rested = 0;
+  for (FormType form : kForms) {
+    for (bool minor : {false, true}) {
+      for (std::uint16_t bars : std::array<std::uint16_t, 4>{32, 64, 96, 128}) {
+        for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+          const HarnessFixture fx = buildFixture(form, seed, minor, bars);
+          const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+          const Tick boundary = static_cast<Tick>(freeBarsFor(bars)) * kBar;
+          for (const FigurationSection& section : fx.material.figuration_sections) {
+            if (section.voice != 1)
+              continue;
+            for (const MaterialNote& strike : section.notes) {
+              const Tick onset = strike.start_tick;
+              if (onset >= boundary)
+                break;
+              const LastTone own = lastToneBefore(result, 1, onset);
+              std::vector<ConcurrentMotion> heard;
+              std::vector<int> around;
+              for (VoiceId voice : {VoiceId{0}, VoiceId{2}}) {
+                const int curr = soundingIn(result, voice, onset);
+                if (curr >= 0)
+                  around.push_back(curr);
+                const LastTone last = lastToneBefore(result, voice, onset);
+                if (curr >= 0 && last.pitch >= 0 && last.end < onset && onset - last.end < 2 * kBar)
+                  heard.push_back(ConcurrentMotion{voice, last.pitch, curr});
+              }
+              if (own.pitch < 0 || heard.empty())
+                continue;
+              ++rested;
+              const int rank = worstPerfectMotionRank(own.pitch, strike.pitch, heard);
+              if (rank != kMotionRankHidden && rank != kMotionRankParallel)
+                continue;
+              for (int tone : strikeWindow(result, fx.harmony, onset)) {
+                const bool agrees = std::all_of(around.begin(), around.end(), [&](int other) {
+                  return rule_helpers::isConsonantAboveBass(
+                      static_cast<std::uint8_t>(std::max(tone, other)),
+                      static_cast<std::uint8_t>(std::min(tone, other)));
+                });
+                EXPECT_FALSE(agrees &&
+                             composedLineRank(result, fx.harmony, own.pitch, onset, tone) == 0 &&
+                             worstPerfectMotionRank(own.pitch, tone, heard) == kMotionRankClean)
+                    << formName(form) << " minor " << minor << " bars " << bars << " seed " << seed
+                    << " tick " << onset << " took " << static_cast<int>(strike.pitch) << " over "
+                    << tone;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  EXPECT_GT(rested, 0);
 }
 
 TEST(FormSectionalTest, ToccataArchetypeMatchesSeed) {

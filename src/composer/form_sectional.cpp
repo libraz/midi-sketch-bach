@@ -253,6 +253,9 @@ int localKeySpelling(int pitch, Tick tick, const ChordSpec& chord, const Harmoni
 /// @param pedal_solo_notes V2 notes already written outside these layers (the
 ///        pedal solo), registered so the V1 strike entering after them reads
 ///        the bass motion it lands against.
+/// @param doubled_v1_notes V1 notes already written outside these layers (the
+///        octave doubling), registered so the strike after them is ranked from
+///        the tone V1 left.
 /// @param plan The per-bar chord plan (root supplies the pedal pitch class).
 /// @param mode Diatonic mode selecting the scale walker.
 /// @param free_bars Number of free-section bars (the layer span).
@@ -264,6 +267,7 @@ int localKeySpelling(int pitch, Tick tick, const ChordSpec& chord, const Harmoni
 ///        the bar to the V0 figuration for a lighter accompaniment.
 void appendFreeSectionLayers(SectionalAssembly& asm_ctx, const std::vector<MaterialNote>& v0_notes,
                              const std::vector<MaterialNote>& pedal_solo_notes,
+                             const std::vector<MaterialNote>& doubled_v1_notes,
                              const std::vector<ChordSpec>& plan, Mode mode, int free_bars,
                              const std::vector<FreeLayerPlan>& layout, const ResolvedRequest& req,
                              Tick v1_punct_dur) {
@@ -280,6 +284,8 @@ void appendFreeSectionLayers(SectionalAssembly& asm_ctx, const std::vector<Mater
   }
   for (const auto& note : pedal_solo_notes)
     registry.record(note.start_tick, /*voice=*/2, static_cast<int>(note.pitch), note.duration);
+  for (const auto& note : doubled_v1_notes)
+    registry.record(note.start_tick, /*voice=*/1, static_cast<int>(note.pitch), note.duration);
 
   // V2 pedal section: contiguous over every pedal bar. Each bar holds the chord
   // root in the V2 band (sustained whole note), except on a "walking pedal" bar
@@ -598,7 +604,14 @@ void appendFreeSectionLayers(SectionalAssembly& asm_ctx, const std::vector<Mater
   punct_section.voice = 1;
   int punct_first = -1;
   int punct_last = -1;
-  int v1_prev = -1;
+  // A voice silent this long starts afresh: its next tone is an entry, not a step.
+  constexpr Tick kEntryRest = 2 * kTicksPerBar;
+  // Ranks of lineRankFromLastTone. A battuta across another voice's rest stands: the tone that
+  // avoids one there is the chord's fourth over the held pedal.
+  constexpr int kLineRankBattuta = 1;
+  constexpr int kLineRankAugmented = 4;
+  // `motions` with each voice that rests into the onset read from its last tone.
+  std::vector<ConcurrentMotion> heard_motions;
   // Where `bar` strikes: its head, or where an answering tail starts; -1 when it does not strike.
   const auto strike_onset = [&](int bar) -> long long {
     const FreeLayerPlan& want = layout[static_cast<std::size_t>(bar)];
@@ -619,12 +632,30 @@ void appendFreeSectionLayers(SectionalAssembly& asm_ctx, const std::vector<Mater
   };
   // The strike at `onset` after `last_tone`, paired as the validator pairs it with the tones
   // sounding just before the onset (`sounding` is this voice's); the step from `last_tone`, heard
-  // across any rest, orders each tier, then `departure` orders tones that tie on it.
+  // across any rest of its own and any short of an entry in the others, orders each tier, then
+  // `departure` orders tones that tie on it.
   const auto strike_tone = [&](const ChordSpec& chord, Tick onset, int last_tone, int sounding,
                                const std::vector<int>& departure, std::vector<int>& line_rank) {
     registry.concurrentThemePitches(onset, /*voice=*/1, theme_pitches);
     registry.motionsIntoOnset(onset, /*voice=*/1, /*num_voices=*/3, motions);
+    heard_motions = motions;
+    for (ConcurrentMotion& motion : heard_motions) {
+      if (motion.prev >= 0)
+        continue;
+      int lowest = -1;
+      int highest = -1;
+      registry.pitchRangeDuring(motion.voice, onset - std::min(onset, kEntryRest), onset, lowest,
+                                highest);
+      if (highest >= 0)
+        motion.prev = registry.onsetPitchBefore(motion.voice, onset);
+    }
     line_rank = lineRankFromLastTone(last_tone, onset, kFreeV1Lo, kFreeV1Hi, motions, out.harmony);
+    const std::vector<int> heard_rank =
+        lineRankFromLastTone(last_tone, onset, kFreeV1Lo, kFreeV1Hi, heard_motions, out.harmony);
+    for (std::size_t idx = 0; idx < line_rank.size(); ++idx) {
+      if (heard_rank[idx] % kLineRankAugmented != kLineRankBattuta)
+        line_rank[idx] = std::max(line_rank[idx], heard_rank[idx]);
+    }
     std::vector<int> order = line_rank;
     if (!departure.empty()) {
       order.resize(departure.size(), 0);
@@ -683,10 +714,9 @@ void appendFreeSectionLayers(SectionalAssembly& asm_ctx, const std::vector<Mater
                                                                                : v1_punct_dur));
     const std::vector<int> departure = departure_rank(bar, onset, dur);
     std::vector<int> line_rank;
-    const int pitch =
-        strike_tone(plan[static_cast<std::size_t>(bar)], onset, v1_prev,
-                    registry.soundingPitchInVoice(/*voice=*/1, onset - 1), departure, line_rank);
-    v1_prev = pitch;
+    const int pitch = strike_tone(
+        plan[static_cast<std::size_t>(bar)], onset, registry.onsetPitchBefore(/*voice=*/1, onset),
+        registry.soundingPitchInVoice(/*voice=*/1, onset - 1), departure, line_rank);
     addNote(punct_section.notes, onset, dur, pitch);
     registry.record(onset, /*voice=*/1, pitch, dur);
   }
@@ -2292,7 +2322,8 @@ HarnessFixture buildToccataAndFugueForm(const ResolvedRequest& req) {
   // A dedicated one-bar voice-1 ToccataSection (matched by window) so the
   // doubling replays verbatim without the FigurationCommitted downbeat check
   // (the gesture opens on a non-chord neighbour, so a FigurationCarrier would
-  // trip figuration_harmonic_consistency).
+  // trip figuration_harmonic_consistency). The section takes a copy: the
+  // accompaniment layers below rank V1's next strike from the doubled line.
   if (!unison_v1_notes.empty()) {
     ToccataSection unison_section;
     unison_section.archetype = archetype;
@@ -2301,7 +2332,7 @@ HarnessFixture buildToccataAndFugueForm(const ResolvedRequest& req) {
     unison_section.start_tick = barTick(unison_bar);
     unison_section.end_tick = barTick(unison_bar + 1);
     unison_section.is_section_head = false;
-    unison_section.notes = std::move(unison_v1_notes);
+    unison_section.notes = unison_v1_notes;
     out.material.toccata_sections.push_back(std::move(unison_section));
     pushSpan(asm_ctx, 1, unison_bar, unison_bar, VoiceIntent::ToccataCarrier);
     // The two streams are one line on two ranks, not two parts, so declare the
@@ -2349,8 +2380,8 @@ HarnessFixture buildToccataAndFugueForm(const ResolvedRequest& req) {
   // --- ACCOMPANIMENT LAYERS (V2 pedal + V1 punctuation) over the free section.
   // Half-note V1 punctuation so the V1 voice clears the piece-occupancy floor.
   layout.back().fermata = true;  // explicit dominant half-cadence strike.
-  appendFreeSectionLayers(asm_ctx, v0_free_notes, pedal_solo_notes, plan, mode, free_bars, layout,
-                          req, /*v1_punct_dur=*/kTicksPerBeat * 2);
+  appendFreeSectionLayers(asm_ctx, v0_free_notes, pedal_solo_notes, unison_v1_notes, plan, mode,
+                          free_bars, layout, req, /*v1_punct_dur=*/kTicksPerBeat * 2);
 
   // --- FUGUE TAIL (bars free_bars .. total-1). ---
   appendFugueTail(asm_ctx, free_bars, split.fugue_bars, plan, req,
@@ -2549,8 +2580,9 @@ HarnessFixture buildFantasiaAndFugueForm(const ResolvedRequest& req) {
   // require a V1 occupancy floor; a longer V1 strike would only depress the
   // corpus model score under the dense Toccata-style sections).
   layout.back().fermata = true;  // explicit dominant half-cadence strike.
-  appendFreeSectionLayers(asm_ctx, v0_free_notes, /*pedal_solo_notes=*/{}, plan, mode, free_bars,
-                          layout, req, /*v1_punct_dur=*/kTicksPerBeat);
+  appendFreeSectionLayers(asm_ctx, v0_free_notes, /*pedal_solo_notes=*/{},
+                          /*doubled_v1_notes=*/{}, plan, mode, free_bars, layout, req,
+                          /*v1_punct_dur=*/kTicksPerBeat);
 
   // --- FUGUE TAIL (bars free_bars .. total-1). ---
   appendFugueTail(asm_ctx, free_bars, split.fugue_bars, plan, req,
