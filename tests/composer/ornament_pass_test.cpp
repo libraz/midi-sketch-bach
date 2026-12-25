@@ -957,6 +957,57 @@ TEST(OrnamentPassTest, FigureWithNoAgreeingAuxiliaryIsNotPlaced) {
   EXPECT_GT(countPitch(tones, 75), 0);
 }
 
+// Tones at `auxiliary` in the turns a middle line in half notes 76 and 72 takes on its
+// downbeats over a held bass: 77, 76 and 74 a thirty-second each, then 76. `other` sounds
+// `before` (nothing when 0) from each downbeat, then `after` from `move` ticks later.
+int auxiliariesAgainstMovingVoice(VoiceId other, std::uint8_t before, std::uint8_t after, Tick move,
+                                  int auxiliary) {
+  int tones = 0;
+  for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+    ComposeResult r;
+    const auto add = [&](const NoteEvent& note) {
+      r.notes.push_back(note);
+      r.provenance.push_back(composeProv(note.voice));
+    };
+    for (int bar = 0; bar < 16; ++bar) {
+      const Tick start = barToTick(bar);
+      add(makeNote(start, kTicksPerBar, 45, 3));
+      if (before != 0)
+        add(makeNote(start, move, before, other));
+      add(makeNote(start + move, kTicksPerBar - move, after, other));
+      add(makeNote(start, kTicksPerBeat * 2, 76, 1));
+      add(makeNote(start + kTicksPerBeat * 2, kTicksPerBeat * 2, 72, 1));
+    }
+    r.tracks = Renderer{}.render(r.notes);
+    OrnamentParams p = baseParams();
+    p.character = SubjectCharacter::Noble;  // turns on the half notes.
+    p.seed = seed;
+    applyOrnamentPass(r, p, kNoSuspensions);
+    tones += static_cast<int>(std::count_if(r.notes.begin(), r.notes.end(), [&](const auto& note) {
+      return note.voice == 1 && note.start_tick % kTicksPerBar < kTicksPerBeat * 2 &&
+             static_cast<int>(note.pitch) == auxiliary;
+    }));
+  }
+  return tones;
+}
+
+// A higher voice may not come down past the turn's upper tone before that tone ends.
+TEST(OrnamentPassTest, UpperToneIsNotHeldOverAHigherVoiceThatComesDown) {
+  constexpr Tick kEnd = duration::kThirtySecondNote;
+  EXPECT_EQ(auxiliariesAgainstMovingVoice(/*other=*/0, /*before=*/84, 76, kEnd / 2, 77), 0);
+  EXPECT_EQ(auxiliariesAgainstMovingVoice(/*other=*/0, /*before=*/84, 76, kEnd - 1, 77), 0);
+  EXPECT_GT(auxiliariesAgainstMovingVoice(/*other=*/0, /*before=*/84, 76, kEnd, 77), 0);
+}
+
+// A lower voice may not rise past the turn's lower tone before that tone ends.
+TEST(OrnamentPassTest, LowerToneIsNotHeldUnderALowerVoiceThatRises) {
+  constexpr Tick kEnd = 3 * duration::kThirtySecondNote;
+  constexpr Tick kInside = kEnd - duration::kThirtySecondNote / 2;
+  EXPECT_EQ(auxiliariesAgainstMovingVoice(/*other=*/2, /*before=*/57, 75, kInside, 74), 0);
+  EXPECT_EQ(auxiliariesAgainstMovingVoice(/*other=*/2, /*before=*/57, 75, kEnd - 1, 74), 0);
+  EXPECT_GT(auxiliariesAgainstMovingVoice(/*other=*/2, /*before=*/57, 75, kEnd, 74), 0);
+}
+
 // The character x vocabulary design table, observed at phrase-boundary sites
 // across a seed family. Group sizes identify the figure: 2 = appoggiatura,
 // 3 = mordent (or slide -- distinguished by motion), 4 = turn, 5+ = trill.

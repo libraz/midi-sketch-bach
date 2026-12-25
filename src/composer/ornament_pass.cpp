@@ -825,8 +825,10 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
   // runs under a sustained one. An upper auxiliary can therefore lift this
   // voice above a concurrently sounding higher-numbered part -- or a lower one
   // drop it below a lower part -- and the per-tick order V0 >= V1 >= V2 is not
-  // re-checked after this pass, so the crossing ships. Suppress the ornament
-  // rather than trim the tone: the decoration is optional, the order is not.
+  // re-checked after this pass, so the crossing ships. The other part is read over
+  // the tone's whole length, for it may move under a tone held through its beat.
+  // Suppress the ornament rather than trim the tone: the decoration is optional,
+  // the order is not.
   auto expansion_crosses_voice = [&](const Expansion& cand_exp, const NoteEvent& base) {
     for (const NoteEvent& sub : cand_exp.notes) {
       if (sub.pitch == base.pitch) {
@@ -836,14 +838,17 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
         if (!voice_present[v] || v == base.voice) {
           continue;
         }
-        const int other = sounding.soundingPitchInVoice(v, sub.start_tick);
-        if (other < 0) {
+        int lowest = -1;
+        int highest = -1;
+        sounding.pitchRangeDuring(v, sub.start_tick, sub.start_tick + sub.duration, lowest,
+                                  highest);
+        if (lowest < 0) {
           continue;
         }
         // A lower voice index sounds higher, so this tone must stay at or below
         // every lower-numbered part and at or above every higher-numbered one.
-        if (v < base.voice ? static_cast<int>(sub.pitch) > other
-                           : static_cast<int>(sub.pitch) < other) {
+        if (v < base.voice ? static_cast<int>(sub.pitch) > lowest
+                           : static_cast<int>(sub.pitch) < highest) {
           return true;
         }
       }
