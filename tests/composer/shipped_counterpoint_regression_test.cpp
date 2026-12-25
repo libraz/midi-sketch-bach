@@ -1906,7 +1906,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // departure it leaves the next strike: successions 25752 -> 25770.
     // The ornament ceiling is the instrument's top read in the composed frame of the placed key:
     // successions 25770 -> 25773.
-    {FormType::ToccataAndFugue, 84, 84, 11, 1, 0, 7, 2, 1, 0, 25773, {9, 3, 0, 0}},
+    // The free section's top voice stays under the ceiling its arc cycle has opened:
+    // successions 25773 -> 25740.
+    {FormType::ToccataAndFugue, 84, 84, 11, 1, 0, 7, 2, 1, 0, 25740, {9, 3, 0, 0}},
     // The counter figuration is one continuous voice across the ground cycles
     // and is read as one at every seam; its oscillation tones rank a hidden
     // perfect below a true one; the cadential suspension is chosen against the
@@ -2806,7 +2808,7 @@ TEST(ShippedCounterpointRatchet, PerfectMotionMatchesPinnedCountsAtEveryLength) 
 // RATCHET: as above, for the sectional forms, whose free section is laid out per bar of its own
 // length, so its pedal, punctuation and register work reach bars the natural length never has.
 constexpr std::array<LengthCeiling, 2> kSectionalLengthCeilings = {{
-    {FormType::ToccataAndFugue, 336, 336, 41, 1, 0, 7, 2, 1, 0, 295273, {56, 14, 0, 0}},
+    {FormType::ToccataAndFugue, 336, 336, 41, 1, 0, 7, 2, 1, 0, 295303, {56, 14, 0, 0}},
     {FormType::FantasiaAndFugue, 0, 0, 59, 1, 40, 0, 2, 1, 1, 330918, {71, 26, 0, 0}},
 }};
 

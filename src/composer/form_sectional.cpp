@@ -2188,6 +2188,11 @@ HarnessFixture buildToccataAndFugueForm(const ResolvedRequest& req) {
       const std::size_t before = section.notes.size();
       const std::size_t gesture_tail = pending_gesture_tail;
       pending_gesture_tail = kNoGestureTail;
+      // Every V0 device of the bar stays under the ceiling the bar's arc cycle has opened.
+      // The last toccata bar takes the full band so its join into the fugue tail keeps its span.
+      const int reach_top = bar == windows.back().last_bar
+                                ? kBandHi[0]
+                                : reachCeiling(arcForBar(req, bar), kBandHi[0]);
       if (kind == FreeBarKind::kGesture) {
         // V0 solo opening gesture; the bar's tail is silent and no layer enters.
         // In the octave cascade the gesture keeps the window's opening harmony
@@ -2195,7 +2200,7 @@ HarnessFixture buildToccataAndFugueForm(const ResolvedRequest& req) {
         const int chord_bar = dramaticus_cascade ? win.first_bar : bar;
         const int octave_drop = (dramaticus_cascade && bar == 1) ? 1 : 0;
         appendGestureBar(section.notes, bar, plan[static_cast<std::size_t>(chord_bar)], mode,
-                         kGestureFloor, kBandHi[0], octave_drop);
+                         kGestureFloor, reach_top, octave_drop);
         bendIntoLocalKeys(section.notes, before, out.harmony, plan);
         if (section.notes.size() > before)
           pending_gesture_tail = section.notes.size() - 1;
@@ -2209,7 +2214,7 @@ HarnessFixture buildToccataAndFugueForm(const ResolvedRequest& req) {
         // line they are rather than as two parts moving in octaves; the doubled
         // V1 statement is emitted as a verbatim voice-1 ToccataSection there.
         appendGestureBar(section.notes, bar, plan[static_cast<std::size_t>(win.first_bar)], mode,
-                         kGestureFloor, kBandHi[0], /*octave_drop=*/2);
+                         kGestureFloor, reach_top, /*octave_drop=*/2);
         bendIntoLocalKeys(section.notes, before, out.harmony, plan);
         for (std::size_t note_idx = before; note_idx < section.notes.size(); ++note_idx) {
           MaterialNote doubled = section.notes[note_idx];
@@ -2238,7 +2243,7 @@ HarnessFixture buildToccataAndFugueForm(const ResolvedRequest& req) {
         // inversions across consecutive block bars) over the homophonic V1+V2
         // half-note strike (declamatory full texture).
         appendChordBlockBarAlternating(section.notes, bar, plan[static_cast<std::size_t>(bar)],
-                                       mode, kBandHi[0] - 4, block_prev_top);
+                                       mode, reach_top - 4, block_prev_top);
         lp.pedal = true;
         lp.homophonic = true;
         prev_pitch = -1;
@@ -2252,9 +2257,9 @@ HarnessFixture buildToccataAndFugueForm(const ResolvedRequest& req) {
       if (kind == FreeBarKind::kWavePiano) {
         // Concertato piano echo: eighths over the V1 punctuation only (the V2
         // pedal rests, thinning the texture against the forte windows).
-        const int base = std::clamp(kBandLo[0], kBandLo[0], kBandHi[0] - 12);
         appendScalarWaveBar(section.notes, bar, plan[static_cast<std::size_t>(bar)], mode,
-                            /*notes_per_beat=*/2, base, kBandHi[0], fig_offset, prev_pitch);
+                            /*notes_per_beat=*/2, reach_top - 12, reach_top, fig_offset,
+                            prev_pitch);
         bendIntoLocalKeys(section.notes, before, out.harmony, plan);
         respell_gesture_tail(gesture_tail, bar, before);
         lp.punctuate = true;
@@ -2276,13 +2281,12 @@ HarnessFixture buildToccataAndFugueForm(const ResolvedRequest& req) {
         const bool tighten_sweep = bar >= free_bars - 3;
         appendDim7SweepBar(section.notes, bar,
                            static_cast<int>(localKeyAt(out.harmony, barTick(bar)).tonic_pc),
-                           kBandLo[0], kBandHi[0], tighten_sweep);
+                           kBandLo[0], reach_top, tighten_sweep);
         lp.pedal = true;
         lp.punctuate = true;
         prev_pitch = -1;
         continue;
       }
-      const ArcPoint arc = arcForBar(req, bar);
       // Sixteenth passagework is the toccata's baseline texture (the corpus
       // duration mass sits on sixteenths, and the free section lives in the
       // piece's early arc cycles where the density tier never rises on its
@@ -2292,10 +2296,9 @@ HarnessFixture buildToccataAndFugueForm(const ResolvedRequest& req) {
       // at eighths against the forte windows. The arc keeps shaping the
       // register sweep below.
       const int notes_per_beat = is_flourish_window ? 2 : 4;
-      // Register sweep: the band floor rises with the arc register shift, clamped
-      // so the wave still fits the V0 band.
-      const int base = std::clamp(kBandLo[0] + std::max<int>(0, arc.register_shift), kBandLo[0],
-                                  kBandHi[0] - 12);
+      // Register sweep: the wave's top is the ceiling the arc has opened and it keeps
+      // its octave span under it.
+      const int base = reach_top - 12;
       // The drive to the fugue tightens from sixteenths to triplet sixteenths
       // only for the final two running bars before the closing block. Limiting
       // the burst preserves the rhetorical acceleration without demanding a
@@ -2304,7 +2307,7 @@ HarnessFixture buildToccataAndFugueForm(const ResolvedRequest& req) {
           (archetype == ToccataArchetype::Dramaticus || archetype == ToccataArchetype::Perpetuus) &&
           bar >= free_bars - 3;
       appendScalarWaveBar(section.notes, bar, plan[static_cast<std::size_t>(bar)], mode,
-                          notes_per_beat, base, kBandHi[0], fig_offset, prev_pitch,
+                          notes_per_beat, base, reach_top, fig_offset, prev_pitch,
                           /*rotate_figures=*/true, /*triplet=*/tighten);
       bendIntoLocalKeys(section.notes, before, out.harmony, plan);
       respell_gesture_tail(gesture_tail, bar, before);

@@ -1577,6 +1577,35 @@ TEST(FormSectionalTest, FreeSectionPedalDepartsCleanlyIntoTheCadence) {
   }
 }
 
+// The toccata's V0 devices stay under the ceiling their bar's arc cycle has opened, so
+// the band ceiling is held back for the cycles the arc lifts toward the climax. The last
+// toccata bar takes the full band. A bend into a local key may raise a tone by one semitone.
+TEST(FormSectionalTest, ToccataStaysUnderTheCeilingItsArcHasOpened) {
+  for (std::uint32_t seed : {1u, 4u, 5u, 6u, 7u, 42u, 99u}) {
+    for (std::uint16_t bars : {std::uint16_t{32}, std::uint16_t{64}}) {
+      for (bool minor : {false, true}) {
+        const HarnessFixture fx = buildFixture(FormType::ToccataAndFugue, seed, minor, bars);
+        const std::size_t cycle_count = static_cast<std::size_t>(bars) / 4;
+        const Tick last_bar_start = static_cast<Tick>(freeBarsFor(bars) - 1) * kBar;
+        ASSERT_FALSE(fx.material.toccata_sections.empty());
+        for (const ToccataSection& section : fx.material.toccata_sections) {
+          if (section.voice != 0)
+            continue;
+          for (const MaterialNote& note : section.notes) {
+            if (note.start_tick >= last_bar_start)
+              continue;
+            const std::size_t cycle = static_cast<std::size_t>(note.start_tick / kBar) / 4;
+            const int reach = reachCeiling(arcPoint(cycle, cycle_count), 84);
+            EXPECT_LE(static_cast<int>(note.pitch), reach + 1)
+                << "seed " << seed << " bars " << bars << (minor ? " minor" : " major") << " tick "
+                << note.start_tick;
+          }
+        }
+      }
+    }
+  }
+}
+
 // --- 10. Dramaticus keeps its opening flourish solo ------------------------
 
 // A Dramaticus toccata (archetype = seed % 4 == 0) opens with a solo flourish:
