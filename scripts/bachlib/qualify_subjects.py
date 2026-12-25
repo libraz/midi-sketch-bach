@@ -84,6 +84,19 @@ TICKS_PER_BAR = 4 * TICKS_PER_BEAT
 # Bach's own fugues and no candidate, so it is recorded and never judged.
 UNJUDGED_AXES = frozenset({"model_score"})
 
+# Lines that sound the subject's own notes. Only these can show a two-pitch
+# shake the subject brings; any other line is written by its builder.
+STATEMENT_INTENTS = frozenset(
+    {
+        "SubjectCarrier",
+        "AnswerCarrier",
+        "StrettoCarrier",
+        "MiddleEntryCarrier",
+        "SubjectCarrierAugmented",
+        "SubjectCarrierDiminished",
+    }
+)
+
 
 def candidate_key(mode: str, pitches: list[int]) -> str:
     """Stable digest identifying one candidate across resumed runs."""
@@ -177,12 +190,23 @@ def states_subject(notes: list[dict], pitches: list[int], rhythm: list[int]) -> 
     return False
 
 
+def statement_shakes(case) -> bool:
+    """Whether a statement line passes the shake ceiling for its own length."""
+    if case.alternation_excesses is None:
+        raise RuntimeError(f"{case.form} seed {case.seed} has no per-line shake record")
+    return any(
+        excess > 0.0 and line.split("/")[-1] in STATEMENT_INTENTS
+        for line, excess in case.alternation_excesses.items()
+    )
+
+
 def evaluate_case(case, exempt: set) -> dict:
     """Judge one form x seed gate case.
 
     The leading-tone / cadence material is guaranteed structurally (the
     synthesizer fixes the 71,72 tail and the catalog invariant test asserts
-    it), so the criteria are the texture-gate axes only. `exempt` holds
+    it), so the criteria are the texture-gate axes only. The shake axis counts
+    only where a statement line causes it. `exempt` holds
     (form, seed, axis) triples the unpatched baseline build already fails: a
     candidate is only blamed for axes the shipped subjects pass.
     """
@@ -195,6 +219,8 @@ def evaluate_case(case, exempt: set) -> dict:
         raise RuntimeError(f"{case.form} seed {case.seed} was not scored")
     for axis, passed in case.axis_results().items():
         if passed or axis in UNJUDGED_AXES or (case.form, case.seed, axis) in exempt:
+            continue
+        if axis == "alternation_share" and not statement_shakes(case):
             continue
         failures.append(f"axis:{axis}")
     return {

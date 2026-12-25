@@ -404,13 +404,14 @@ class GateCase:
     v2_silence_ratio: float = 1.0
     max_repeated_run: int = 0
     # Worst per-line two-pitch-shake share, the amount by which the worst line
-    # overshoots the ceiling for its OWN length, and the full per-line map both
-    # came from (keyed "v<voice>/<intent>"). The axis reads the excess, not the
+    # overshoots the ceiling for its OWN length, and the full per-line maps of
+    # both (keyed "v<voice>/<intent>"). The axis reads the excess, not the
     # share -- see ALTERNATION_CEILING_CURVE. The share is kept because it is
     # what a reader compares against the corpus figures.
     max_alternation_share: float = 0.0
     max_alternation_excess: float = 0.0
     alternation_shares: dict[str, float] | None = None
+    alternation_excesses: dict[str, float] | None = None
     compass_violation_count: int = 0
     register_overlap_ratio: float = 0.0
     # Per-voice fraction of the whole piece (sounding_time / piece_total_ticks),
@@ -1022,6 +1023,7 @@ def evaluate_generated_json(form: str, seed: int, generated_json: Path) -> GateC
     min_piece_voice_occupancy = min(piece_voice_occupancy.values(), default=0.0)
     parallel_perfect, hidden_perfect = compute_piece_parallel_counts(notes)
     alternation_shares = compute_alternation_shares(notes, provenance)
+    alternation_excesses = compute_alternation_excesses(notes, provenance)
     return GateCase(
         form=form,
         seed=seed,
@@ -1037,10 +1039,9 @@ def evaluate_generated_json(form: str, seed: int, generated_json: Path) -> GateC
         ),
         max_repeated_run=max((voice.max_repeated_run for voice in metrics.voices), default=0),
         max_alternation_share=max(alternation_shares.values(), default=0.0),
-        max_alternation_excess=max(
-            compute_alternation_excesses(notes, provenance).values(), default=0.0
-        ),
+        max_alternation_excess=max(alternation_excesses.values(), default=0.0),
         alternation_shares=alternation_shares,
+        alternation_excesses=alternation_excesses,
         compass_violation_count=metrics.compass_violation_count,
         register_overlap_ratio=metrics.register_overlap_ratio,
         piece_voice_occupancy=piece_voice_occupancy,

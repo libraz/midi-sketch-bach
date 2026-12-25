@@ -13,6 +13,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from bachlib import qualify_subjects as qualify  # noqa: E402
+from bachlib import texture_gate  # noqa: E402
 
 FIGURATION_FIXTURE = """\
 inline constexpr std::array<std::array<std::uint8_t, 16>, 5> kFugueCompleteSubjects = {{
@@ -158,6 +159,7 @@ class FakeCase:
         self.model_score = 0.85
         self.model_score_v2 = 0.85
         self.model_score_v2_length_invariant = 0.85
+        self.alternation_excesses = None
 
     def axis_results(self):
         return dict(self._axes)
@@ -262,6 +264,47 @@ class QualifyCandidateTest(unittest.TestCase):
             with self.subTest(axis=axis):
                 result = self._judge(FakeCase("fugue", 1, axes={"generated": True, axis: False}))
                 self.assertFalse(result["qualified"])
+
+    def _shake_case(self, lines: dict[str, list[int]]) -> FakeCase:
+        """A case judged on the shake axis from the lines' own notes."""
+        notes, provenance = [], []
+        for voice, (intent, pitches) in enumerate(lines.items()):
+            for index, pitch in enumerate(pitches):
+                notes.append({"voice": voice, "start_tick": index * 240, "pitch": pitch})
+                provenance.append({"voice_intent": intent, "source": "Material"})
+        excesses = texture_gate.compute_alternation_excesses(notes, provenance)
+        axes = {"generated": True, "alternation_share": max(excesses.values()) <= 0.0}
+        case = FakeCase("fugue", 1, axes=axes)
+        case.alternation_excesses = excesses
+        return case
+
+    def test_shake_is_judged_in_every_statement_line(self) -> None:
+        shake, scale = [72, 74] * 16, list(range(60, 92))
+        for intent in sorted(qualify.STATEMENT_INTENTS):
+            with self.subTest(intent=intent):
+                case = self._shake_case({intent: shake, "FigurationCarrier": scale})
+                result = self._judge(case)
+                self.assertFalse(result["qualified"])
+                self.assertEqual(result["cases"][0]["failures"], ["axis:alternation_share"])
+
+    def test_shake_in_another_line_does_not_count_against_the_subject(self) -> None:
+        shake, scale = [72, 74] * 16, list(range(60, 92))
+        for intent in ("FigurationCarrier", "CountersubjectCarrier"):
+            with self.subTest(intent=intent):
+                case = self._shake_case({"SubjectCarrier": scale, intent: shake})
+                self.assertFalse(case.axis_results()["alternation_share"])
+                self.assertTrue(self._judge(case)["qualified"])
+
+    def test_failed_shake_axis_without_a_line_record_raises(self) -> None:
+        case = FakeCase("fugue", 1, axes={"generated": True, "alternation_share": False})
+        with self.assertRaises(RuntimeError):
+            self._judge(case)
+
+    def test_statement_intents_are_names_the_composer_writes(self) -> None:
+        table = SCRIPTS_DIR.parent / "src" / "composer" / "voice_intent.cpp"
+        text = table.read_text(encoding="utf-8")
+        for intent in qualify.STATEMENT_INTENTS:
+            self.assertIn(f'{{"{intent}", ', text)
 
     def test_unscored_case_raises(self) -> None:
         for field in ("model_score_v2", "model_score_v2_length_invariant"):
