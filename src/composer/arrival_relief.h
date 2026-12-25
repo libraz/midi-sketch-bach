@@ -59,6 +59,12 @@ struct ReliefLineBounds {
   int max_leap = 12;
 };
 
+/// @brief A stretch of the line whose tones are read but never rewritten.
+struct ReliefFixedWindow {
+  Tick start = 0;
+  Tick end = 0;  // exclusive
+};
+
 /// @brief Relieve one line's arrivals over the voices already placed.
 ///
 /// Every beat is an arrival, not only the bar head. The voice under this one
@@ -99,9 +105,12 @@ struct ReliefLineBounds {
 /// @param harmony The plan whose key and chords spell every replacement.
 /// @param line_bounds Register band and leap bound of the line.
 /// @param arrival_grain How often the voice below moves.
+/// @param fixed Stretches of `line` that stay as written. An arrival inside one is still
+///        answered by the free tone before it; a tone inside one answers for nothing.
 void relieveArrivals(const std::vector<MaterialNote*>& line, const ThemeToneRegistry& registry,
                      VoiceId voice, VoiceId num_voices, int bars, const HarmonicPlan& harmony,
-                     const ReliefLineBounds& line_bounds, Tick arrival_grain = kTicksPerBeat);
+                     const ReliefLineBounds& line_bounds, Tick arrival_grain = kTicksPerBeat,
+                     const std::vector<ReliefFixedWindow>& fixed = {});
 
 }  // namespace bach::composer
 

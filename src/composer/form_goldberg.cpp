@@ -1817,27 +1817,24 @@ HarnessFixture buildGoldbergVariationsForm(const ResolvedRequest& req) {
     for (const MaterialNote& note : out.material.goldberg_inner_voice)
       relief_registry.record(note.start_tick, /*voice=*/1, static_cast<int>(note.pitch),
                              note.duration);
-    // Canon blocks are excluded. Their variation line is the canon LEADER, and
+    // Canon blocks stay as written. Their variation line is the canon LEADER, and
     // the follower on V1 is that leader transposed by the imitation interval;
     // moving a leader tone without moving its comes breaks the imitation the
-    // block exists to state. The quodlibet block also carries a second line on
-    // V1, but that one is a free chord-tone tune rather than a copy of the
-    // variation, so its figuration answers to nothing but its own line and is
-    // relieved like any other -- against the tune, which the registry holds.
-    std::vector<bool> imitative(out.material.goldberg_variations.size(), false);
-    for (int blk : canon_blocks) {
-      if (blk >= 0 && static_cast<std::size_t>(blk) < imitative.size())
-        imitative[static_cast<std::size_t>(blk)] = true;
-    }
+    // block exists to state. They still stand in the line, so the tone before a
+    // canon answers for the canon's own head. The quodlibet block also carries a
+    // second line on V1, but that one is a free chord-tone tune rather than a copy
+    // of the variation, so its figuration answers to nothing but its own line and
+    // is relieved like any other -- against the tune, which the registry holds.
+    std::vector<ReliefFixedWindow> canons;
+    for (int blk : canon_blocks)
+      canons.push_back({barTick(blk * kCycleBars), barTick((blk + 1) * kCycleBars)});
     std::vector<std::vector<MaterialNote>*> blocks;
     blocks.reserve(out.material.goldberg_variations.size());
-    for (std::size_t idx = 0; idx < out.material.goldberg_variations.size(); ++idx) {
-      if (!imitative[idx])
-        blocks.push_back(&out.material.goldberg_variations[idx].notes);
-    }
+    for (PassacagliaVariation& variation : out.material.goldberg_variations)
+      blocks.push_back(&variation.notes);
     relieveArrivals(lineInTickOrder(blocks), relief_registry, /*voice=*/0,
                     /*num_voices=*/3, bars, out.harmony, ReliefLineBounds{},
-                    /*arrival_grain=*/kAriaBassFinestUnit);
+                    /*arrival_grain=*/kAriaBassFinestUnit, canons);
   }
 
   // The middle voice was written from the ground's bar chords, which describe

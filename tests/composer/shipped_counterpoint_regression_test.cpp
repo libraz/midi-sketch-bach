@@ -2316,7 +2316,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // 1 -> 2, successions 30693 -> 30595.
     // The row is composed in the key it ships in, not in C: hidden 18 -> 12,
     // successions 30595 -> 30592.
-    {FormType::GoldbergVariations, 0, 0, 12, 12, 4, 0, 2, 1, 1, 30592, {0, 0, 0, 0}},
+    // The tone before a canon answers for the canon's own head: anti 4 -> 0, worst-cell anti
+    // 1 -> 0.
+    {FormType::GoldbergVariations, 0, 0, 12, 12, 0, 0, 2, 1, 0, 30592, {0, 0, 0, 0}},
 }};
 
 TEST(ShippedCounterpointRatchet, PerfectMotionMatchesPinnedCountsPerForm) {

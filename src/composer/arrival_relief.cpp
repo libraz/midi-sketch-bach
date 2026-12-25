@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include "composer/bar_material.h"
 #include "composer/material_pair_guard.h"
 #include "composer/rule_helpers.h"
 
@@ -183,7 +184,13 @@ std::vector<MaterialNote*> lineInTickOrder(const std::vector<std::vector<Materia
 
 void relieveArrivals(const std::vector<MaterialNote*>& line, const ThemeToneRegistry& registry,
                      VoiceId voice, VoiceId num_voices, int bars, const HarmonicPlan& harmony,
-                     const ReliefLineBounds& line_bounds, Tick arrival_grain) {
+                     const ReliefLineBounds& line_bounds, Tick arrival_grain,
+                     const std::vector<ReliefFixedWindow>& fixed) {
+  const auto is_fixed = [&fixed](Tick tick) {
+    return std::any_of(fixed.begin(), fixed.end(), [tick](const ReliefFixedWindow& window) {
+      return window.start <= tick && tick < window.end;
+    });
+  };
   const ReliefBounds bounds{&harmony, line_bounds};
   const ReliefBounds loose{&harmony, ReliefLineBounds{}};
   const int arrival_count =
@@ -208,6 +215,10 @@ void relieveArrivals(const std::vector<MaterialNote*>& line, const ThemeToneRegi
     if (arrival_idx == line.size() || approach_idx == line.size())
       continue;
     MaterialNote& approach = *line[approach_idx];
+    // This line is paired as arrivalMotions pairs the others: a tone that no longer sounds
+    // a sixteenth before the arrival does not run into it.
+    if (approach.start_tick + approach.duration <= head - kSixteenth)
+      continue;
     const int arrival = static_cast<int>(line[arrival_idx]->pitch);
     const int original = static_cast<int>(approach.pitch);
     const int own_prev = approach_idx > 0 ? static_cast<int>(line[approach_idx - 1]->pitch) : -1;
@@ -217,14 +228,15 @@ void relieveArrivals(const std::vector<MaterialNote*>& line, const ThemeToneRegi
     if (original_rank == 0)
       continue;
 
-    if (approach.start_tick % kTicksPerBar == 0) {
+    if (approach.start_tick % kTicksPerBar == 0 || is_fixed(approach.start_tick)) {
       // Nothing on the way in is free: the tone before this arrival is a bar
       // head, pinned at both ends. Where the arrival is a bar head too there is
       // no free tone at all and the fault stands. Off the downbeat the arrival
       // is instead a running tone, so it is the one that moves -- by a step, so
       // the figure keeps its conjunct surface, and only where it neither
       // dissolves the register order nor worsens the motion out of the beat.
-      if (head % kTicksPerBar == 0)
+      // A tone of a fixed stretch is pinned the same way at either end.
+      if (head % kTicksPerBar == 0 || is_fixed(head))
         continue;
       relieveRunningArrival(line, arrival_idx, registry, voice, num_voices, bounds, loose,
                             into_head, original, original_rank);
