@@ -307,6 +307,56 @@ void ThemeToneRegistry::motionsIntoOnset(Tick tick, VoiceId voice, VoiceId num_v
   concurrentMotions(tick - 1, tick, voice, num_voices, out_motions);
 }
 
+void ThemeToneRegistry::hearAcrossRests(Tick tick, Tick longest_rest,
+                                        std::vector<ConcurrentMotion>& motions) const {
+  for (ConcurrentMotion& motion : motions) {
+    if (motion.prev >= 0)
+      continue;
+    int lowest = -1;
+    int highest = -1;
+    pitchRangeDuring(motion.voice, tick - std::min(tick, longest_rest), tick, lowest, highest);
+    if (highest >= 0)
+      motion.prev = onsetPitchBefore(motion.voice, tick);
+  }
+}
+
+void ThemeToneRegistry::tonesHeardAgainst(Tick onset, Tick duration, VoiceId voice,
+                                          VoiceId num_voices,
+                                          std::vector<HeardTone>& out_heard) const {
+  out_heard.clear();
+  const auto last_before = [&](VoiceId line) {
+    const ThemeTone* last = nullptr;
+    for (const ThemeTone& tone : tones_) {
+      if (tone.voice == line && tone.tick < onset && (last == nullptr || tone.tick > last->tick))
+        last = &tone;
+    }
+    return last;
+  };
+  const ThemeTone* own = last_before(voice);
+  for (VoiceId other = 0; other < num_voices; ++other) {
+    if (other == voice)
+      continue;
+    const ThemeTone* last = last_before(other);
+    for (const ThemeTone& tone : tones_) {
+      if (tone.voice != other || tone.tick > onset + duration)
+        continue;
+      const bool released = tone.tick < onset && tone.tick + tone.duration <= onset;
+      if (released && (&tone != last || (own != nullptr && own->tick > tone.tick)))
+        continue;
+      out_heard.push_back(HeardTone{tone.pitch, std::max(tone.tick, onset)});
+    }
+  }
+}
+
+bool formsCrossRelation(int pitch, const std::vector<HeardTone>& heard, const HarmonicPlan& plan) {
+  return std::any_of(heard.begin(), heard.end(), [&](const HeardTone& tone) {
+    const KeyContext key = localKeyAt(plan, tone.judged_at);
+    return rule_helpers::isCrossRelationPc(static_cast<std::uint8_t>(pitch % 12),
+                                           static_cast<std::uint8_t>(tone.pitch % 12), key.tonic_pc,
+                                           key.is_minor);
+  });
+}
+
 void appendScoredCountersubject(const std::vector<MaterialNote>& source, VoiceId voice, Tick start,
                                 Tick end, int band_lo, int band_hi, detail::Mode mode,
                                 std::vector<MaterialNote>& destination, ThemeToneRegistry& registry,
@@ -677,9 +727,14 @@ std::vector<int> lineRankFromLastTone(int last_tone, Tick onset, int band_lo, in
       return forms(last_tone, cand, motion.prev, motion.curr);
     });
   };
+  // formsPerfectParallel reads the line as the upper one at a unison; the other may be.
+  const auto meets_by_leap = [](int line_prev, int cand, int other_prev, int other_curr) {
+    return cand == other_curr && line_prev >= 0 && other_prev >= 0 &&
+           isForbiddenPerfectMotion(other_prev, other_curr, line_prev, cand);
+  };
   for (int pitch = band_lo; pitch <= band_hi; ++pitch) {
     int rank = 0;
-    if (against_any(pitch, formsPerfectParallel))
+    if (against_any(pitch, formsPerfectParallel) || against_any(pitch, meets_by_leap))
       rank = 3;
     else if (against_any(pitch, formsBattuta))
       rank = 1;

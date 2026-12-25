@@ -209,12 +209,23 @@ bool isAugmentedStep(int from, int to, const HarmonicPlan& plan, Tick onset);
 ///
 /// The step itself is weighed first: an isAugmentedStep adds 4. Below that sits the perfect
 /// motion the step forms against `motions`, in the selector's downbeat tier order: 0 clean,
-/// 1 battuta, 2 contrary arrival, 3 parallel or hidden. A rest keeps the validator from pairing
-/// the step, yet it is still heard as one line.
+/// 1 battuta, 2 contrary arrival, 3 parallel or hidden. An arrival on another voice's own pitch
+/// names no upper line, so there a leap in either of the two makes it hidden. A rest keeps the
+/// validator from pairing the step, yet it is still heard as one line.
 /// @return One rank per pitch of [band_lo, band_hi]; empty when there is no last tone.
 std::vector<int> lineRankFromLastTone(int last_tone, Tick onset, int band_lo, int band_hi,
                                       const std::vector<ConcurrentMotion>& motions,
                                       const HarmonicPlan& plan);
+
+/// @brief A tone of another voice that a tone is heard against, and the later of their two onsets.
+struct HeardTone {
+  int pitch = 0;
+  Tick judged_at = 0;
+};
+
+/// @brief True when `pitch` is the other inflection of a letter one of `heard` spells, each pair
+///        read in the local key at its later onset (rule_helpers::isCrossRelationPc).
+bool formsCrossRelation(int pitch, const std::vector<HeardTone>& heard, const HarmonicPlan& plan);
 
 /// @brief Registry of every already-placed note (theme AND figuration).
 ///
@@ -308,6 +319,20 @@ class ThemeToneRegistry {
   /// sixteenth back lands on an earlier tone under a run faster than sixteenths.
   void motionsIntoOnset(Tick tick, VoiceId voice, VoiceId num_voices,
                         std::vector<ConcurrentMotion>& out_motions) const;
+
+  /// @brief Give each of `motions` that rests into `tick` its voice's last tone as the "from" tone.
+  ///
+  /// Only a voice that sounded within `longest_rest` before `tick` is read this way; one silent
+  /// for longer keeps -1.
+  void hearAcrossRests(Tick tick, Tick longest_rest, std::vector<ConcurrentMotion>& motions) const;
+
+  /// @brief Gather the tones a cross relation pairs with a tone of `voice` over
+  ///        [onset, onset + duration], as the validator pairs them.
+  ///
+  /// Of each other voice: every tone sounding or struck in that span, its end included, and the
+  /// last tone it released before `onset` unless `voice` has struck since.
+  void tonesHeardAgainst(Tick onset, Tick duration, VoiceId voice, VoiceId num_voices,
+                         std::vector<HeardTone>& out_heard) const;
 
  private:
   std::vector<ThemeTone> tones_;

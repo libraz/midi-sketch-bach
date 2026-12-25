@@ -49,6 +49,7 @@
 #include "composer/validation.h"
 #include "composer/voice_intent.h"
 #include "core/basic_types.h"
+#include "core/pitch_utils.h"
 
 namespace bach::composer {
 namespace {
@@ -964,6 +965,7 @@ int soundingIn(const ComposeResult& result, VoiceId voice, Tick tick) {
 struct LastTone {
   int pitch = -1;
   Tick end = 0;
+  Tick start = 0;
 };
 
 // The latest tone `voice` struck before `tick`, however long it has rested since.
@@ -974,7 +976,7 @@ LastTone lastToneBefore(const ComposeResult& result, VoiceId voice, Tick tick) {
     if (note.voice == voice && note.start_tick < tick &&
         (last.pitch < 0 || note.start_tick >= latest)) {
       latest = note.start_tick;
-      last = {static_cast<int>(note.pitch), note.start_tick + note.duration};
+      last = {static_cast<int>(note.pitch), note.start_tick + note.duration, note.start_tick};
     }
   }
   return last;
@@ -1180,6 +1182,191 @@ TEST(FormSectionalTest, FreeSectionPunctuationHearsVoicesAcrossShortRests) {
     }
   }
   EXPECT_GT(rested, 0);
+}
+
+namespace {
+
+// The free section's top voice as its sections declare it, in order.
+template <typename Section>
+void appendTopVoice(const std::vector<Section>& sections, std::vector<MaterialNote>& line) {
+  for (const Section& section : sections) {
+    if (section.voice == 0)
+      line.insert(line.end(), section.notes.begin(), section.notes.end());
+  }
+}
+
+// Runs `check(fx, result, free_end, where)` on both forms at every length and seed of the sweep.
+template <typename Check>
+void sweepFreeSections(const std::vector<bool>& modes, const Check& check) {
+  for (FormType form : kForms) {
+    for (const bool minor : modes) {
+      for (std::uint16_t bars : std::array<std::uint16_t, 4>{32, 64, 96, 128}) {
+        for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+          const HarnessFixture fx = buildFixture(form, seed, minor, bars);
+          const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+          const std::string where = std::string(formName(form)) + (minor ? " minor" : " major") +
+                                    " bars " + std::to_string(bars) + " seed " +
+                                    std::to_string(seed);
+          check(fx, result, static_cast<Tick>(freeBarsFor(bars)) * kBar, where);
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
+// A run that continues over a bar line leads with the inflection the next bar's chord gives its
+// last letter, so no lower voice answers it with the other one. A tone that would step by an
+// augmented interval there keeps its own bar's spelling, and so does the leading tone into the
+// chord's root where that inflection is the chord's declared seventh: it belongs to the chord that
+// leads there, and no lower voice sounds the seventh in the bar.
+TEST(FormSectionalTest, FreeSectionBarTailsSpellTheNextChord) {
+  int led_tails = 0;
+  sweepFreeSections({true}, [&](const HarnessFixture& fx, const ComposeResult& result, Tick,
+                                const std::string& where) {
+    std::vector<MaterialNote> line;
+    appendTopVoice(fx.material.toccata_sections, line);
+    appendTopVoice(fx.material.fantasia_sections, line);
+    for (std::size_t idx = 1; idx + 1 < line.size(); ++idx) {
+      const MaterialNote& tail = line[idx];
+      const Tick head = line[idx + 1].start_tick;
+      if (head % kBar != 0 || tail.start_tick + tail.duration != head)
+        continue;
+      const rule_helpers::KeyContext key = rule_helpers::keyAt(fx.harmony, head);
+      if (!key.is_minor)
+        continue;
+      const detail::PcMask chord = rule_helpers::chordPcsAt(fx.harmony, head);
+      const int led = detail::respellInScale(tail.pitch, key.tonic_pc, detail::Mode::Minor, chord);
+      if ((chord & detail::pcBit(led)) == 0)
+        continue;
+      const ChordEvent* event = rule_helpers::chordAt(fx.harmony, head);
+      ASSERT_NE(event, nullptr) << where;
+      const bool names_seventh = led % 12 == (event->root_pc + interval::kMinor7th) % 12;
+      const bool leads_to_root = tail.pitch % 12 == (event->root_pc + interval::kMajor7th) % 12;
+      if (names_seventh && leads_to_root) {
+        for (const NoteEvent& lower : result.notes) {
+          if (lower.voice == 0 || lower.start_tick >= head + kBar ||
+              lower.start_tick + lower.duration <= head)
+            continue;
+          EXPECT_NE(lower.pitch % 12, led % 12)
+              << where << " tick " << lower.start_tick << " V" << static_cast<int>(lower.voice)
+              << " sounds the seventh after the leading tone at " << tail.start_tick;
+        }
+        continue;
+      }
+      ++led_tails;
+      EXPECT_TRUE(led == tail.pitch ||
+                  isAugmentedStep(line[idx - 1].pitch, led, fx.harmony, tail.start_tick) ||
+                  isAugmentedStep(led, line[idx + 1].pitch, fx.harmony, head))
+          << where << " tick " << tail.start_tick << " keeps " << static_cast<int>(tail.pitch)
+          << " before a chord with " << led;
+    }
+  });
+  EXPECT_GT(led_tails, 0);
+}
+
+// The pedal and the V1 strike of a bar head never take the other inflection of a letter another
+// voice sounds there, or left there since this voice last struck.
+TEST(FormSectionalTest, FreeSectionBarHeadsTakeNoCrossRelation) {
+  sweepFreeSections({true}, [](const HarnessFixture& fx, const ComposeResult& result, Tick free_end,
+                               const std::string& where) {
+    for (const FigurationSection& section : fx.material.figuration_sections) {
+      for (const MaterialNote& note : section.notes) {
+        const Tick head = note.start_tick;
+        if (head >= free_end || head == 0 || head % kBar != 0 || soundingIn(result, 0, head) < 0)
+          continue;
+        const rule_helpers::KeyContext key = rule_helpers::keyAt(fx.harmony, head);
+        const LastTone own = lastToneBefore(result, section.voice, head);
+        const auto expect_clear_of = [&](VoiceId other, int tone) {
+          EXPECT_FALSE(rule_helpers::isCrossRelationPc(static_cast<std::uint8_t>(note.pitch % 12),
+                                                       static_cast<std::uint8_t>(tone % 12),
+                                                       key.tonic_pc, key.is_minor))
+              << where << " tick " << head << " V" << static_cast<int>(section.voice) << " "
+              << static_cast<int>(note.pitch) << " against V" << static_cast<int>(other) << " "
+              << tone;
+        };
+        for (VoiceId other = 0; other < 3; ++other) {
+          if (other == section.voice)
+            continue;
+          const int together = soundingIn(result, other, head);
+          if (together >= 0)
+            expect_clear_of(other, together);
+          const LastTone last = lastToneBefore(result, other, head);
+          if (last.pitch >= 0 && last.end <= head && (own.pitch < 0 || own.start <= last.start))
+            expect_clear_of(other, last.pitch);
+        }
+      }
+    }
+  });
+}
+
+// The pedal sounds alone through its solo, and the bar after it goes on from the solo's last tone:
+// that step forms no perfect approach with the top voice's return, heard from the tone it left.
+// The last free bar is the exception, whose tone the cadence into the fugue decides.
+TEST(FormSectionalTest, PedalLeavesItsSoloWithoutAPerfectApproach) {
+  int returns = 0;
+  sweepFreeSections({false, true}, [&](const HarnessFixture&, const ComposeResult& result,
+                                       Tick free_end, const std::string& where) {
+    for (Tick head = 2 * kBar; head + kBar < free_end; head += kBar) {
+      const LastTone top = lastToneBefore(result, 0, head);
+      const int top_now = soundingIn(result, 0, head);
+      const int bass = soundingIn(result, 2, head);
+      const LastTone bass_before = lastToneBefore(result, 2, head);
+      if (top.pitch < 0 || top.end + 2 * kBar > head || top_now < 0 || bass < 0 ||
+          bass_before.pitch < 0)
+        continue;
+      ++returns;
+      EXPECT_EQ(perfectMotionRank(bass_before.pitch, bass, top.pitch, top_now), kMotionRankClean)
+          << where << " tick " << head << " bass " << bass_before.pitch << " to " << bass << " top "
+          << top.pitch << " to " << top_now;
+    }
+  });
+  EXPECT_GT(returns, 0);
+}
+
+// A V1 strike never meets the top voice on one pitch in the direction the top voice leaps there.
+TEST(FormSectionalTest, FreeSectionStrikesDoNotMeetTheTopVoiceByItsLeap) {
+  sweepFreeSections({false, true}, [](const HarnessFixture& fx, const ComposeResult& result,
+                                      Tick free_end, const std::string& where) {
+    for (const FigurationSection& section : fx.material.figuration_sections) {
+      for (const MaterialNote& strike : section.notes) {
+        if (section.voice != 1 || strike.start_tick >= free_end ||
+            soundingIn(result, 0, strike.start_tick) != strike.pitch)
+          continue;
+        const LastTone own = lastToneBefore(result, 1, strike.start_tick);
+        const LastTone top = lastToneBefore(result, 0, strike.start_tick);
+        if (own.pitch < 0 || top.pitch < 0)
+          continue;
+        const int step = static_cast<int>(strike.pitch) - own.pitch;
+        const int top_step = static_cast<int>(strike.pitch) - top.pitch;
+        EXPECT_FALSE(step != 0 && (step > 0) == (top_step > 0) &&
+                     std::abs(top_step) > interval::kMajor2nd)
+            << where << " tick " << strike.start_tick << " from " << own.pitch << " and "
+            << top.pitch << " to " << static_cast<int>(strike.pitch);
+      }
+    }
+  });
+}
+
+// After a rest of a beat or more V1 does not fall a seventh or past an octave to its next strike.
+TEST(FormSectionalTest, FreeSectionStrikesDoNotFallASeventhAcrossTheirRest) {
+  sweepFreeSections({false, true}, [](const HarnessFixture& fx, const ComposeResult& result,
+                                      Tick free_end, const std::string& where) {
+    for (const FigurationSection& section : fx.material.figuration_sections) {
+      for (const MaterialNote& strike : section.notes) {
+        if (section.voice != 1 || strike.start_tick >= free_end)
+          continue;
+        const LastTone own = lastToneBefore(result, 1, strike.start_tick);
+        if (own.pitch < 0 || own.end + kTicksPerBeat > strike.start_tick)
+          continue;
+        const int fall = own.pitch - static_cast<int>(strike.pitch);
+        EXPECT_TRUE(fall <= interval::kMajor6th || fall == interval::kOctave)
+            << where << " tick " << strike.start_tick << " from " << own.pitch << " to "
+            << static_cast<int>(strike.pitch);
+      }
+    }
+  });
 }
 
 TEST(FormSectionalTest, ToccataArchetypeMatchesSeed) {

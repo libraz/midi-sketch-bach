@@ -688,5 +688,92 @@ TEST(TextureHelpersTest, BassFourthLeadsTheLineRank) {
       62);
 }
 
+// At a unison neither line is above the other, so a leap in the other voice hides the arrival just
+// as a leap in this one does: a line stepping 62 to 63 as the top voice leaps 60 to 63.
+TEST(TextureHelpersTest, LineRankReadsAUnisonFromEitherLine) {
+  HarmonicPlan plan;
+  plan.is_minor = true;
+  constexpr int kLo = 56;
+  const auto ranks_against = [&](int other_prev) {
+    const std::vector<ConcurrentMotion> motions = {{/*voice=*/0, other_prev, /*curr=*/63}};
+    return lineRankFromLastTone(62, 1920, kLo, /*band_hi=*/71, motions, plan);
+  };
+  EXPECT_EQ(ranks_against(60)[63 - kLo], 3);
+  EXPECT_EQ(ranks_against(60)[60 - kLo], 0);
+  EXPECT_EQ(ranks_against(63)[63 - kLo], 0) << "a held tone is met by oblique motion";
+  EXPECT_EQ(ranks_against(64)[63 - kLo], 0) << "contrary steps hide nothing";
+}
+
+TEST(TextureHelpersTest, HearAcrossRestsReadsOnlyVoicesInsideTheRest) {
+  ThemeToneRegistry registry;
+  registry.record(/*tick=*/0, /*voice=*/0, /*pitch=*/77, /*duration=*/480);
+  registry.record(/*tick=*/1920, /*voice=*/0, /*pitch=*/74, /*duration=*/480);
+  registry.record(/*tick=*/0, /*voice=*/2, /*pitch=*/43, /*duration=*/1920);
+  registry.record(/*tick=*/1920, /*voice=*/2, /*pitch=*/50, /*duration=*/480);
+  std::vector<ConcurrentMotion> motions;
+  registry.motionsIntoOnset(1920, /*voice=*/1, /*num_voices=*/3, motions);
+  const auto prev_of = [&](VoiceId voice) {
+    for (const ConcurrentMotion& motion : motions) {
+      if (motion.voice == voice)
+        return motion.prev;
+    }
+    return -2;
+  };
+  registry.hearAcrossRests(1920, /*longest_rest=*/1440, motions);
+  EXPECT_EQ(prev_of(0), -1) << "the voice rested the whole reach";
+  registry.hearAcrossRests(1920, /*longest_rest=*/1441, motions);
+  EXPECT_EQ(prev_of(0), 77);
+  EXPECT_EQ(prev_of(2), 43) << "a sounding voice keeps its own tone";
+}
+
+// In G minor the top voice leaves F 77 for D 74 at the bar line and strikes F-sharp 78 a beat
+// later: a tone struck at the bar line is heard against each it follows, holds under, or meets at
+// its end.
+TEST(TextureHelpersTest, CrossRelationIsHeardAcrossTheBarLineAndUnderTheHeldTone) {
+  ThemeToneRegistry registry;
+  registry.record(/*tick=*/1680, /*voice=*/0, /*pitch=*/79, /*duration=*/120);
+  registry.record(/*tick=*/1800, /*voice=*/0, /*pitch=*/77, /*duration=*/120);
+  registry.record(/*tick=*/1920, /*voice=*/0, /*pitch=*/74, /*duration=*/480);
+  registry.record(/*tick=*/2400, /*voice=*/0, /*pitch=*/78, /*duration=*/480);
+  registry.record(/*tick=*/2880, /*voice=*/0, /*pitch=*/79, /*duration=*/480);
+  HarmonicPlan plan;
+  plan.tonic_pc = 7;
+  plan.is_minor = true;
+  std::vector<HeardTone> heard;
+  const auto pitches = [&] {
+    std::vector<int> out;
+    for (const HeardTone& tone : heard)
+      out.push_back(tone.pitch);
+    return out;
+  };
+  registry.tonesHeardAgainst(1920, /*duration=*/240, /*voice=*/1, /*num_voices=*/3, heard);
+  EXPECT_EQ(pitches(), (std::vector<int>{77, 74}));
+  EXPECT_TRUE(formsCrossRelation(66, heard, plan)) << "F-sharp after the other voice's F";
+  EXPECT_FALSE(formsCrossRelation(65, heard, plan));
+  EXPECT_FALSE(formsCrossRelation(62, heard, plan));
+  registry.tonesHeardAgainst(1920, /*duration=*/480, /*voice=*/1, /*num_voices=*/3, heard);
+  EXPECT_EQ(pitches(), (std::vector<int>{77, 74, 78}));
+  EXPECT_TRUE(formsCrossRelation(65, heard, plan)) << "F under the other voice's F-sharp";
+  registry.record(/*tick=*/1860, /*voice=*/1, /*pitch=*/62, /*duration=*/60);
+  registry.tonesHeardAgainst(1920, /*duration=*/240, /*voice=*/1, /*num_voices=*/3, heard);
+  EXPECT_EQ(pitches(), (std::vector<int>{74})) << "its own strike stands between it and the F";
+}
+
+// D and E-flat are two letters of C minor and one raised letter of F major: the later onset names
+// the key.
+TEST(TextureHelpersTest, CrossRelationIsReadInTheKeyOfTheLaterOnset) {
+  HarmonicPlan plan;
+  plan.is_minor = true;
+  ModulationEvent modulation;
+  modulation.tick = 1920;
+  modulation.to_tonic_pc = 5;
+  modulation.to_is_minor = false;
+  plan.modulations = {modulation};
+  const int mi_flat = 63;
+  const int re_tone = 62;
+  EXPECT_FALSE(formsCrossRelation(re_tone, {{mi_flat, /*judged_at=*/1919}}, plan));
+  EXPECT_TRUE(formsCrossRelation(re_tone, {{mi_flat, /*judged_at=*/1920}}, plan));
+}
+
 }  // namespace
 }  // namespace bach::composer

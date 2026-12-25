@@ -346,6 +346,10 @@ void appendFreeSectionLayers(SectionalAssembly& asm_ctx, const std::vector<Mater
   const int cadence_pc = plan[static_cast<std::size_t>(free_bars - 1)].root_pc % 12;
   std::vector<ConcurrentMotion> cadence_motions;
   registry.motionsIntoOnset(barTick(free_bars - 1), /*voice=*/2, /*num_voices=*/3, cadence_motions);
+  // The bass sounds on while a voice above it rests, so that voice is heard from its last tone
+  // however long the rest.
+  registry.hearAcrossRests(barTick(free_bars - 1), /*longest_rest=*/barTick(free_bars - 1),
+                           cadence_motions);
   const auto cadence_departure_rank = [&](int tone) {
     if (departure == Departure::kNone)
       return kMotionRankClean;
@@ -375,6 +379,8 @@ void appendFreeSectionLayers(SectionalAssembly& asm_ctx, const std::vector<Mater
     return std::any_of(theme_pitches.begin(), theme_pitches.end(), is_fourth_above) ||
            std::any_of(window_pitches.begin(), window_pitches.end(), is_fourth_above);
   };
+  // Tones of the other voices the bar's pedal tone can stand in a cross relation with.
+  std::vector<HeardTone> pedal_heard;
   // How badly a candidate pedal tone reads against the voices already sounding
   // above it. The perfect approaches are ranked, not pooled: the band, the triad
   // and those voices constrain the candidate set at once, so a tone free of every
@@ -383,7 +389,8 @@ void appendFreeSectionLayers(SectionalAssembly& asm_ctx, const std::vector<Mater
   // called to remove. The contrary arrival at the same perfect class sits just
   // under the true parallel rather than beside the hidden: per unit rate it costs
   // the corpus roughly four times what a hidden approach does, near what a true
-  // octave costs, so it is the dearest fault this bass may still pay.
+  // octave costs, so it is the dearest fault this bass may still pay. The battuta and the
+  // cross relation share the hidden approach's rung.
   constexpr int kPedalClean = 0;
   constexpr int kPedalHidden = 1;
   constexpr int kPedalAntiParallel = 2;
@@ -396,6 +403,8 @@ void appendFreeSectionLayers(SectionalAssembly& asm_ctx, const std::vector<Mater
                 : departure_rank == kMotionRankAntiParallel ? kPedalAntiParallel
                 : departure_rank == kMotionRankClean        ? kPedalClean
                                                             : kPedalHidden;
+    if (formsCrossRelation(cand, pedal_heard, out.harmony))
+      worst = std::max(worst, kPedalHidden);
     if (worst == kPedalParallel || last_pedal_pitch < 0) {
       return worst;
     }
@@ -406,7 +415,8 @@ void appendFreeSectionLayers(SectionalAssembly& asm_ctx, const std::vector<Mater
       if (formsStrictPerfectParallel(last_pedal_pitch, cand, motion.prev, motion.curr)) {
         return kPedalParallel;
       }
-      if (formsPerfectParallel(last_pedal_pitch, cand, motion.prev, motion.curr)) {
+      if (formsPerfectParallel(last_pedal_pitch, cand, motion.prev, motion.curr) ||
+          formsBattuta(last_pedal_pitch, cand, motion.prev, motion.curr)) {
         worst = std::max(worst, kPedalHidden);
       } else if (formsAntiParallelPerfect(last_pedal_pitch, cand, motion.prev, motion.curr)) {
         worst = std::max(worst, kPedalAntiParallel);
@@ -483,6 +493,14 @@ void appendFreeSectionLayers(SectionalAssembly& asm_ctx, const std::vector<Mater
     // contributes one tone per bar while the line above attacks many times inside
     // it, and the drive into the tail runs in triplet sixteenths.
     registry.motionsIntoOnset(bar_start, /*voice=*/2, /*num_voices=*/3, motions);
+    registry.hearAcrossRests(bar_start, /*longest_rest=*/bar_start, motions);
+    registry.tonesHeardAgainst(bar_start, kTicksPerBar, /*voice=*/2, /*num_voices=*/3, pedal_heard);
+    // The line goes on from the tone V2 last sounded, which a pedal solo may have written.
+    const int last_sounded = registry.onsetPitchBefore(/*voice=*/2, bar_start);
+    if (last_sounded >= 0 && last_sounded != last_pedal_pitch) {
+      last_pedal_pitch = last_sounded;
+      pedal_run = 1;
+    }
     registry.motionsIntoOnset(bar_start + kTicksPerBeat * 2, /*voice=*/2, /*num_voices=*/3,
                               walk_motions);
     window_pitches.clear();
@@ -609,9 +627,11 @@ void appendFreeSectionLayers(SectionalAssembly& asm_ctx, const std::vector<Mater
   // Ranks of lineRankFromLastTone. A battuta across another voice's rest stands: the tone that
   // avoids one there is the chord's fourth over the held pedal.
   constexpr int kLineRankBattuta = 1;
+  constexpr int kLineRankPerfect = 3;
   constexpr int kLineRankAugmented = 4;
   // `motions` with each voice that rests into the onset read from its last tone.
   std::vector<ConcurrentMotion> heard_motions;
+  std::vector<HeardTone> strike_heard;
   // Where `bar` strikes: its head, or where an answering tail starts; -1 when it does not strike.
   const auto strike_onset = [&](int bar) -> long long {
     const FreeLayerPlan& want = layout[static_cast<std::size_t>(bar)];
@@ -630,31 +650,47 @@ void appendFreeSectionLayers(SectionalAssembly& asm_ctx, const std::vector<Mater
     }
     return tail >= bar_start + kTicksPerBar ? -1 : static_cast<long long>(tail);
   };
+  // How long the strike of `bar` at `onset` sounds. A fermata bar strikes one whole note (the
+  // metered breath), a homophonic or held bar a half note, a plain head punctuation the
+  // caller-supplied duration (longer to lift V1 occupancy, shorter for a lighter accompaniment).
+  // Either way the bar's tail is left to the V0 figuration alone (a breathing, non-saturated
+  // accompaniment). An answering tail holds to the bar's end.
+  const auto strike_duration = [&](int bar, Tick onset) -> Tick {
+    const FreeLayerPlan& want = layout[static_cast<std::size_t>(bar)];
+    if (want.answer_tail)
+      return barTick(bar + 1) - onset;
+    if (want.fermata)
+      return kTicksPerBar;
+    return want.homophonic || want.held_punct ? kTicksPerBeat * 2 : v1_punct_dur;
+  };
   // The strike at `onset` after `last_tone`, paired as the validator pairs it with the tones
   // sounding just before the onset (`sounding` is this voice's); the step from `last_tone`, heard
   // across any rest of its own and any short of an entry in the others, orders each tier, then
-  // `departure` orders tones that tie on it.
-  const auto strike_tone = [&](const ChordSpec& chord, Tick onset, int last_tone, int sounding,
-                               const std::vector<int>& departure, std::vector<int>& line_rank) {
+  // `departure` orders tones that tie on it. A cross relation with another voice stands with the
+  // hidden perfect, a fall of a seventh or past an octave with the battuta.
+  const auto strike_tone = [&](const ChordSpec& chord, Tick onset, Tick dur, int last_tone,
+                               int sounding, const std::vector<int>& departure,
+                               std::vector<int>& line_rank) {
     registry.concurrentThemePitches(onset, /*voice=*/1, theme_pitches);
     registry.motionsIntoOnset(onset, /*voice=*/1, /*num_voices=*/3, motions);
     heard_motions = motions;
-    for (ConcurrentMotion& motion : heard_motions) {
-      if (motion.prev >= 0)
-        continue;
-      int lowest = -1;
-      int highest = -1;
-      registry.pitchRangeDuring(motion.voice, onset - std::min(onset, kEntryRest), onset, lowest,
-                                highest);
-      if (highest >= 0)
-        motion.prev = registry.onsetPitchBefore(motion.voice, onset);
-    }
+    registry.hearAcrossRests(onset, kEntryRest, heard_motions);
+    registry.tonesHeardAgainst(onset, dur, /*voice=*/1, /*num_voices=*/3, strike_heard);
     line_rank = lineRankFromLastTone(last_tone, onset, kFreeV1Lo, kFreeV1Hi, motions, out.harmony);
     const std::vector<int> heard_rank =
         lineRankFromLastTone(last_tone, onset, kFreeV1Lo, kFreeV1Hi, heard_motions, out.harmony);
     for (std::size_t idx = 0; idx < line_rank.size(); ++idx) {
       if (heard_rank[idx] % kLineRankAugmented != kLineRankBattuta)
         line_rank[idx] = std::max(line_rank[idx], heard_rank[idx]);
+      const int tone = kFreeV1Lo + static_cast<int>(idx);
+      const int fall = last_tone - tone;
+      int least = 0;
+      if (formsCrossRelation(tone, strike_heard, out.harmony))
+        least = kLineRankPerfect;
+      else if (fall > interval::kMajor6th && fall != interval::kOctave)
+        least = kLineRankBattuta;
+      const int motion_rank = line_rank[idx] % kLineRankAugmented;
+      line_rank[idx] += std::max(motion_rank, least) - motion_rank;
     }
     std::vector<int> order = line_rank;
     if (!departure.empty()) {
@@ -682,8 +718,9 @@ void appendFreeSectionLayers(SectionalAssembly& asm_ctx, const std::vector<Mater
     std::vector<int> next_rank;
     for (int tone = kFreeV1Lo; tone <= kFreeV1Hi; ++tone) {
       const int held = onset + dur >= next_tick ? tone : -1;
-      const int next_tone = strike_tone(plan[static_cast<std::size_t>(next)], next_tick, tone, held,
-                                        /*departure=*/{}, next_rank);
+      const int next_tone =
+          strike_tone(plan[static_cast<std::size_t>(next)], next_tick,
+                      strike_duration(next, next_tick), tone, held, /*departure=*/{}, next_rank);
       departure.push_back(next_rank[static_cast<std::size_t>(next_tone - kFreeV1Lo)] == 0 ? 0 : 1);
     }
     return departure;
@@ -700,23 +737,13 @@ void appendFreeSectionLayers(SectionalAssembly& asm_ctx, const std::vector<Mater
     if (struck < 0)
       continue;
     const Tick onset = static_cast<Tick>(struck);
-    const Tick bar_start = barTick(bar);
-    // A fermata bar strikes one whole note (the metered breath), a homophonic
-    // bar a half note (sounding two beats so the V1+V2 chord articulates
-    // together), and a plain head punctuation uses the caller-supplied duration
-    // (longer to lift V1 occupancy, shorter for a lighter accompaniment).
-    // Either way the bar's tail is left to the V0 figuration alone (a breathing,
-    // non-saturated accompaniment). An answering tail holds to the bar's end.
-    const Tick dur = want.answer_tail
-                         ? bar_start + kTicksPerBar - onset
-                         : (want.fermata ? kTicksPerBar
-                                         : (want.homophonic || want.held_punct ? kTicksPerBeat * 2
-                                                                               : v1_punct_dur));
+    const Tick dur = strike_duration(bar, onset);
     const std::vector<int> departure = departure_rank(bar, onset, dur);
     std::vector<int> line_rank;
-    const int pitch = strike_tone(
-        plan[static_cast<std::size_t>(bar)], onset, registry.onsetPitchBefore(/*voice=*/1, onset),
-        registry.soundingPitchInVoice(/*voice=*/1, onset - 1), departure, line_rank);
+    const int pitch =
+        strike_tone(plan[static_cast<std::size_t>(bar)], onset, dur,
+                    registry.onsetPitchBefore(/*voice=*/1, onset),
+                    registry.soundingPitchInVoice(/*voice=*/1, onset - 1), departure, line_rank);
     addNote(punct_section.notes, onset, dur, pitch);
     registry.record(onset, /*voice=*/1, pitch, dur);
   }
@@ -725,6 +752,49 @@ void appendFreeSectionLayers(SectionalAssembly& asm_ctx, const std::vector<Mater
     punct_section.end_tick = barTick(punct_last + 1);
     out.material.figuration_sections.push_back(std::move(punct_section));
     pushSpan(asm_ctx, 1, punct_first, punct_last, VoiceIntent::FigurationCarrier);
+  }
+}
+
+/// @brief Let the last tone of each V0 bar take the inflection the next bar's chord gives it.
+///
+/// A run is spelled under its own bar, so in minor its last tone can be the other inflection of a
+/// letter the next bar's chord sounds in a lower voice. Where the run continues over the bar line
+/// it leads with the chord's own spelling instead, unless that makes an augmented step.
+///
+/// @param line The V0 line over the free section, in order.
+/// @param sections The sections `line` was copied from; their V0 notes are rewritten to match.
+template <typename Section>
+void leadBarTailsIntoNextChord(std::vector<MaterialNote>& line, std::vector<Section>& sections,
+                               const std::vector<ChordSpec>& plan, const HarmonicPlan& harmony) {
+  for (std::size_t idx = 0; idx + 1 < line.size(); ++idx) {
+    MaterialNote& tail = line[idx];
+    const MaterialNote& head = line[idx + 1];
+    const std::size_t bar = static_cast<std::size_t>(head.start_tick / kTicksPerBar);
+    if (head.start_tick % kTicksPerBar != 0 || bar >= plan.size() ||
+        tail.start_tick + tail.duration != head.start_tick)
+      continue;
+    const KeyContext local = localKeyAt(harmony, head.start_tick);
+    if (!local.is_minor)
+      continue;
+    const detail::PcMask chord = detail::chordPcMaskInKey(plan[bar], local.tonic_pc, Mode::Minor);
+    const int written = static_cast<int>(tail.pitch);
+    const int led = detail::respellInScale(written, local.tonic_pc, Mode::Minor, chord);
+    if (led == written || (chord & detail::pcBit(led)) == 0 ||
+        isAugmentedStep(led, static_cast<int>(head.pitch), harmony, head.start_tick))
+      continue;
+    const bool joined =
+        idx > 0 && line[idx - 1].start_tick + line[idx - 1].duration == tail.start_tick;
+    if (joined &&
+        isAugmentedStep(static_cast<int>(line[idx - 1].pitch), led, harmony, tail.start_tick))
+      continue;
+    tail.pitch = static_cast<std::uint8_t>(led);
+  }
+  std::size_t next = 0;
+  for (Section& section : sections) {
+    if (section.voice != 0)
+      continue;
+    for (MaterialNote& note : section.notes)
+      note.pitch = line[next++].pitch;
   }
 }
 
@@ -2321,6 +2391,8 @@ HarnessFixture buildToccataAndFugueForm(const ResolvedRequest& req) {
     pushSpan(asm_ctx, 0, win.first_bar, win.last_bar, VoiceIntent::ToccataCarrier);
   }
 
+  leadBarTailsIntoNextChord(v0_free_notes, out.material.toccata_sections, plan, out.harmony);
+
   // --- Dramaticus unison doubling (V1 restates the low gesture 12 below V0). ---
   // A dedicated one-bar voice-1 ToccataSection (matched by window) so the
   // doubling replays verbatim without the FigurationCommitted downbeat check
@@ -2558,6 +2630,7 @@ HarnessFixture buildFantasiaAndFugueForm(const ResolvedRequest& req) {
     pushSpan(asm_ctx, 0, sec_start, sec_last, VoiceIntent::FantasiaCarrier);
     ++section_index;
   }
+  leadBarTailsIntoNextChord(v0_free_notes, out.material.fantasia_sections, plan, out.harmony);
 
   // --- ACCOMPANIMENT LAYERS (V2 pedal + V1 punctuation) over the free section.
   // Quarter-note V1 punctuation keeps the dense fantasia sections light so the
