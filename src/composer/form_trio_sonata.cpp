@@ -4,12 +4,15 @@
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
+#include <optional>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "composer/arrival_relief.h"
 #include "composer/cadenced_progression.h"
 #include "composer/character_profile.h"
+#include "composer/delayed_resolution.h"
 #include "composer/figuration.h"
 #include "composer/form_builders.h"
 #include "composer/material.h"
@@ -340,7 +343,7 @@ void placeSuspensionChains(HarnessFixture& out, const std::vector<ChordSpec>& ch
         const SuspensionPattern& pattern = patterns[idx];
         replaced =
             replaced || (pattern.voice == manual && note.start_tick >= pattern.preparation_tick &&
-                         note.start_tick < pattern.resolution_tick + 2 * kTicksPerBeat);
+                         note.start_tick < pattern.resume_tick);
       }
       if (replaced)
         continue;
@@ -1952,10 +1955,9 @@ HarnessFixture buildTrioSonataForm(const ResolvedRequest& req) {
   }
 
   // Cadential suspension in the middle manual, prepared on the final beat
-  // before a closing-region downbeat and resolved on beat two before a
-  // one-beat rest. Search backward from the antepenultimate bar and derive the
-  // carrier from the actual outer voices so every seed/mode keeps the trio's
-  // register order.
+  // before a closing-region downbeat and resolved on beat two. Search backward from the
+  // antepenultimate bar and derive the carrier from the actual outer voices so every seed/mode
+  // keeps the trio's register order.
   {
     const auto& upper = out.material.trio_voices[0].notes;
     const auto& middle = out.material.trio_voices[1].notes;
@@ -1971,9 +1973,16 @@ HarnessFixture buildTrioSonataForm(const ResolvedRequest& req) {
              formsStrictPerfectParallel(line_prev, cand, other_prev, other_curr);
     };
     bool installed = false;
-    for (int bar_offset : {3, 4, 5, 6, 7}) {
-      if (installed || bars <= bar_offset)
+    // A rest after the resolution is taken only where no bar of the region avoids it,
+    // and one re-entered by a battuta only where none has a clean one.
+    constexpr int kRegionBars = 5;
+    for (int slot = 0; slot < 3 * kRegionBars; ++slot) {
+      const RestOffer rest = static_cast<RestOffer>(slot / kRegionBars);
+      const int bar_offset = 3 + slot % kRegionBars;
+      if (installed)
         break;
+      if (bars <= bar_offset)
+        continue;
       const Tick suspension_tick = static_cast<Tick>(bars - bar_offset) * kTicksPerBar;
       const Tick preparation_tick = suspension_tick - kTicksPerBeat;
       const Tick resolution_tick = suspension_tick + kTicksPerBeat;
@@ -2006,25 +2015,29 @@ HarnessFixture buildTrioSonataForm(const ResolvedRequest& req) {
       const int splice_hi = std::min(middle_before, middle_after) + 12;
       const int design_lo = std::max(std::max(bass_prep, held_bass) + 1, splice_lo);
       const int design_hi = std::min(ceiling, splice_hi);
-      for (SuspensionType type :
-           {SuspensionType::Sus7_6, SuspensionType::Sus4_3, SuspensionType::Sus9_8}) {
-        SuspensionPattern suspension;
-        if (!designUpperSuspension(
-                type, preparation_tick, suspension_tick, resolution_tick,
-                /*voice=*/1, static_cast<std::uint8_t>(bass_prep),
-                static_cast<std::uint8_t>(held_bass), static_cast<std::uint8_t>(held_bass),
-                static_cast<std::uint8_t>(upper_prep), static_cast<std::uint8_t>(upper_sus),
-                static_cast<std::uint8_t>(upper_res),
-                /*band_lo=*/design_lo, design_hi, mode, &suspension,
-                &chords[static_cast<std::size_t>(bars - bar_offset)],
-                &chords[static_cast<std::size_t>(bars - bar_offset - 1)]))
-          continue;
+      struct Design {
+        SuspensionPattern pattern;
+        std::vector<MaterialNote> bass;
+        bool clean;
+      };
+      const auto design_below = [&](SuspensionType type, int highest, SuspensionPattern* pattern) {
+        return designUpperSuspension(
+            type, preparation_tick, suspension_tick, resolution_tick,
+            /*voice=*/1, static_cast<std::uint8_t>(bass_prep), static_cast<std::uint8_t>(held_bass),
+            static_cast<std::uint8_t>(held_bass), static_cast<std::uint8_t>(upper_prep),
+            static_cast<std::uint8_t>(upper_sus), static_cast<std::uint8_t>(upper_res),
+            /*band_lo=*/design_lo, highest, mode, pattern,
+            &chords[static_cast<std::size_t>(bars - bar_offset)],
+            &chords[static_cast<std::size_t>(bars - bar_offset - 1)]);
+      };
+      // The design over the bass it needs; empty where the figure may not stand.
+      const auto judged = [&](SuspensionPattern suspension) -> std::optional<Design> {
         // Safety net for the register clamp above: the resolution steps one or
         // two semitones below the suspended tone, so it can still fall just
         // under the clamped floor.
         if (std::abs(static_cast<int>(suspension.preparation_pitch) - middle_before) > 12 ||
             std::abs(static_cast<int>(suspension.resolution_pitch) - middle_after) > 12) {
-          continue;
+          return std::nullopt;
         }
         const int prep_pitch = static_cast<int>(suspension.preparation_pitch);
         const int sus_pitch = static_cast<int>(suspension.suspension_pitch);
@@ -2039,19 +2052,18 @@ HarnessFixture buildTrioSonataForm(const ResolvedRequest& req) {
             strict_against(upper, prep_pitch, sus_pitch, suspension_tick) ||
             strict_against(bass, prep_pitch, sus_pitch, suspension_tick) ||
             strict_against(upper, sus_pitch, res_pitch, resolution_tick)) {
-          continue;
+          return std::nullopt;
         }
         // The rewrite also changes what the bass LEAVES the resolution beat
         // with: the pedal chose its next tone against the tone the rewrite
         // replaces, and its own guard has long since run. Only the top voice
         // needs re-reading there -- the middle is inside the figure's window,
-        // where it either rests or holds its resolution, and an oblique voice is
-        // never in a parallel.
+        // and its own way on is planned with the figure.
         const Tick departure_tick = resolution_tick + kTicksPerBeat;
         const int bass_departure = soundingMaterialPitch(bass, departure_tick);
         if (bass_departure >= 0 &&
             strict_against(upper, held_bass, bass_departure, departure_tick)) {
-          continue;
+          return std::nullopt;
         }
         // The bass is oblique into the resolution only if it also LEAVES the
         // suspended beat on the tone it entered on. A walking pedal splits that
@@ -2062,41 +2074,75 @@ HarnessFixture buildTrioSonataForm(const ResolvedRequest& req) {
         // plain quarter the walk writes wherever it cannot fill a gap; because
         // the resolution is one beat after the suspension, that quarter is
         // held_bass by construction.
-        for (std::size_t idx = 0; idx + 1 < bass.size(); ++idx) {
-          if (bass[idx].start_tick != suspension_tick || bass[idx].duration >= kTicksPerBeat)
+        std::vector<MaterialNote> pinned_bass = bass;
+        for (std::size_t idx = 0; idx + 1 < pinned_bass.size(); ++idx) {
+          if (pinned_bass[idx].start_tick != suspension_tick ||
+              pinned_bass[idx].duration >= kTicksPerBeat)
             continue;
-          if (bass[idx + 1].start_tick >= resolution_tick)
+          if (pinned_bass[idx + 1].start_tick >= resolution_tick)
             break;
-          bass[idx].duration = kTicksPerBeat;
-          bass.erase(bass.begin() + static_cast<std::ptrdiff_t>(idx) + 1);
+          pinned_bass[idx].duration = kTicksPerBeat;
+          pinned_bass.erase(pinned_bass.begin() + static_cast<std::ptrdiff_t>(idx) + 1);
           break;
         }
-        for (std::size_t idx = 0; idx < bass.size(); ++idx) {
-          if (bass[idx].start_tick != resolution_tick)
+        for (std::size_t idx = 0; idx < pinned_bass.size(); ++idx) {
+          if (pinned_bass[idx].start_tick != resolution_tick)
             continue;
-          bass[idx].pitch = static_cast<std::uint8_t>(held_bass);
+          pinned_bass[idx].pitch = static_cast<std::uint8_t>(held_bass);
           // The rewritten beat no longer carries the tone its connecting eighth
           // was derived from, so that eighth would be stepping out of a pitch
           // that is not there any more. Collapse the pair back into the plain
           // quarter the pedal writes wherever the walk cannot fill the gap.
-          if (bass[idx].duration < kTicksPerBeat && idx + 1 < bass.size() &&
-              bass[idx + 1].start_tick < resolution_tick + kTicksPerBeat) {
-            bass[idx].duration = kTicksPerBeat;
-            bass.erase(bass.begin() + static_cast<std::ptrdiff_t>(idx) + 1);
+          if (pinned_bass[idx].duration < kTicksPerBeat && idx + 1 < pinned_bass.size() &&
+              pinned_bass[idx + 1].start_tick < resolution_tick + kTicksPerBeat) {
+            pinned_bass[idx].duration = kTicksPerBeat;
+            pinned_bass.erase(pinned_bass.begin() + static_cast<std::ptrdiff_t>(idx) + 1);
           }
           break;
         }
-        installed = installSuspensionCarrier(out.material, out.voice_plan, suspension);
-        if (installed) {
-          // The figure may sit up to seven bars from the end, well before the
-          // landing the closing repair below already covers, and it pins the
-          // bass under its own resolution. The tone the middle voice resumes its
-          // carrier on is therefore judged against a bass that no longer reads
-          // as it did when that tone was written, so open the repair window at
-          // the disturbance rather than at the landing.
-          v1_repair_start = std::min(v1_repair_start, resolution_tick);
+        const std::vector<TextureVoice> texture = {{0, {&out.material.trio_voices[0].notes}},
+                                                   {1, {&out.material.trio_voices[1].notes}},
+                                                   {2, {&pinned_bass}}};
+        if (!planResumption(out.harmony, texture, 1, rest, &suspension))
+          return std::nullopt;
+        const auto clean_against = [&](const std::vector<MaterialNote>& outer, int line_prev,
+                                       int cand, Tick tick) {
+          return perfectMotionRank(line_prev, cand, onset_before(outer, tick),
+                                   soundingMaterialPitch(outer, tick)) == kMotionRankClean;
+        };
+        const bool clean = clean_against(upper, middle_before, prep_pitch, preparation_tick) &&
+                           clean_against(bass, middle_before, prep_pitch, preparation_tick) &&
+                           clean_against(upper, sus_pitch, res_pitch, resolution_tick);
+        return Design{suspension, std::move(pinned_bass), clean};
+      };
+      // The first design of the bar is taken, unless its line arrives by a perfect-motion fault
+      // and a later or lower one of the same bar does not.
+      std::optional<Design> chosen;
+      for (SuspensionType type :
+           {SuspensionType::Sus7_6, SuspensionType::Sus4_3, SuspensionType::Sus9_8}) {
+        SuspensionPattern pattern;
+        int highest = design_hi;
+        while (!(chosen && chosen->clean) && design_below(type, highest, &pattern)) {
+          std::optional<Design> design = judged(pattern);
+          if (design && (!chosen || design->clean))
+            chosen = std::move(design);
+          if (!chosen)
+            break;
+          highest = static_cast<int>(pattern.suspension_pitch) - 1;
         }
-        break;
+      }
+      if (!chosen)
+        continue;
+      installed = installSuspensionCarrier(out.material, out.voice_plan, chosen->pattern);
+      if (installed) {
+        bass = std::move(chosen->bass);
+        // The figure may sit up to seven bars from the end, well before the
+        // landing the closing repair below already covers, and it pins the
+        // bass under its own resolution. The tone the middle voice resumes its
+        // carrier on is therefore judged against a bass that no longer reads
+        // as it did when that tone was written, so open the repair window at
+        // the disturbance rather than at the landing.
+        v1_repair_start = std::min(v1_repair_start, resolution_tick);
       }
     }
   }
@@ -2186,7 +2232,7 @@ HarnessFixture buildTrioSonataForm(const ResolvedRequest& req) {
         const SuspensionPattern& pattern = out.material.suspension_patterns[idx];
         if (pattern.voice != 1)
           continue;
-        if (tick >= pattern.preparation_tick && tick < pattern.resolution_tick + 2 * kTicksPerBeat)
+        if (tick >= pattern.preparation_tick && tick < pattern.resume_tick)
           return &pattern;
       }
       return nullptr;
@@ -2237,12 +2283,19 @@ HarnessFixture buildTrioSonataForm(const ResolvedRequest& req) {
       // onset. When nothing improves on it, the design tone stands: one
       // consonant parallel beats a non-chord tone in the middle of a cadence.
       const int design_rank = both_ends(design);
+      // Only a clean tone is sought above the band, no higher than the line goes in this bar.
+      const Tick bar_start = note.start_tick / kTicksPerBar * kTicksPerBar;
+      int bar_high = kV1BandHi;
+      for (const MaterialNote& tone : middle) {
+        if (tone.start_tick >= bar_start && tone.start_tick < bar_start + kTicksPerBar)
+          bar_high = std::max(bar_high, static_cast<int>(tone.pitch));
+      }
       int best = design;
-      for (int accept = kMiddleClean; accept < design_rank && best == design; ++accept) {
+      const auto take_nearest = [&](int accept, int highest) {
         int best_dist = 1 << 20;
         for (int tone = 0; tone < 3; ++tone) {
           const int low = kV1BandLo + (((triad_pc[tone] - kV1BandLo) % 12) + 12) % 12;
-          for (int cand = low; cand <= kV1BandHi; cand += 12) {
+          for (int cand = low; cand <= highest; cand += 12) {
             if (cand == design || (upper_now >= 0 && cand >= upper_now) ||
                 (pedal_now >= 0 && cand <= pedal_now))
               continue;
@@ -2255,6 +2308,11 @@ HarnessFixture buildTrioSonataForm(const ResolvedRequest& req) {
             }
           }
         }
+      };
+      for (int accept = kMiddleClean; accept < design_rank && best == design; ++accept) {
+        take_nearest(accept, kV1BandHi);
+        if (best == design && accept == kMiddleClean)
+          take_nearest(accept, bar_high);
       }
       note.pitch = static_cast<std::uint8_t>(best);
       prev_pitch = best;
@@ -2287,7 +2345,7 @@ HarnessFixture buildTrioSonataForm(const ResolvedRequest& req) {
       for (std::size_t idx = 0; idx < carrier_pattern_count; ++idx) {
         const SuspensionPattern& pattern = out.material.suspension_patterns[idx];
         if (pattern.voice == manual && tick >= pattern.preparation_tick &&
-            tick < pattern.resolution_tick + 2 * kTicksPerBeat)
+            tick < pattern.resume_tick)
           return true;
       }
       return chain_owned(manual, tick);
@@ -2343,7 +2401,7 @@ HarnessFixture buildTrioSonataForm(const ResolvedRequest& req) {
     const auto inside_carrier_window = [&](Tick from, Tick to) {
       for (std::size_t idx = 0; idx < carrier_pattern_count; ++idx) {
         const SuspensionPattern& pattern = out.material.suspension_patterns[idx];
-        if (from < pattern.resolution_tick + 2 * kTicksPerBeat && to >= pattern.preparation_tick)
+        if (from < pattern.resume_tick && to >= pattern.preparation_tick)
           return true;
       }
       return false;

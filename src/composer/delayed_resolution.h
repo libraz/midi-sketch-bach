@@ -2,7 +2,8 @@
 #define BACH_COMPOSER_DELAYED_RESOLUTION_H
 
 /// @file
-/// @brief Holding a line's descending step over a strong beat as a declared suspension.
+/// @brief Holding a line's descending step over a strong beat as a declared suspension, and
+///        leaving an installed suspension for the line it interrupts.
 ///
 /// The helper decides whether one site is legal and rewrites its two notes. The builder
 /// names the lines that may be held, the beats offered, and which admitted site is taken.
@@ -92,6 +93,39 @@ HeldToneReading readHeldTone(const HarmonicPlan& plan, const std::vector<Texture
 bool admitDelayedResolution(const VoicePlan& voice_plan, const HarmonicPlan& plan,
                             const std::vector<TextureVoice>& texture, std::size_t held,
                             Tick suspension_tick, DelayedResolutionSite* site);
+
+/// @brief Whether a line may rest a beat after its resolution, in the order callers offer it.
+enum class RestOffer {
+  kNone,     // No rest.
+  kClean,    // A rest whose re-entry forms no perfect-motion fault.
+  kBattuta,  // One that may also arrive on an octave by a fall in contrary motion.
+};
+
+/// @brief Find a clean way on from an installed suspension for the line it interrupts.
+///
+/// The ways, in order of preference:
+///   1. the resolution sounds until the first of the line's onsets that lies a step away,
+///      from one beat after the resolution up to the line's first onset at two beats or later;
+///   2. it sounds until the last of those onsets that is clean;
+///   3. where `rest` offers it, it sounds one beat and the line rests one, re-entering on its
+///      tone at two beats, struck there or held over it. The re-entry is read against every
+///      tone heard before the rest. Callers offer it only after every design without a rest.
+/// A way is clean when no motion up to that last onset forms a perfect-motion fault and the
+/// line goes on by no forbidden interval and none wider than an octave. A held resolution must
+/// also be a tone of the chord, consonant with every tone struck under it, uncrossed, and free
+/// of a cross relation, a diminished fourth and a doubled leading tone that rises in the other
+/// voice; the same goes for a resolution tone the line strikes again. A line that goes on
+/// earlier must neither stop nor cross before that last onset.
+///
+/// @param plan The harmony the melodic predicates read.
+/// @param texture Every sounding voice's material around the figure as it would ship, the
+///        suspended line as authored.
+/// @param held Index into `texture` of the suspended voice.
+/// @param rest Whether the third way is offered, and what its re-entry may form.
+/// @param[in,out] pattern The figure; its release and resume ticks are written on success.
+/// @return False when no way is clean; the figure should not be installed then.
+bool planResumption(const HarmonicPlan& plan, const std::vector<TextureVoice>& texture,
+                    std::size_t held, RestOffer rest, SuspensionPattern* pattern);
 
 }  // namespace bach::composer
 

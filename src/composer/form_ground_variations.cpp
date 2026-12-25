@@ -3523,6 +3523,8 @@ HarnessFixture buildPassacagliaForm(const ResolvedRequest& req) {
               continue;
             if (!closingSuspensionFits(suspension, upper_sus, attempt))
               continue;
+            suspension.release_tick = resolution_tick + kTicksPerBeat;
+            suspension.resume_tick = suspension.release_tick + kTicksPerBeat;
             installed = installSuspensionCarrier(out.material, out.voice_plan, suspension);
             if (!installed)
               continue;

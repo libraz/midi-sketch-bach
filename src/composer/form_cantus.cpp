@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -12,6 +13,7 @@
 #include "composer/bar_material.h"
 #include "composer/cadenced_progression.h"
 #include "composer/character_profile.h"
+#include "composer/delayed_resolution.h"
 #include "composer/figuration.h"
 #include "composer/figuration_palette.h"
 #include "composer/form_builders.h"
@@ -1404,21 +1406,34 @@ HarnessFixture buildChoralePreludeForm(const ResolvedRequest& req) {
 
   // Cadential suspension in the ornamenting top voice. Search the closing
   // cadence region from the penultimate bar backward; the preceding final beat
-  // prepares the held pitch, which resolves on beat two before a one-beat rest.
+  // prepares the held pitch, which resolves on beat two.
   // The cantus remains immutable while its actual pitches constrain the
   // inserted top line above V1 and keep every non-bass vertical pair consonant.
   {
     auto& bass = out.material.trio_voices.front().notes;
     const auto& cantus = out.material.cf_embellished;
     const auto& top = out.material.figuration_sections.front().notes;
+    // The span of the piece, which decides the octave the output is placed in.
+    const auto lower = [](const MaterialNote& lhs, const MaterialNote& rhs) {
+      return lhs.pitch < rhs.pitch;
+    };
+    const int top_highest = std::max_element(top.begin(), top.end(), lower)->pitch;
+    const int bass_lowest = std::min_element(bass.begin(), bass.end(), lower)->pitch;
     bool installed = false;
     // A design whose arrivals form no perfect interval by parallel or contrary
     // motion is taken at any bar of the region before the contrary repeat is
     // conceded at one; the true parallel is never conceded.
     for (int rung = 0; rung < 2 && !installed; ++rung) {
-      for (int bar_offset : {2, 3, 4, 5, 6, 7}) {
-        if (installed || bars <= bar_offset)
+      // A rest after the resolution is taken only where no bar of the region avoids it,
+      // and one re-entered by a battuta only where none has a clean one.
+      constexpr int kRegionBars = 6;
+      for (int slot = 0; slot < 3 * kRegionBars; ++slot) {
+        const RestOffer rest = static_cast<RestOffer>(slot / kRegionBars);
+        const int bar_offset = 2 + slot % kRegionBars;
+        if (installed)
           break;
+        if (bars <= bar_offset)
+          continue;
         const Tick suspension_tick = barTick(bars - bar_offset);
         const Tick preparation_tick = suspension_tick - kTicksPerBeat;
         const Tick resolution_tick = suspension_tick + kTicksPerBeat;
@@ -1456,8 +1471,8 @@ HarnessFixture buildChoralePreludeForm(const ResolvedRequest& req) {
           return soundingMaterialPitch(bass, suspension_tick - kSixteenth);
         };
         // The figure also pins the bass under its resolution, which changes what
-        // the bass LEAVES that beat with. The top line rests immediately after, so
-        // the pair that carries the motion is the cantus over the bass -- and it
+        // the bass LEAVES that beat with. The top line's own way on is planned
+        // with the figure, so the pair read here is the cantus over the bass -- and it
         // does not depend on which preparation tone is picked below, so a bar
         // whose exit cannot be answered is abandoned for the next candidate bar
         // rather than searched.
@@ -1466,14 +1481,34 @@ HarnessFixture buildChoralePreludeForm(const ResolvedRequest& req) {
                                        soundingMaterialPitch(cantus, departure_tick - kSixteenth),
                                        soundingMaterialPitch(cantus, departure_tick)))
           continue;
-        for (int distance = 0; distance <= 7 && !installed; ++distance) {
+        struct Design {
+          SuspensionPattern pattern;
+          std::vector<MaterialNote> bass;
+          bool clean;
+        };
+        // The first design of the bar is taken, unless a line arrives in it by a perfect-motion
+        // fault and a later one of the same bar arrives without over a singable bass, inside the
+        // span the piece already has.
+        std::optional<Design> chosen;
+        const auto singable_bass = [&](int bass_prep) {
+          const auto step = [&](int from, int to, Tick onset) {
+            return from < 0 || (std::abs(to - from) <= interval::kOctave &&
+                                !rule_helpers::isForbiddenMelodicLeap(
+                                    static_cast<std::uint8_t>(from), static_cast<std::uint8_t>(to),
+                                    out.harmony, onset, onset));
+          };
+          return step(bass_before, bass_prep, preparation_tick) &&
+                 step(bass_prep, held_bass, suspension_tick);
+        };
+        const auto settled = [&]() { return chosen && chosen->clean; };
+        for (int distance = 0; distance <= 7 && !settled(); ++distance) {
           for (int direction : {1, -1}) {
             if (distance == 0 && direction < 0)
               continue;
             const int bass_prep = original_bass_prep + direction * distance;
             if (bass_prep < 30 || bass_prep >= cantus_prep ||
                 !detail::inScale(bass_prep, mode, &preparation_spec) ||
-                !isConsonantPair(cantus_prep, bass_prep))
+                !isConsonantPair(cantus_prep, bass_prep) || (chosen && !singable_bass(bass_prep)))
               continue;
             for (SuspensionType type :
                  {SuspensionType::Sus7_6, SuspensionType::Sus4_3, SuspensionType::Sus9_8}) {
@@ -1499,6 +1534,8 @@ HarnessFixture buildChoralePreludeForm(const ResolvedRequest& req) {
               const int prep_pitch = static_cast<int>(suspension.preparation_pitch);
               const int sus_pitch = static_cast<int>(suspension.suspension_pitch);
               const int res_pitch = static_cast<int>(suspension.resolution_pitch);
+              if (chosen && (bass_prep < bass_lowest || sus_pitch > top_highest))
+                continue;
               const auto faulty = [&](int line_prev, int line_curr, int other_prev,
                                       int other_curr) {
                 return formsStrictPerfectParallel(line_prev, line_curr, other_prev, other_curr) ||
@@ -1512,19 +1549,44 @@ HarnessFixture buildChoralePreludeForm(const ResolvedRequest& req) {
                   faulty(cantus_late, cantus_sus, bass_late(bass_prep), held_bass) ||
                   faulty(sus_pitch, res_pitch, cantus_sus, cantus_res))
                 continue;
-              for (MaterialNote& note : bass) {
+              std::vector<MaterialNote> pinned_bass = bass;
+              for (MaterialNote& note : pinned_bass) {
                 if (note.start_tick <= preparation_tick &&
                     preparation_tick < note.start_tick + note.duration)
                   note.pitch = static_cast<std::uint8_t>(bass_prep);
                 if (note.start_tick == resolution_tick)
                   note.pitch = static_cast<std::uint8_t>(held_bass);
               }
-              installed = installSuspensionCarrier(out.material, out.voice_plan, suspension);
-              break;
+              const std::vector<TextureVoice> texture = {
+                  {0, {&out.material.figuration_sections.front().notes}},
+                  {1, {&out.material.cf_embellished}},
+                  {2, {&pinned_bass}}};
+              if (!planResumption(out.harmony, texture, 0, rest, &suspension))
+                continue;
+              const auto clean_motion = [](int line_prev, int line_curr, int other_prev,
+                                           int other_curr) {
+                return perfectMotionRank(line_prev, line_curr, other_prev, other_curr) ==
+                       kMotionRankClean;
+              };
+              const bool clean =
+                  clean_motion(top_before, prep_pitch, cantus_before, cantus_prep) &&
+                  clean_motion(top_before, prep_pitch, bass_before, bass_prep) &&
+                  clean_motion(cantus_before, cantus_prep, bass_before, bass_prep) &&
+                  clean_motion(cantus_prep, cantus_sus, bass_prep, held_bass) &&
+                  clean_motion(cantus_late, cantus_sus, bass_late(bass_prep), held_bass) &&
+                  clean_motion(sus_pitch, res_pitch, cantus_sus, cantus_res);
+              if (!chosen || clean)
+                chosen = Design{suspension, std::move(pinned_bass), clean};
+              if (clean)
+                break;
             }
-            if (installed)
+            if (settled())
               break;
           }
+        }
+        if (chosen && installSuspensionCarrier(out.material, out.voice_plan, chosen->pattern)) {
+          bass = std::move(chosen->bass);
+          installed = true;
         }
       }
     }

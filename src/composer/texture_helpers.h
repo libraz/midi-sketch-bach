@@ -370,10 +370,11 @@ void appendScoredCountersubject(const std::vector<MaterialNote>& source, VoiceId
 
 /// @brief Replace part of one carrier span with an explicit suspension carrier.
 ///
-/// The original carrier is split at preparation and after resolution, so its
-/// authored notes cannot overlap the three-note prep/suspension/resolution
+/// The original carrier is split at preparation and where the pattern lets the line resume,
+/// so its authored notes cannot overlap the three-note prep/suspension/resolution
 /// replay. Span ids remain unique and all unrelated spans are preserved.
-/// Returns false when no containing span exists or the declaration is invalid.
+/// Returns false when no containing span exists or the declaration is invalid;
+/// planResumption fills its release and resume ticks.
 bool installSuspensionCarrier(Material& material, VoicePlan& voice_plan,
                               const SuspensionPattern& pattern);
 

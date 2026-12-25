@@ -26,6 +26,7 @@
 #include "composer/composer.h"
 #include "composer/form_builders.h"
 #include "composer/rule_helpers.h"
+#include "composer/texture_helpers.h"
 #include "composer/validator.h"
 #include "core/basic_types.h"
 #include "core/pitch_utils.h"
@@ -45,6 +46,19 @@ constexpr std::array<FormType, 10> kAllForms = {{
     FormType::Chaconne,
     FormType::GoldbergVariations,
 }};
+
+/// The pitch of the voice's latest onset strictly before `tick`; -1 when it has none.
+int latestPitchBefore(const std::vector<NoteEvent>& notes, VoiceId voice, Tick tick) {
+  int pitch = -1;
+  Tick latest = 0;
+  for (const NoteEvent& note : notes) {
+    if (note.voice == voice && note.start_tick < tick && (pitch < 0 || note.start_tick >= latest)) {
+      latest = note.start_tick;
+      pitch = static_cast<int>(note.pitch);
+    }
+  }
+  return pitch;
+}
 
 // --- 1. FormSpec table sanity ----------------------------------------------
 
@@ -469,6 +483,166 @@ TEST(FormDirectorBuild, TouchStaysOutOfTheScoreStageChannel) {
           << "form " << static_cast<int>(form);
     }
   }
+}
+
+// The voice an installed suspension interrupts sounds its next tone where the plan says, and
+// goes on without a rest except at a few sites where no motion into its next tone is clean.
+TEST(FormDirectorBuild, InstalledSuspensionsRarelyRestAfterTheirResolution) {
+  for (FormType form : {FormType::ChoralePrelude, FormType::TrioSonata}) {
+    std::size_t installed = 0;
+    std::size_t rests = 0;
+    for (bool minor : {false, true}) {
+      for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+        ComposeRequest req;
+        req.form = form;
+        req.is_minor = minor;
+        req.seed = seed;
+        HarnessFixture fixture;
+        ASSERT_EQ(buildFormFixture(req, &fixture), FormDirectorStatus::Ok);
+        const ComposeResult result =
+            Composer{}.run(fixture.material, fixture.harmony, fixture.voice_plan);
+        for (const SuspensionPattern& pattern : fixture.material.suspension_patterns) {
+          if (pattern.resume_tick == 0)
+            continue;
+          ++installed;
+          rests += pattern.release_tick < pattern.resume_tick ? 1 : 0;
+          const Tick two_beats = pattern.resolution_tick + 2 * kTicksPerBeat;
+          Tick resolution_end = 0;
+          Tick sounding = 0;  // ticks of the two beats from the resolution on that sound.
+          bool resumed = false;
+          for (const NoteEvent& note : result.notes) {
+            if (note.voice != pattern.voice)
+              continue;
+            if (note.start_tick == pattern.resolution_tick)
+              resolution_end = note.start_tick + note.duration;
+            resumed = resumed || note.start_tick == pattern.resume_tick;
+            const Tick from = std::max(note.start_tick, pattern.resolution_tick);
+            const Tick until = std::min(note.start_tick + note.duration, two_beats);
+            sounding += until > from ? until - from : 0;
+          }
+          const auto where = [&]() {
+            return ::testing::Message()
+                   << "form=" << static_cast<int>(form) << " minor=" << minor << " seed=" << seed
+                   << " resolution tick " << pattern.resolution_tick;
+          };
+          EXPECT_EQ(resolution_end, pattern.release_tick) << where();
+          EXPECT_GE(pattern.release_tick, pattern.resolution_tick + kTicksPerBeat) << where();
+          EXPECT_TRUE(resumed) << where();
+          if (pattern.release_tick == pattern.resume_tick) {
+            EXPECT_EQ(sounding, 2 * kTicksPerBeat) << where();
+          }
+        }
+      }
+    }
+    EXPECT_GT(installed, 0u) << "form=" << static_cast<int>(form);
+    EXPECT_LE(rests * 10, installed) << "form=" << static_cast<int>(form);
+  }
+}
+
+// The line reaches an installed suspension without a perfect-motion fault where the bar offers a
+// design that does; each of these pieces has such a bar and a first design that is faulted. The
+// design taken does not carry the bass below its lowest tone elsewhere in the piece.
+TEST(FormDirectorBuild, InstalledSuspensionIsReachedWithoutAPerfectMotionFault) {
+  struct Piece {
+    FormType form;
+    SubjectCharacter character;
+    Key tonic;
+    int bars;
+    std::uint32_t seed;
+  };
+  const std::array<Piece, 6> pieces = {{
+      {FormType::TrioSonata, SubjectCharacter::Playful, Key::E, 64, 4},
+      {FormType::TrioSonata, SubjectCharacter::Restless, Key::E, 64, 4},
+      {FormType::TrioSonata, SubjectCharacter::Restless, Key::E, 32, 4},
+      {FormType::ChoralePrelude, SubjectCharacter::Severe, Key::C, 48, 12},
+      {FormType::ChoralePrelude, SubjectCharacter::Severe, Key::C, 64, 12},
+      {FormType::ChoralePrelude, SubjectCharacter::Noble, Key::Eb, 128, 9},
+  }};
+  for (const Piece& piece : pieces) {
+    ComposeRequest req;
+    req.form = piece.form;
+    req.character = piece.character;
+    req.tonic = piece.tonic;
+    req.is_minor = true;
+    req.target_bars = piece.bars;
+    req.seed = piece.seed;
+    HarnessFixture fixture;
+    ASSERT_EQ(buildFormFixture(req, &fixture), FormDirectorStatus::Ok);
+    const ComposeResult result =
+        Composer{}.run(fixture.material, fixture.harmony, fixture.voice_plan);
+    std::size_t installed = 0;
+    for (const SuspensionPattern& pattern : fixture.material.suspension_patterns) {
+      if (pattern.resume_tick == 0)
+        continue;
+      ++installed;
+      const int before = latestPitchBefore(result.notes, pattern.voice, pattern.preparation_tick);
+      int lowest_elsewhere = 127;
+      for (const NoteEvent& note : result.notes) {
+        if (note.voice == 2 && (note.start_tick + note.duration <= pattern.preparation_tick ||
+                                note.start_tick >= pattern.resolution_tick))
+          lowest_elsewhere = std::min(lowest_elsewhere, static_cast<int>(note.pitch));
+      }
+      EXPECT_GE(latestPitchBefore(result.notes, 2, pattern.preparation_tick + 1), lowest_elsewhere)
+          << "form=" << static_cast<int>(piece.form) << " bars=" << piece.bars;
+      for (VoiceId voice = 0; voice < 3; ++voice) {
+        if (voice == pattern.voice)
+          continue;
+        EXPECT_EQ(
+            perfectMotionRank(before, pattern.preparation_pitch,
+                              latestPitchBefore(result.notes, voice, pattern.preparation_tick),
+                              latestPitchBefore(result.notes, voice, pattern.preparation_tick + 1)),
+            kMotionRankClean)
+            << "form=" << static_cast<int>(piece.form) << " bars=" << piece.bars
+            << " voice=" << static_cast<int>(voice);
+      }
+    }
+    EXPECT_EQ(installed, 1u) << "form=" << static_cast<int>(piece.form) << " bars=" << piece.bars;
+  }
+}
+
+// The middle manual crosses the closing region without a hidden perfect against the pedal, where
+// the only clean tone lies above its usual band but no higher than the line itself goes.
+TEST(FormDirectorBuild, TrioMiddleVoiceClearsThePedalAboveItsBand) {
+  for (SubjectCharacter character : {SubjectCharacter::Playful, SubjectCharacter::Restless}) {
+    ComposeRequest req;
+    req.form = FormType::TrioSonata;
+    req.character = character;
+    req.tonic = Key::A;
+    req.is_minor = true;
+    req.target_bars = 48;
+    req.seed = 3;
+    HarnessFixture fixture;
+    ASSERT_EQ(buildFormFixture(req, &fixture), FormDirectorStatus::Ok);
+    const ComposeResult result =
+        Composer{}.run(fixture.material, fixture.harmony, fixture.voice_plan);
+    const Tick approach = 45 * kTicksPerBar + 3 * kTicksPerBeat;
+    EXPECT_EQ(perfectMotionRank(latestPitchBefore(result.notes, 1, approach),
+                                latestPitchBefore(result.notes, 1, approach + 1),
+                                latestPitchBefore(result.notes, 2, approach),
+                                latestPitchBefore(result.notes, 2, approach + 1)),
+              kMotionRankClean);
+  }
+}
+
+// Where no clean tone is in reach the middle manual keeps its battuta over the pedal; a hidden
+// octave above its band is no better.
+TEST(FormDirectorBuild, TrioMiddleVoiceLeavesItsBandOnlyForACleanTone) {
+  ComposeRequest req;
+  req.form = FormType::TrioSonata;
+  req.character = SubjectCharacter::Severe;
+  req.tonic = Key::Fs;
+  req.target_bars = 48;
+  req.seed = 6;
+  HarnessFixture fixture;
+  ASSERT_EQ(buildFormFixture(req, &fixture), FormDirectorStatus::Ok);
+  const ComposeResult result =
+      Composer{}.run(fixture.material, fixture.harmony, fixture.voice_plan);
+  const Tick downbeat = 23 * kTicksPerBar;
+  EXPECT_NE(perfectMotionRank(latestPitchBefore(result.notes, 1, downbeat),
+                              latestPitchBefore(result.notes, 1, downbeat + 1),
+                              latestPitchBefore(result.notes, 2, downbeat),
+                              latestPitchBefore(result.notes, 2, downbeat + 1)),
+            kMotionRankHidden);
 }
 
 TEST(FormDirectorBuild, CadentialSuspensionsShipInThreeTargetForms) {

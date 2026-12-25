@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <utility>
 
@@ -11,6 +12,7 @@
 #include "composer/suspension_declaration.h"
 #include "composer/texture_helpers.h"
 #include "composer/voice_intent.h"
+#include "core/pitch_utils.h"
 
 namespace bach::composer {
 
@@ -94,6 +96,30 @@ bool soundsAny(const TextureVoice& line, Tick from_tick, Tick to_tick, const Mat
     for (const MaterialNote& note : *part) {
       if (note.start_tick < to_tick && note.start_tick + note.duration > from_tick &&
           matches(note.pitch))
+        return true;
+    }
+  }
+  return false;
+}
+
+/// @brief Whether `voice` strikes a tone of class `leading_pc` sounding in the range and
+///        leaves it by a semitone upward, as a leading tone does.
+bool soundsRisingLeadingTone(const TextureVoice& voice, std::uint8_t leading_pc, Tick from_tick,
+                             Tick to_tick) {
+  for (const std::vector<MaterialNote>* part : voice.parts) {
+    for (const MaterialNote& note : *part) {
+      const Tick note_end = note.start_tick + note.duration;
+      if (note.start_tick >= to_tick || note_end <= from_tick || note.pitch % 12 != leading_pc)
+        continue;
+      const MaterialNote* next = nullptr;
+      for (const std::vector<MaterialNote>* other_part : voice.parts) {
+        for (const MaterialNote& later : *other_part) {
+          if (later.start_tick >= note_end && later.pitch != note.pitch &&
+              (next == nullptr || later.start_tick < next->start_tick))
+            next = &later;
+        }
+      }
+      if (next != nullptr && next->pitch == note.pitch + 1)
         return true;
     }
   }
@@ -281,6 +307,184 @@ bool admitDelayedResolution(const VoicePlan& voice_plan, const HarmonicPlan& pla
   site->pattern.suspension_pitch = preparation->pitch;
   site->pattern.resolution_pitch = resolution->pitch;
   site->pattern.voice = line.voice;
+  return true;
+}
+
+bool planResumption(const HarmonicPlan& plan, const std::vector<TextureVoice>& texture,
+                    std::size_t held, RestOffer rest, SuspensionPattern* pattern) {
+  const TextureVoice& line = texture[held];
+  const std::uint8_t resolved_pitch = pattern->resolution_pitch;
+  const Tick next_beat = pattern->resolution_tick + kTicksPerBeat;
+  const Tick two_beats = next_beat + kTicksPerBeat;
+  // The line's own onsets from one beat after the resolution up to its first at two or later.
+  std::vector<Tick> onsets;
+  collectOnsets(line, next_beat, two_beats + kTicksPerBar, &onsets);
+  std::sort(onsets.begin(), onsets.end());
+  const auto last = std::lower_bound(onsets.begin(), onsets.end(), two_beats);
+  if (last == onsets.end())
+    return false;
+  const Tick latest = *last;
+  onsets.erase(last + 1, onsets.end());
+
+  const auto singable = [&](Tick onset) {
+    const int pitch = soundingTexturePitch(line, onset);
+    return std::abs(pitch - static_cast<int>(resolved_pitch)) <= interval::kOctave &&
+           !rule_helpers::isForbiddenMelodicLeap(resolved_pitch, static_cast<std::uint8_t>(pitch),
+                                                 plan, pattern->resolution_tick, onset);
+  };
+  const KeyContext key = localKeyAt(plan, pattern->resolution_tick);
+  const bool leading_tone = rule_helpers::isLeadingTone(resolved_pitch, plan);
+  // The leading tone against the minor third: four semitones, spelled as a diminished fourth.
+  const auto misspelled = [&](std::uint8_t pitch) {
+    const int above_tonic = (pitch - key.tonic_pc + 12) % 12;
+    const int resolved_above = (resolved_pitch - key.tonic_pc + 12) % 12;
+    return key.is_minor &&
+           ((above_tonic == interval::kMajor7th && resolved_above == interval::kMinor3rd) ||
+            (above_tonic == interval::kMinor3rd && resolved_above == interval::kMajor7th));
+  };
+  // Whether the resolution tone, held or struck again, sounds free of these up to `until`.
+  const auto spelled_cleanly = [&](Tick until) {
+    for (std::size_t idx = 0; idx < texture.size(); ++idx) {
+      if (idx == held)
+        continue;
+      const TextureVoice& other = texture[idx];
+      if (soundsAny(other, next_beat, until,
+                    [&](std::uint8_t pitch) {
+                      return misspelled(pitch) ||
+                             rule_helpers::isCrossRelationPc(resolved_pitch, pitch, key.tonic_pc,
+                                                             key.is_minor) ||
+                             (other.voice < line.voice ? pitch < resolved_pitch
+                                                       : pitch > resolved_pitch);
+                    }) ||
+          (leading_tone && soundsRisingLeadingTone(other, resolved_pitch % 12, next_beat, until)))
+        return false;
+    }
+    return true;
+  };
+  const auto holds_cleanly = [&](Tick until) {
+    if (!spelled_cleanly(until))
+      return false;
+    // Read on every beat and at every tone another voice strikes under the hold.
+    std::vector<Tick> struck;
+    for (Tick tick = next_beat; tick < until; tick += kTicksPerBeat)
+      struck.push_back(tick);
+    for (std::size_t idx = 0; idx < texture.size() && next_beat < until; ++idx) {
+      if (idx != held)
+        collectOnsets(texture[idx], next_beat, until - 1, &struck);
+    }
+    for (const Tick tick : struck) {
+      const detail::PcMask chord = rule_helpers::chordPcsAt(plan, tick);
+      if (chord != 0 && (chord & detail::pcBit(resolved_pitch % 12)) == 0)
+        return false;
+      int bass = static_cast<int>(resolved_pitch);
+      for (std::size_t idx = 0; idx < texture.size(); ++idx) {
+        const int pitch = idx == held ? -1 : soundingTexturePitch(texture[idx], tick);
+        bass = pitch >= 0 ? std::min(bass, pitch) : bass;
+      }
+      for (std::size_t idx = 0; idx < texture.size(); ++idx) {
+        const int pitch = idx == held ? -1 : soundingTexturePitch(texture[idx], tick);
+        if (pitch >= 0 &&
+            !rule_helpers::isBassSensitiveConsonance(
+                resolved_pitch, static_cast<std::uint8_t>(pitch), static_cast<std::uint8_t>(bass)))
+          return false;
+      }
+    }
+    return true;
+  };
+  const auto moves_cleanly = [&](Tick onset) {
+    HeldToneFigure figure;
+    figure.preparation_tick = pattern->preparation_tick;
+    figure.suspension_tick = pattern->suspension_tick;
+    figure.resolution_tick = pattern->resolution_tick;
+    figure.end_tick = onset;
+    figure.held_pitch = pattern->suspension_pitch;
+    figure.resolution_pitch = resolved_pitch;
+    HeldToneFigure uncovered;
+    uncovered.preparation_tick = onset;
+    uncovered.end_tick = latest;
+    for (std::size_t idx = 0; idx < texture.size(); ++idx) {
+      if (idx == held)
+        continue;
+      const MotionFaults into_resumption = heldFaults(line, texture[idx], figure);
+      if (into_resumption.lower_bound(next_beat) != into_resumption.end() ||
+          !writtenFaults(line, texture[idx], uncovered).empty())
+        return false;
+    }
+    return true;
+  };
+
+  // The line's tone sounding at `tick`; null where it is silent.
+  const auto tone_at = [&](Tick tick) {
+    const MaterialNote* tone = nullptr;
+    for (const std::vector<MaterialNote>* part : line.parts) {
+      for (const MaterialNote& note : *part) {
+        if (tone == nullptr && note.start_tick <= tick && note.start_tick + note.duration > tick)
+          tone = &note;
+      }
+    }
+    return tone;
+  };
+  // A resolution tone struck again before the last onset is read as the hold it replaces.
+  const auto repeats_cleanly = [&](Tick onset) {
+    const MaterialNote* tone = tone_at(onset);
+    return onset >= latest || tone == nullptr || tone->pitch != resolved_pitch ||
+           spelled_cleanly(std::min(tone->start_tick + tone->duration, latest));
+  };
+
+  // From `onset` to its first onset at two beats or later the line neither stops nor crosses.
+  const auto carries_on = [&](Tick onset) {
+    Tick tick = onset;
+    while (tick < latest) {
+      const MaterialNote* tone = tone_at(tick);
+      if (tone == nullptr)
+        return false;
+      const Tick note_end = tone->start_tick + tone->duration;
+      for (std::size_t idx = 0; idx < texture.size(); ++idx) {
+        const TextureVoice& other = texture[idx];
+        if (idx != held &&
+            soundsAny(other, tick, std::min(note_end, latest), [&](std::uint8_t other_pitch) {
+              return other.voice < line.voice ? other_pitch < tone->pitch
+                                              : other_pitch > tone->pitch;
+            }))
+          return false;
+      }
+      tick = note_end;
+    }
+    return true;
+  };
+
+  Tick release_tick = 0;
+  for (const Tick onset : onsets) {
+    if (!carries_on(onset) || !singable(onset) || !holds_cleanly(onset) ||
+        !repeats_cleanly(onset) || !moves_cleanly(onset))
+      continue;
+    release_tick = onset;
+    const int step = std::abs(soundingTexturePitch(line, onset) - static_cast<int>(resolved_pitch));
+    if (step == 1 || step == 2)
+      break;
+  }
+  if (release_tick != 0) {
+    pattern->release_tick = release_tick;
+    pattern->resume_tick = release_tick;
+    return true;
+  }
+
+  const int reentry = soundingTexturePitch(line, two_beats);
+  if (rest == RestOffer::kNone || reentry < 0 || !singable(two_beats))
+    return false;
+  const int worst_rank = rest == RestOffer::kBattuta ? kMotionRankBattuta : kMotionRankClean;
+  for (std::size_t idx = 0; idx < texture.size(); ++idx) {
+    if (idx == held)
+      continue;
+    const int other_now = soundingTexturePitch(texture[idx], two_beats);
+    for (const Tick heard : {pattern->resolution_tick, next_beat - 1, two_beats - 1}) {
+      if (perfectMotionRank(static_cast<int>(resolved_pitch), reentry,
+                            soundingTexturePitch(texture[idx], heard), other_now) > worst_rank)
+        return false;
+    }
+  }
+  pattern->release_tick = next_beat;
+  pattern->resume_tick = two_beats;
   return true;
 }
 

@@ -8,6 +8,7 @@
 #include "composer/harmonic_plan.h"
 #include "composer/material.h"
 #include "composer/span.h"
+#include "composer/texture_helpers.h"
 #include "composer/voice_intent.h"
 #include "composer/voice_plan.h"
 #include "core/basic_types.h"
@@ -280,6 +281,204 @@ TEST(DelayedResolutionTest, ReadsAStruckAgainToneWithoutASearchedSite) {
   // The middle voice alone makes it a dissonance again, and no suspension over the D.
   texture.middle[1].pitch = 55;
   EXPECT_EQ(read(nullptr), HeldToneReading::kIllegal);
+}
+
+// An F prepared on beat 4 is held over C major and resolves to E on beat 2; `line` is what
+// the interrupted voice had written from beat 3 on.
+struct Interrupted {
+  std::vector<MaterialNote> line;
+  std::vector<MaterialNote> middle = {makeNote(0, 3 * kBar, 55)};
+  std::vector<MaterialNote> bass = {makeNote(0, 3 * kBar, 36)};
+  HarmonicPlan plan;
+  SuspensionPattern pattern;
+
+  Interrupted() {
+    plan.chords.push_back(ChordEvent{});
+    pattern.preparation_tick = kBar - kBeat;
+    pattern.suspension_tick = kBar;
+    pattern.resolution_tick = kBar + kBeat;
+    pattern.preparation_pitch = pattern.suspension_pitch = 65;
+    pattern.resolution_pitch = 64;
+  }
+  bool planned(RestOffer rest = RestOffer::kClean) {
+    return planResumption(plan, {{0, {&line}}, {1, {&middle}}, {2, {&bass}}}, 0, rest, &pattern);
+  }
+  // The tick the line goes on at without a rest, or 0.
+  Tick goesOnAt() {
+    return planned() && pattern.release_tick == pattern.resume_tick ? pattern.resume_tick : 0;
+  }
+};
+
+constexpr Tick kThirdBeat = kBar + 2 * kBeat;
+constexpr Tick kFourthBeat = kBar + 3 * kBeat;
+
+TEST(PlanResumptionTest, StepsOnAtOnceWhereTheLineLiesAStepAway) {
+  Interrupted site;
+  site.line = {makeNote(kThirdBeat, kBeat, 62), makeNote(kFourthBeat, kBeat, 60)};
+  EXPECT_EQ(site.goesOnAt(), kThirdBeat);
+}
+
+TEST(PlanResumptionTest, TiesIntoTheBeatToReachTheToneAStepAway) {
+  // The third beat opens on G; its second sixteenth is the F above the held E.
+  Interrupted site;
+  constexpr Tick kSixteenth = kBeat / 4;
+  site.line = {makeNote(kThirdBeat, kSixteenth, 67), makeNote(kThirdBeat + kSixteenth, kBeat, 65),
+               makeNote(kFourthBeat + kSixteenth, kSixteenth, 60)};
+  EXPECT_EQ(site.goesOnAt(), kThirdBeat + kSixteenth);
+}
+
+TEST(PlanResumptionTest, HoldsToTheNextToneWhereNoneLiesAStepAway) {
+  for (const std::uint8_t pitch : {std::uint8_t{67}, std::uint8_t{64}}) {
+    Interrupted site;
+    site.line = {makeNote(kThirdBeat, kBeat, pitch), makeNote(kFourthBeat, kBeat, 60)};
+    EXPECT_EQ(site.goesOnAt(), kFourthBeat) << static_cast<int>(pitch);
+  }
+}
+
+TEST(PlanResumptionTest, HoldsRatherThanStepIntoAParallel) {
+  // Under E-D the middle voice moves A-G: a pair of fifths. The held E covers it.
+  Interrupted site;
+  site.line = {makeNote(kThirdBeat, kBeat, 62), makeNote(kFourthBeat, kBeat, 65)};
+  site.middle = {makeNote(0, kThirdBeat, 57), makeNote(kThirdBeat, 2 * kBeat, 55)};
+  EXPECT_EQ(site.goesOnAt(), kFourthBeat);
+}
+
+TEST(PlanResumptionTest, HoldsPastTheFourthBeatToTheLinesNextOnset) {
+  Interrupted site;
+  site.line = {makeNote(kThirdBeat - kBeat / 2, 2 * kBeat, 62),
+               makeNote(kFourthBeat + kBeat / 2, kBeat / 2, 60)};
+  EXPECT_EQ(site.goesOnAt(), kFourthBeat + kBeat / 2);
+}
+
+TEST(PlanResumptionTest, LeapsOnWhereTheHeldResolutionWouldTurnDissonant) {
+  Interrupted site;
+  site.line = {makeNote(kThirdBeat, kBeat, 67), makeNote(kFourthBeat, kBeat, 65)};
+  site.bass = {makeNote(0, kThirdBeat, 36), makeNote(kThirdBeat, 2 * kBeat, 41)};
+  EXPECT_EQ(site.goesOnAt(), kThirdBeat);
+}
+
+// The bass moves to F on the third beat, so the E cannot be held there, and the line has
+// nothing to go on with before the fourth.
+struct InterruptedOverMovingBass : Interrupted {
+  InterruptedOverMovingBass() {
+    line = {makeNote(kFourthBeat, kBeat, 65)};
+    bass = {makeNote(0, kThirdBeat, 36), makeNote(kThirdBeat, 2 * kBeat, 41)};
+  }
+};
+
+TEST(PlanResumptionTest, RestsABeatWhereNoTonePermitsGoingOn) {
+  InterruptedOverMovingBass site;
+  site.line = {makeNote(kFourthBeat, kBeat, 62)};
+  EXPECT_FALSE(site.planned(RestOffer::kNone));
+  ASSERT_TRUE(site.planned());
+  EXPECT_EQ(site.pattern.release_tick, kThirdBeat);
+  EXPECT_EQ(site.pattern.resume_tick, kFourthBeat);
+}
+
+TEST(PlanResumptionTest, ReentersAfterARestOnAToneHeldOverTheBeat) {
+  InterruptedOverMovingBass site;
+  site.line = {makeNote(kThirdBeat + kBeat / 2, kBeat, 62),
+               makeNote(kFourthBeat + kBeat / 2, kBeat / 2, 60)};
+  EXPECT_FALSE(site.planned(RestOffer::kNone));
+  ASSERT_TRUE(site.planned());
+  EXPECT_EQ(site.pattern.release_tick, kThirdBeat);
+  EXPECT_EQ(site.pattern.resume_tick, kFourthBeat);
+}
+
+TEST(PlanResumptionTest, ReentersByABattutaOnlyWhereOffered) {
+  // Across the rest the line falls E-C while the middle voice rises G-C, onto an octave.
+  InterruptedOverMovingBass site;
+  site.line = {makeNote(kFourthBeat, kBeat, 60)};
+  site.middle = {makeNote(0, kFourthBeat, 43), makeNote(kFourthBeat, kBeat, 48)};
+  EXPECT_FALSE(site.planned());
+  ASSERT_TRUE(site.planned(RestOffer::kBattuta));
+  EXPECT_EQ(site.pattern.resume_tick, kFourthBeat);
+}
+
+TEST(PlanResumptionTest, RefusesAPerfectIntervalHeardAcrossTheRest) {
+  // The E sounded an octave above the middle voice; both reach F after the rest.
+  InterruptedOverMovingBass site;
+  site.middle = {makeNote(0, kThirdBeat, 52), makeNote(kFourthBeat, kBeat, 53)};
+  EXPECT_FALSE(site.planned(RestOffer::kBattuta));
+  EXPECT_EQ(site.pattern.resume_tick, 0u) << "written only on success";
+}
+
+TEST(PlanResumptionTest, PassesOverAToneTheLineStopsAfter) {
+  Interrupted site;
+  site.line = {makeNote(kThirdBeat, kBeat / 2, 62), makeNote(kFourthBeat, kBeat, 60)};
+  EXPECT_EQ(site.goesOnAt(), kFourthBeat);
+}
+
+TEST(PlanResumptionTest, PassesOverAToneThatCrossesAnotherVoice) {
+  Interrupted site;
+  site.line = {makeNote(kThirdBeat, kBeat, 62), makeNote(kFourthBeat, kBeat, 65)};
+  site.middle = {makeNote(0, 3 * kBar, 64)};
+  EXPECT_EQ(site.goesOnAt(), kFourthBeat);
+}
+
+// B resolved over G major in C minor, held on under a moving middle voice.
+struct HeldLeadingTone : Interrupted {
+  HeldLeadingTone() {
+    plan.is_minor = true;
+    plan.chords[0].root_pc = 7;
+    pattern.preparation_pitch = pattern.suspension_pitch = 72;
+    pattern.resolution_pitch = 71;
+    line = {makeNote(kFourthBeat, kBeat, 72)};
+    bass = {makeNote(0, 3 * kBar, 43)};
+  }
+  bool holdsUnder(std::uint8_t second, std::uint8_t last = 57) {
+    middle = {makeNote(0, kThirdBeat, 62), makeNote(kThirdBeat, kBeat / 2, 62),
+              makeNote(kThirdBeat + kBeat / 2, kBeat, second),
+              makeNote(kFourthBeat + kBeat / 2, kBeat, last)};
+    return planned(RestOffer::kNone);
+  }
+};
+
+TEST(PlanResumptionTest, RefusesALeadingToneHeldAgainstTheMinorThird) {
+  EXPECT_TRUE(HeldLeadingTone{}.holdsUnder(62));
+  EXPECT_FALSE(HeldLeadingTone{}.holdsUnder(63));
+}
+
+TEST(PlanResumptionTest, RefusesAHoldThatTurnsDissonantOffTheBeat) {
+  EXPECT_FALSE(HeldLeadingTone{}.holdsUnder(65));
+}
+
+TEST(PlanResumptionTest, RefusesADoubledLeadingToneOnlyWhereTheOtherVoiceRaisesIt) {
+  EXPECT_FALSE(HeldLeadingTone{}.holdsUnder(59, 60));
+  EXPECT_TRUE(HeldLeadingTone{}.holdsUnder(59, 57));
+}
+
+TEST(PlanResumptionTest, ReadsAResolutionToneStruckAgainAsAHold) {
+  for (const std::uint8_t last : {std::uint8_t{60}, std::uint8_t{57}}) {
+    HeldLeadingTone site;
+    site.line = {makeNote(kThirdBeat, kBeat, 71), makeNote(kFourthBeat, kBeat, 72)};
+    EXPECT_EQ(site.holdsUnder(59, last), last == 57);
+  }
+}
+
+TEST(PlanResumptionTest, RefusesALineThatNeverGoesOn) {
+  Interrupted site;
+  EXPECT_FALSE(site.planned(RestOffer::kBattuta));
+}
+
+TEST(PlanResumptionTest, TheInstalledSpanEndsWhereTheLineResumes) {
+  InterruptedOverMovingBass site;
+  site.line = {makeNote(kFourthBeat, kBeat, 62)};
+  ASSERT_TRUE(site.planned());
+  Material material;
+  VoicePlan voices;
+  Span span;
+  span.end_tick = 2 * kBar;
+  span.intent = VoiceIntent::TrioVoiceCarrier;
+  voices.spans.push_back(span);
+  ASSERT_TRUE(installSuspensionCarrier(material, voices, site.pattern));
+  ASSERT_EQ(voices.spans.size(), 3u);
+  EXPECT_EQ(voices.spans[1].intent, VoiceIntent::SuspensionCarrier);
+  EXPECT_EQ(voices.spans[1].end_tick, kFourthBeat);
+  EXPECT_EQ(voices.spans[2].start_tick, kFourthBeat);
+  EXPECT_EQ(voices.spans[2].end_tick, 2 * kBar);
+  site.pattern.resume_tick = 0;
+  EXPECT_FALSE(installSuspensionCarrier(material, voices, site.pattern)) << "no way on planned";
 }
 
 }  // namespace

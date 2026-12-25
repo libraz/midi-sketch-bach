@@ -256,11 +256,12 @@ std::vector<Candidate> CandidateSearch::enumerate(const Span& span,
       held.satisfied_rules = declaredSuspensionNoteBits(material.suspension_patterns, span.voice,
                                                         held.start_tick, held.duration, held.pitch);
       out.push_back(held);
-      // A one-beat resolution is followed by an explicit one-beat rest before the
-      // original carrier resumes; installSuspensionCarrier reserves that window.
+      // The resolution sounds until the original carrier resumes.
       Candidate res;
       res.start_tick = pattern.resolution_tick;
-      res.duration = kQuarter;
+      res.duration = pattern.release_tick > pattern.resolution_tick
+                         ? pattern.release_tick - pattern.resolution_tick
+                         : kQuarter;
       res.pitch = pattern.resolution_pitch;
       res.score = 1.0f;
       res.satisfied_rules = declaredSuspensionNoteBits(material.suspension_patterns, span.voice,

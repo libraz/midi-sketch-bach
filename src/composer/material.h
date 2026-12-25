@@ -158,6 +158,10 @@ struct SuspensionPattern {
   std::uint8_t suspension_pitch = 0;
   std::uint8_t resolution_pitch = 0;
   VoiceId voice = 0;
+  // Carrier-replayed figures only: end of the resolution (0 = one beat long), and where the
+  // interrupted line sounds again. They differ only across a rest.
+  Tick release_tick = 0;
+  Tick resume_tick = 0;
 };
 
 // One doubling: two voices carrying a single line, the second an exact

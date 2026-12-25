@@ -85,11 +85,10 @@ void markDominantSevenths(std::vector<detail::ChordSpec>& plan,
 bool installSuspensionCarrier(Material& material, VoicePlan& voice_plan,
                               const SuspensionPattern& pattern) {
   if (pattern.preparation_tick >= pattern.suspension_tick ||
-      pattern.suspension_tick >= pattern.resolution_tick)
+      pattern.suspension_tick >= pattern.resolution_tick ||
+      pattern.resolution_tick >= pattern.release_tick || pattern.release_tick > pattern.resume_tick)
     return false;
-  // Resolution occupies one beat, then a one-beat rest completes the
-  // two-beat figure before the original carrier resumes.
-  const Tick carrier_end = pattern.resolution_tick + 2 * kTicksPerBeat;
+  const Tick carrier_end = pattern.resume_tick;
   std::size_t containing = voice_plan.spans.size();
   SpanId next_id = 0;
   for (std::size_t i = 0; i < voice_plan.spans.size(); ++i) {

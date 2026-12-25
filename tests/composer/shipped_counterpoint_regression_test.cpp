@@ -1672,7 +1672,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // Block order, shape phase and bass route drawn per piece; the grid seeds
     // reach other plans: battuta 20 -> 26, anti 4 -> 1, hidden 114 -> 115,
     // successions 35768 -> 36078.
-    {FormType::TrioSonata, 0, 0, 115, 26, 1, 0, 4, 2, 1, 36078, {2, 4, 3, 0}},
+    // A voice goes on after a delayed resolution instead of resting out its figure:
+    // successions 36078 -> 36638.
+    {FormType::TrioSonata, 0, 0, 115, 26, 1, 0, 4, 2, 1, 36638, {2, 4, 3, 0}},
     // The tone before an arrival is re-aimed over a bass pinned to a single
     // octave, and where the consonant window for that re-aim comes back empty it
     // widens to admit a passing dissonance rather than let the parallel ship;
@@ -1758,7 +1760,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // The last quarter of a plain bar takes a step tone in and out: hidden 37 -> 34,
     // successions 17807 -> 17844.
     // Ornament groups read as their authored tone: fourths 12 -> 10.
-    {FormType::ChoralePrelude, 0, 0, 34, 12, 0, 0, 3, 2, 0, 17844, {6, 0, 2, 2}},
+    // A voice goes on after a delayed resolution instead of resting out its figure: hidden
+    // 34 -> 33, successions 17844 -> 17928.
+    {FormType::ChoralePrelude, 0, 0, 33, 12, 0, 0, 3, 2, 0, 17928, {6, 0, 2, 2}},
     // Most of this form's parallel octaves are deliberate: the opening octave
     // cascade states its gesture high, an octave lower, then doubled in V0 and
     // V1 across a descending scale, which is a parallel octave on every one of
