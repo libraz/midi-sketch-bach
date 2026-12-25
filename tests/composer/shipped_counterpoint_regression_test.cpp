@@ -1460,7 +1460,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // A declared cadential six-four is judged by its composed resolution: held 152 -> 88
     // (64 exempt).
     // Ornament groups read as their authored tone: fourths 114 -> 111.
-    {FormType::Fugue, 0, 0, 20, 26, 0, 0, 2, 2, 0, 51369, {87, 14, 5, 5}},
+    // An ornament that brings a perfect-motion fault or a cross relation yields to its written
+    // tone: successions 51369 -> 51365.
+    {FormType::Fugue, 0, 0, 20, 26, 0, 0, 2, 2, 0, 51365, {87, 14, 5, 5}},
     // The fugue half is assembled by the same section builder as the bare fugue,
     // so every closure above holds here unchanged. The prelude half writes its
     // two voices through the same parallel-aware wave: its bass support tone is
@@ -1572,7 +1574,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // The final tonic sits on the lower C, so the compass shift no longer drops two body bass
     // bars an octave and a composed battuta sounds: hidden 18 -> 16, battuta 12 -> 13.
     // Ornament groups read as their authored tone: fourths 32 -> 37.
-    {FormType::PreludeAndFugue, 0, 0, 16, 13, 0, 0, 3, 2, 0, 31968, {29, 4, 4, 0}},
+    // An ornament that brings a perfect-motion fault or a cross relation yields to its written
+    // tone: successions 31968 -> 31942.
+    {FormType::PreludeAndFugue, 0, 0, 16, 13, 0, 0, 3, 2, 0, 31942, {29, 4, 4, 0}},
     // Its hidden column is the one with room, and with a denominator in the row
     // that can be said as a rate rather than as a ratio to some other form. Both
     // operands are the columns below rather than figures restated here: a
@@ -1914,7 +1918,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // successions 25773 -> 25740.
     // Free-section bar heads take no cross relation with a sounding voice: successions
     // 25740 -> 25719.
-    {FormType::ToccataAndFugue, 84, 84, 11, 1, 0, 7, 2, 1, 0, 25719, {9, 3, 0, 0}},
+    // An ornament that brings a perfect-motion fault or a cross relation yields to its written
+    // tone: successions 25719 -> 25695.
+    {FormType::ToccataAndFugue, 84, 84, 11, 1, 0, 7, 2, 1, 0, 25695, {9, 3, 0, 0}},
     // The counter figuration is one continuous voice across the ground cycles
     // and is read as one at every seam; its oscillation tones rank a hidden
     // perfect below a true one; the cadential suspension is chosen against the
@@ -2148,7 +2154,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // successions 30873 -> 30885.
     // The free section's top voice stays under the ceiling its arc cycle has opened:
     // successions 30861 -> 30823.
-    {FormType::FantasiaAndFugue, 0, 0, 15, 1, 16, 0, 2, 1, 1, 30823, {12, 6, 0, 0}},
+    // An ornament that brings a perfect-motion fault or a cross relation yields to its written
+    // tone: successions 30823 -> 30666.
+    {FormType::FantasiaAndFugue, 0, 0, 15, 1, 16, 0, 2, 1, 1, 30666, {12, 6, 0, 0}},
     {FormType::CelloPrelude, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0, 0, 0, 0}},
     // Two voices only, so an arrival on a perfect interval meets a fixed bass
     // with no third part to hide behind. No true parallel of either class
@@ -2611,7 +2619,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // Ornament groups read as their authored tone: fourths 897 -> 916.
     // The ornament ceiling is the instrument's top read in the composed frame of the placed key:
     // successions 505829 -> 505847.
-    {FormType::Fugue, 0, 0, 138, 168, 0, 0, 4, 3, 0, 505847, {724, 79, 73, 40}},
+    // An ornament that brings a perfect-motion fault or a cross relation yields to its written
+    // tone: successions 505847 -> 505612.
+    {FormType::Fugue, 0, 0, 138, 168, 0, 0, 4, 3, 0, 505612, {724, 79, 73, 40}},
     // The fugue half carries the same choices and the prelude half adds no true
     // parallel of its own at any length. Its hidden column is the one that rises
     // with the beat anchor's contrary tier reaching past the bar head, and the
@@ -2732,7 +2742,10 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // Ornament groups read as their authored tone: fourths 619 -> 649.
     // The ornament ceiling is the instrument's top read in the composed frame of the placed key:
     // successions 647533 -> 647575.
-    {FormType::PreludeAndFugue, 0, 0, 129, 114, 0, 0, 4, 3, 0, 647575, {480, 56, 87, 26}},
+    // An ornament that brings a perfect-motion fault or a cross relation yields to its written
+    // tone: successions 647575 -> 647348, and two composed battutas it had
+    // covered sound: battuta 114 -> 116.
+    {FormType::PreludeAndFugue, 0, 0, 129, 116, 0, 0, 4, 3, 0, 647348, {480, 56, 87, 26}},
 }};
 
 // Sweeps `entry`'s form at every shipped length and compares it against the row's pins.
@@ -2818,8 +2831,12 @@ TEST(ShippedCounterpointRatchet, PerfectMotionMatchesPinnedCountsAtEveryLength) 
 // RATCHET: as above, for the sectional forms, whose free section is laid out per bar of its own
 // length, so its pedal, punctuation and register work reach bars the natural length never has.
 constexpr std::array<LengthCeiling, 2> kSectionalLengthCeilings = {{
-    {FormType::ToccataAndFugue, 336, 336, 41, 1, 0, 7, 2, 1, 0, 295258, {56, 14, 0, 0}},
-    {FormType::FantasiaAndFugue, 0, 0, 59, 1, 40, 0, 2, 1, 1, 331183, {71, 26, 0, 0}},
+    // An ornament that brings a perfect-motion fault or a cross relation yields to its written
+    // tone: successions 295258 -> 295062.
+    {FormType::ToccataAndFugue, 336, 336, 41, 1, 0, 7, 2, 1, 0, 295062, {56, 14, 0, 0}},
+    // An ornament that brings a perfect-motion fault or a cross relation yields to its written
+    // tone: successions 331183 -> 330229.
+    {FormType::FantasiaAndFugue, 0, 0, 59, 1, 40, 0, 2, 1, 1, 330229, {71, 26, 0, 0}},
 }};
 
 TEST(ShippedCounterpointRatchet, SectionalFormsMatchPinnedCountsAtEveryLength) {

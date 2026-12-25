@@ -221,6 +221,18 @@ void ThemeToneRegistry::record(Tick tick, VoiceId voice, int pitch, Tick duratio
   tones_.push_back(ThemeTone{tick, duration, voice, pitch});
 }
 
+void ThemeToneRegistry::replaceTone(VoiceId voice, Tick tick, const std::vector<NoteEvent>& tones) {
+  const auto struck = std::find_if(tones_.begin(), tones_.end(), [&](const ThemeTone& tone) {
+    return tone.voice == voice && tone.tick == tick;
+  });
+  if (struck == tones_.end() || tones.empty())
+    return;
+  *struck = ThemeTone{tones.front().start_tick, tones.front().duration, voice,
+                      static_cast<int>(tones.front().pitch)};
+  for (std::size_t idx = 1; idx < tones.size(); ++idx)
+    record(tones[idx].start_tick, voice, static_cast<int>(tones[idx].pitch), tones[idx].duration);
+}
+
 int ThemeToneRegistry::soundingPitchInVoice(VoiceId voice, Tick tick) const {
   int pitch = -1;
   // Signed sentinel: Tick is unsigned, so a Tick(-1) start would wrap to the

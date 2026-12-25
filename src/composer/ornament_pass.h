@@ -81,6 +81,11 @@ namespace bach::composer {
 //     span: total piece duration never changes, and no ornament tone leaves
 //     the original note's diatonic neighbourhood or crosses above the
 //     next-higher voice's concurrent pitch.
+//   * No tone a figure adds forms a perfect-motion fault or a cross relation with
+//     another voice, heard across a rest shorter than two bars as well as without
+//     one. An auxiliary that would contradict an inflection another voice sounds
+//     takes that inflection where a step of the figure still reaches it; any other
+//     such figure is not placed.
 //
 // Density (number of ornaments placed) is driven by the character's
 // ornament_density (CharacterProfile) scaled by instrument:

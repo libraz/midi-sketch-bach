@@ -860,6 +860,103 @@ TEST(OrnamentPassTest, SlideFillsRisingLeapArrival) {
   EXPECT_TRUE(found) << "no slide fired across the seed family";
 }
 
+// Two lines that strike together, rest, and strike together again: the upper one from 71
+// to 76, the bass from 47 to `bass_arrival`. Counts the slides the pass puts under the 76s.
+int slidesIntoArrivals(int bass_arrival, Tick gap) {
+  int slides = 0;
+  for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+    ComposeResult r;
+    for (int phrase = 0; phrase < 4; ++phrase) {
+      const Tick start = barToTick(4 * phrase);
+      for (const NoteEvent& note :
+           {makeNote(start, kTicksPerBeat, 71, 0), makeNote(start, kTicksPerBeat, 47, 1),
+            makeNote(start + gap, kTicksPerBeat * 2, 76, 0),
+            makeNote(start + gap, kTicksPerBeat * 2, static_cast<std::uint8_t>(bass_arrival), 1)}) {
+        r.notes.push_back(note);
+        r.provenance.push_back(composeProv(note.voice));
+      }
+    }
+    r.tracks = Renderer{}.render(r.notes);
+    OrnamentParams p = baseParams();  // Playful: the slide belongs to its vocabulary.
+    p.seed = seed;
+    applyOrnamentPass(r, p, kNoSuspensions);
+    for (const NoteEvent& note : r.notes) {
+      slides += note.voice == 0 && note.source == BachNoteSource::Ornament && note.pitch == 72 &&
+                        note.start_tick % barToTick(4) == gap
+                    ? 1
+                    : 0;
+    }
+  }
+  return slides;
+}
+
+// The slide under 76 opens on 72, so 71 -> 72 over a bass 47 -> 48 is a parallel octave the
+// written 71 -> 76 does not form. The rest between the strikes does not hide it.
+TEST(OrnamentPassTest, SlideFormsNoParallelAcrossARest) {
+  EXPECT_EQ(slidesIntoArrivals(/*bass_arrival=*/48, /*gap=*/kTicksPerBeat * 2), 0);
+  EXPECT_GT(slidesIntoArrivals(/*bass_arrival=*/45, /*gap=*/kTicksPerBeat * 2), 0);
+}
+
+// Lines silent for two bars or longer are heard as new entries, and the slide stands.
+TEST(OrnamentPassTest, SlideAfterALongRestAnswersForNoParallel) {
+  EXPECT_EQ(slidesIntoArrivals(/*bass_arrival=*/48, /*gap=*/kTicksPerBar * 2), 0);
+  EXPECT_GT(slidesIntoArrivals(/*bass_arrival=*/48, /*gap=*/kTicksPerBar * 2 + kTicksPerBeat), 0);
+}
+
+// Upper-line ornament tones of a C major piece in half notes 76 and 72 over a held `bass`.
+std::vector<NoteEvent> ornamentsOverHeldBass(std::uint8_t bass) {
+  HarmonicPlan plan;
+  std::vector<NoteEvent> tones;
+  for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+    ComposeResult r;
+    for (int bar = 0; bar < 16; ++bar) {
+      for (const NoteEvent& note :
+           {makeNote(barToTick(bar), kTicksPerBar, bass, 1),
+            makeNote(barToTick(bar), kTicksPerBeat * 2, 76, 0),
+            makeNote(barToTick(bar) + kTicksPerBeat * 2, kTicksPerBeat * 2, 72, 0)}) {
+        r.notes.push_back(note);
+        r.provenance.push_back(composeProv(note.voice));
+      }
+    }
+    r.tracks = Renderer{}.render(r.notes);
+    OrnamentParams p = baseParams();
+    p.character = SubjectCharacter::Noble;  // turns on the half notes.
+    p.harmonic_plan = &plan;
+    p.seed = seed;
+    applyOrnamentPass(r, p, kNoSuspensions);
+    for (const NoteEvent& note : r.notes) {
+      if (note.voice == 0 && note.source == BachNoteSource::Ornament)
+        tones.push_back(note);
+    }
+  }
+  return tones;
+}
+
+int countPitch(const std::vector<NoteEvent>& tones, int pitch) {
+  return static_cast<int>(std::count_if(tones.begin(), tones.end(), [&](const NoteEvent& note) {
+    return static_cast<int>(note.pitch) == pitch;
+  }));
+}
+
+// A turn on 76 takes F natural above it, or F sharp where the bass holds F sharp.
+TEST(OrnamentPassTest, AuxiliaryTakesTheInflectionAnotherVoiceSounds) {
+  const std::vector<NoteEvent> over_natural = ornamentsOverHeldBass(41);
+  EXPECT_GT(countPitch(over_natural, 77), 0);
+  EXPECT_EQ(countPitch(over_natural, 78), 0);
+  const std::vector<NoteEvent> over_sharp = ornamentsOverHeldBass(42);
+  EXPECT_EQ(countPitch(over_sharp, 77), 0);
+  EXPECT_GT(countPitch(over_sharp, 78), 0);
+}
+
+// Over a held D sharp the auxiliary above 72 would have to be D sharp, an augmented
+// second away, so 72 stays plain; the turn on 76 still reaches D sharp below it.
+TEST(OrnamentPassTest, FigureWithNoAgreeingAuxiliaryIsNotPlaced) {
+  const std::vector<NoteEvent> tones = ornamentsOverHeldBass(39);
+  EXPECT_EQ(countPitch(tones, 74), 0);
+  EXPECT_EQ(countPitch(tones, 72), 0);
+  EXPECT_GT(countPitch(tones, 75), 0);
+}
+
 // The character x vocabulary design table, observed at phrase-boundary sites
 // across a seed family. Group sizes identify the figure: 2 = appoggiatura,
 // 3 = mordent (or slide -- distinguished by motion), 4 = turn, 5+ = trill.
@@ -2029,6 +2126,32 @@ TEST(OrnamentPassTest, TrioSonataOrnamentCountsFollowCharacterDensity) {
     EXPECT_LE(sites[1], sites[3]) << "seed " << seed;
     EXPECT_LE(sites[2], sites[3]) << "seed " << seed;
     EXPECT_GT(sites[3], 0u) << "seed " << seed;
+  }
+}
+
+// The guards read no step out of a figure, because every figure closes on the written tone.
+TEST(OrnamentPassTest, EveryFigureClosesOnTheWrittenToneInShippedForms) {
+  for (const FormType form : kAllForms) {
+    std::size_t figures = 0;
+    for (const SubjectCharacter character : kAllCharacters) {
+      if (!isFormCharacterCompatible(form, character))
+        continue;
+      for (std::uint32_t seed = 1; seed <= 3; ++seed) {
+        ComposeResult plain;
+        ComposeResult decorated;
+        Tick tpb = 0;
+        ASSERT_TRUE(decorateShippedForm(form, character, seed, &plain, &decorated, &tpb))
+            << formTypeToString(form) << " " << subjectCharacterToString(character) << " seed "
+            << seed;
+        for (const OrnamentFigure& fig : ornamentFigures(decorated)) {
+          ++figures;
+          EXPECT_EQ(fig.notes.back().pitch, fig.authored_pitch)
+              << formTypeToString(form) << " " << subjectCharacterToString(character) << " seed "
+              << seed << " voice " << int{fig.voice} << " tick " << fig.authored_start;
+        }
+      }
+    }
+    EXPECT_GT(figures, 0u) << formTypeToString(form) << " ships no figure to read";
   }
 }
 

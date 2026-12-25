@@ -253,6 +253,11 @@ class ThemeToneRegistry {
   /// the right sounding pitch at any onset, not only beat onsets.
   void record(Tick tick, VoiceId voice, int pitch, Tick duration);
 
+  /// @brief Put `tones` in place of the tone `voice` strikes at `tick`.
+  ///
+  /// Nothing changes when `voice` strikes nothing there or `tones` is empty.
+  void replaceTone(VoiceId voice, Tick tick, const std::vector<NoteEvent>& tones);
+
   /// @brief Pitch sounding in `voice` at `tick`, or -1 when the voice is silent.
   ///
   /// Returns the latest-onset note of `voice` whose [start, start+duration)

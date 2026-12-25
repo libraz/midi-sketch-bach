@@ -704,6 +704,29 @@ TEST(TextureHelpersTest, LineRankReadsAUnisonFromEitherLine) {
   EXPECT_EQ(ranks_against(64)[63 - kLo], 0) << "contrary steps hide nothing";
 }
 
+TEST(TextureHelpersTest, ReplacedToneSoundsAsItsFigure) {
+  ThemeToneRegistry registry;
+  registry.record(0, /*voice=*/0, 72, 480);
+  registry.record(0, /*voice=*/1, 48, 480);
+  NoteEvent upper;
+  upper.start_tick = 0;
+  upper.duration = 120;
+  upper.pitch = 74;
+  NoteEvent written = upper;
+  written.start_tick = 120;
+  written.duration = 360;
+  written.pitch = 72;
+  registry.replaceTone(/*voice=*/0, /*tick=*/0, {upper, written});
+  EXPECT_EQ(registry.soundingPitchInVoice(0, 0), 74);
+  EXPECT_EQ(registry.soundingPitchInVoice(0, 120), 72);
+  EXPECT_EQ(registry.soundingPitchInVoice(1, 0), 48);
+  // No tone of voice 0 is struck at 240, and an empty figure replaces nothing.
+  registry.replaceTone(/*voice=*/0, /*tick=*/240, {upper});
+  registry.replaceTone(/*voice=*/1, /*tick=*/0, {});
+  EXPECT_EQ(registry.soundingPitchInVoice(0, 240), 72);
+  EXPECT_EQ(registry.soundingPitchInVoice(1, 0), 48);
+}
+
 TEST(TextureHelpersTest, HearAcrossRestsReadsOnlyVoicesInsideTheRest) {
   ThemeToneRegistry registry;
   registry.record(/*tick=*/0, /*voice=*/0, /*pitch=*/77, /*duration=*/480);

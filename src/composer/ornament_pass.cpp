@@ -2,12 +2,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
 #include <optional>
 #include <vector>
 
+#include "composer/arrival_relief.h"
 #include "composer/character_profile.h"
 #include "composer/expression_events.h"
 #include "composer/form_director.h"
@@ -687,7 +689,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     return false;
   };
 
-  // Voices present, for the motion-level parallel guard below.
+  // Voices present, for the per-voice guards below.
   std::array<bool, 16> voice_present{};
   for (const NoteEvent& n : result.notes) {
     if (n.voice < 16) {
@@ -695,107 +697,88 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     }
   }
 
-  // Sounding pitch of voice `v` at `tick` in the final picture: the notes
-  // already emitted this pass (including committed ornament sub-notes) plus
-  // the not-yet-processed tail of the original list. Latest onset wins,
-  // mirroring the union-onset sampling the validator uses.
-  auto sounding_in_voice = [&](VoiceId v, Tick tick, std::size_t tail_begin) -> int {
-    int best_pitch = -1;
-    Tick best_start = 0;  // valid only while best_pitch >= 0 (Tick is unsigned).
-    auto scan = [&](const NoteEvent& n) {
-      if (n.voice != v) {
-        return;
-      }
-      if (n.start_tick <= tick && tick < n.start_tick + n.duration &&
-          (best_pitch < 0 || n.start_tick >= best_start)) {
-        best_start = n.start_tick;
-        best_pitch = static_cast<int>(n.pitch);
-      }
-    };
-    for (const NoteEvent& n : out_notes) {
-      scan(n);
-    }
-    for (std::size_t j = tail_begin; j < result.notes.size(); ++j) {
-      scan(result.notes[j]);
-    }
-    return best_pitch;
-  };
+  // The pass's own picture of the texture as it ships, gone when it returns: every
+  // tone plain until its figure is admitted.
+  ThemeToneRegistry sounding;
+  VoiceId num_voices = 0;
+  for (const NoteEvent& note : result.notes) {
+    sounding.record(note.start_tick, note.voice, static_cast<int>(note.pitch), note.duration);
+    num_voices = std::max(num_voices, static_cast<VoiceId>(note.voice + 1));
+  }
 
-  // Motion-level perfect-arrival guard. The window check above only compares
-  // ornament BASE pitches, but an ornament run can track another voice's moving
-  // line -- Material sixteenths, or another ornament's sub-notes -- in parallel
-  // fifths/octaves transition by transition (the bases can sit at any
-  // interval). Walk every transition the expansion would create: sub-note to
-  // sub-note, plus the entry/exit transitions where the expansion changes the
-  // arrival or departure tone. Suppress the ornament (stay plain) when any of
-  // them forms a perfect arrival against any other voice.
-  //
-  // All three arrival classes are tested, not similar motion alone. An
-  // expansion that opens on the upper neighbour REPLACES the arrival tone the
-  // form builder chose and judged, so the leap into it is the ornament's own
-  // and the contrary-motion arrivals are as much its doing as the similar ones.
-  // Those two classes are what a form whose budget closes them rejects outright,
-  // and the guard has to cover the same ground the gate does or the pass can
-  // ship a fault the piece is failed for. Stepwise decoration cannot reach
-  // either class -- both require the arriving voice to leap -- so the trills and
-  // mordents that make up most of the pass are untouched by the widening.
-  auto expansion_forms_perfect_arrival = [&](const Expansion& cand_exp, const NoteEvent& base,
-                                             std::size_t idx) {
-    struct Transition {
-      int from;
-      int to;
-      Tick at;
-    };
-    std::vector<Transition> transitions;
-    for (std::size_t s = 0; s + 1 < cand_exp.notes.size(); ++s) {
-      transitions.push_back({static_cast<int>(cand_exp.notes[s].pitch),
-                             static_cast<int>(cand_exp.notes[s + 1].pitch),
-                             cand_exp.notes[s + 1].start_tick});
-    }
-    if (!cand_exp.notes.empty() &&
-        cand_exp.notes.front().pitch != base.pitch) {  // changed arrival tone.
-      const int own_prev = sounding_in_voice(base.voice, base.start_tick - 1, idx + 1);
-      if (own_prev >= 0) {
-        transitions.push_back(
-            {own_prev, static_cast<int>(cand_exp.notes.front().pitch), base.start_tick});
-      }
-    }
-    if (!cand_exp.notes.empty() &&
-        cand_exp.notes.back().pitch != base.pitch) {  // changed departure tone.
-      const NoteEvent* next_own = nullptr;
-      for (std::size_t j = idx + 1; j < result.notes.size(); ++j) {
-        const NoteEvent& n = result.notes[j];
-        if (n.voice == base.voice && n.start_tick >= base.start_tick + base.duration &&
-            (next_own == nullptr || n.start_tick < next_own->start_tick)) {
-          next_own = &n;
-        }
-      }
-      if (next_own != nullptr) {
-        transitions.push_back({static_cast<int>(cand_exp.notes.back().pitch),
-                               static_cast<int>(next_own->pitch), next_own->start_tick});
-      }
-    }
-    for (const Transition& tr : transitions) {
-      if (tr.from == tr.to) {
-        continue;
-      }
-      for (VoiceId v = 0; v < static_cast<VoiceId>(voice_present.size()); ++v) {
-        if (!voice_present[v] || v == base.voice) {
-          continue;
-        }
-        const int other_curr = sounding_in_voice(v, tr.at, idx + 1);
-        if (other_curr < 0) {
-          continue;
-        }
-        const int other_prev = sounding_in_voice(v, tr.at - 1, idx + 1);
-        if (formsPerfectParallel(tr.from, tr.to, other_prev, other_curr) ||
-            formsAntiParallelPerfect(tr.from, tr.to, other_prev, other_curr) ||
-            formsBattuta(tr.from, tr.to, other_prev, other_curr)) {
+  // Heard-fault guard. A figure replaces the arrival tone the form builder judged
+  // and adds tones nothing has judged, so each is read as the shipped counters
+  // read it: the step into it against every voice's motion, and the tone itself
+  // for a cross relation. A line is heard on across a rest shorter than two bars.
+  // Every figure closes on the written tone, asserted where one is admitted, so its
+  // departure stays the builder's.
+  // A cross relation the written tone forms by being struck again is not read.
+  const Tick longest_rest = 2 * tpb;
+  std::vector<ConcurrentMotion> motions;
+  std::vector<HeardTone> heard_tones;
+  const auto forms_cross_relation = [&](const NoteEvent& tone) {
+    if (params.harmonic_plan == nullptr)
+      return false;
+    sounding.tonesHeardAgainst(tone.start_tick, tone.duration, tone.voice, num_voices, heard_tones);
+    return formsCrossRelation(static_cast<int>(tone.pitch), heard_tones, *params.harmonic_plan);
+  };
+  const auto expansion_adds_heard_fault = [&](const Expansion& cand_exp, const NoteEvent& base) {
+    motions.assign(
+        1, ConcurrentMotion{base.voice,
+                            sounding.soundingPitchInVoice(base.voice, base.start_tick - 1), 0});
+    sounding.hearAcrossRests(base.start_tick, longest_rest, motions);
+    int from = motions.front().prev;
+    for (const NoteEvent& tone : cand_exp.notes) {
+      const int pitch = static_cast<int>(tone.pitch);
+      const bool written_arrival = tone.start_tick == base.start_tick && tone.pitch == base.pitch;
+      if (from >= 0 && from != pitch && !written_arrival) {
+        sounding.motionsIntoOnset(tone.start_tick, base.voice, num_voices, motions);
+        sounding.hearAcrossRests(tone.start_tick, longest_rest, motions);
+        if (perfectFaultRank(from, pitch, motions) != 0)
           return true;
-        }
       }
+      if (tone.pitch != base.pitch && forms_cross_relation(tone))
+        return true;
+      from = pitch;
     }
     return false;
+  };
+
+  // The figure with each auxiliary that forms a cross relation taking the inflection
+  // the other voice sounds. Empty when none does, or when that inflection would open
+  // a step of the figure past a whole tone.
+  const auto respelled_as_heard = [&](const Expansion& cand_exp, const NoteEvent& base) {
+    Expansion respelled = cand_exp;
+    bool changed = false;
+    for (std::size_t idx = 0; idx < respelled.notes.size(); ++idx) {
+      const NoteEvent tone = respelled.notes[idx];
+      if (tone.pitch == base.pitch || !forms_cross_relation(tone))
+        continue;
+      const KeyContext key = localKeyAt(*params.harmonic_plan, tone.start_tick);
+      const auto agreeing =
+          std::find_if(heard_tones.begin(), heard_tones.end(), [&](const HeardTone& other) {
+            const int semis = ((other.pitch - tone.pitch) % 12 + 12) % 12;
+            return (semis == 1 || semis == 11) &&
+                   rule_helpers::isCrossRelationPc(static_cast<std::uint8_t>(tone.pitch % 12),
+                                                   static_cast<std::uint8_t>(other.pitch % 12),
+                                                   key.tonic_pc, key.is_minor);
+          });
+      if (agreeing == heard_tones.end())
+        return Expansion{};
+      const int step = ((agreeing->pitch - tone.pitch) % 12 + 12) % 12 == 1 ? 1 : -1;
+      for (NoteEvent& same : respelled.notes) {
+        if (same.pitch == tone.pitch)
+          same.pitch = static_cast<std::uint8_t>(tone.pitch + step);
+      }
+      changed = true;
+    }
+    for (std::size_t idx = 1; idx < respelled.notes.size(); ++idx) {
+      const int step = std::abs(static_cast<int>(respelled.notes[idx].pitch) -
+                                static_cast<int>(respelled.notes[idx - 1].pitch));
+      if (step == 0 || step > 2)
+        return Expansion{};
+    }
+    return changed ? respelled : Expansion{};
   };
 
   // Sustained-dissonance guard. An expansion may replace the arrival tone
@@ -807,8 +790,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
   // sub-note would hold a sharp interval class (1, 6 or 11) against any
   // sounding voice for a quarter note or longer; shorter decoration tones
   // (32nd/16th neighbours) pass untouched.
-  auto expansion_sustains_dissonance = [&](const Expansion& cand_exp, const NoteEvent& base,
-                                           std::size_t idx) {
+  auto expansion_sustains_dissonance = [&](const Expansion& cand_exp, const NoteEvent& base) {
     constexpr Tick kSlot = duration::kSixteenthNote;
     const int sustain_slots = static_cast<int>(kQuarter / kSlot);
     for (const NoteEvent& sub : cand_exp.notes) {
@@ -821,7 +803,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
         }
         int run = 0;
         for (Tick t = sub.start_tick; t < sub.start_tick + sub.duration; t += kSlot) {
-          const int other = sounding_in_voice(v, t, idx + 1);
+          const int other = sounding.soundingPitchInVoice(v, t);
           bool sharp = false;
           if (other >= 0) {
             const int ic = std::abs(static_cast<int>(sub.pitch) - other) % 12;
@@ -845,8 +827,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
   // drop it below a lower part -- and the per-tick order V0 >= V1 >= V2 is not
   // re-checked after this pass, so the crossing ships. Suppress the ornament
   // rather than trim the tone: the decoration is optional, the order is not.
-  auto expansion_crosses_voice = [&](const Expansion& cand_exp, const NoteEvent& base,
-                                     std::size_t idx) {
+  auto expansion_crosses_voice = [&](const Expansion& cand_exp, const NoteEvent& base) {
     for (const NoteEvent& sub : cand_exp.notes) {
       if (sub.pitch == base.pitch) {
         continue;  // unchanged tone: already ordered where the base was placed.
@@ -855,7 +836,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
         if (!voice_present[v] || v == base.voice) {
           continue;
         }
-        const int other = sounding_in_voice(v, sub.start_tick, idx + 1);
+        const int other = sounding.soundingPitchInVoice(v, sub.start_tick);
         if (other < 0) {
           continue;
         }
@@ -878,8 +859,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     if (voice_present[voice])
       present_voices.push_back(voice);
   }
-  auto expansion_moves_suspension_read = [&](const Expansion& cand_exp, const NoteEvent& base,
-                                             std::size_t idx) {
+  auto expansion_moves_suspension_read = [&](const Expansion& cand_exp, const NoteEvent& base) {
     const Tick base_end = base.start_tick + base.duration;
     for (const SuspensionPattern& pattern : declared_suspensions) {
       if (pattern.voice == base.voice)
@@ -898,7 +878,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
               present_voices, pattern.voice, tick, [&](VoiceId other, Tick at) {
                 if (other == base.voice)
                   return own_pitch;
-                return std::max(sounding_in_voice(other, at, idx + 1), 0);
+                return std::max(sounding.soundingPitchInVoice(other, at), 0);
               });
         };
         if (read(static_cast<int>(base.pitch)) != read(figured))
@@ -1236,16 +1216,18 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
         if (static_cast<int>(ornament.pitch) <= ornament_floor)
           return true;
       }
-      return clashes_committed_ornament(note) ||
-             expansion_forms_perfect_arrival(cand_exp, note, idx) ||
-             expansion_sustains_dissonance(cand_exp, note, idx) ||
-             expansion_crosses_voice(cand_exp, note, idx) ||
-             expansion_moves_suspension_read(cand_exp, note, idx);
+      return clashes_committed_ornament(note) || expansion_adds_heard_fault(cand_exp, note) ||
+             expansion_sustains_dissonance(cand_exp, note) ||
+             expansion_crosses_voice(cand_exp, note) ||
+             expansion_moves_suspension_read(cand_exp, note);
     };
     if (!exp.notes.empty() && refused(exp)) {
-      exp.notes.clear();
-      if (!cadence_fallback.notes.empty() && !refused(cadence_fallback))
-        exp = std::move(cadence_fallback);
+      exp = respelled_as_heard(exp, note);
+      if (exp.notes.empty() || refused(exp)) {
+        exp.notes.clear();
+        if (!cadence_fallback.notes.empty() && !refused(cadence_fallback))
+          exp = std::move(cadence_fallback);
+      }
     }
 
     if (exp.notes.empty()) {
@@ -1255,6 +1237,8 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     }
     committed_ornaments.push_back({note.voice, note.start_tick, note.start_tick + note.duration,
                                    static_cast<int>(note.pitch)});
+    assert(exp.notes.back().pitch == note.pitch);
+    sounding.replaceTone(note.voice, note.start_tick, exp.notes);
 
     // Expand: each ornament sub-note inherits the original note's provenance
     // (span_id, voice_intent) but is re-sourced as Ornament so the post-pass
