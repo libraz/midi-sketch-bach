@@ -8,6 +8,7 @@
 /// The helper decides whether one site is legal and rewrites its two notes. The builder
 /// names the lines that may be held, the beats offered, and which admitted site is taken.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -16,6 +17,7 @@
 #include "composer/material.h"
 #include "composer/voice_plan.h"
 #include "core/basic_types.h"
+#include "core/pitch_utils.h"
 
 namespace bach::composer {
 
@@ -104,7 +106,54 @@ enum class RestOffer {
   kNone,     // No rest.
   kClean,    // A rest whose re-entry forms no perfect-motion fault.
   kBattuta,  // One that may also arrive on an octave by a fall in contrary motion.
+  kHidden,   // One that may also arrive on a perfect interval by similar motion.
 };
+
+/// @brief Tones a line can reach within an octave of both the tones it is cut at.
+struct SpliceBand {
+  int low;
+  int high;
+};
+
+inline SpliceBand spliceBand(int before, int after) {
+  return {std::max(before, after) - interval::kOctave, std::min(before, after) + interval::kOctave};
+}
+
+/// @brief Whether no two voices form a perfect-motion fault from the entry of the preparation
+///        to the resolution, the figure sounding in the held voice.
+/// @param texture Every sounding voice's material, the held voice as authored.
+/// @param held Index into `texture` of the suspended voice.
+/// @param pattern The figure up to its resolution.
+bool arrivesCleanly(const std::vector<TextureVoice>& texture, std::size_t held,
+                    const SuspensionPattern& pattern);
+
+/// @brief Whether a tone sounded by one line over [from_tick, to_tick) is uncrossed by the other
+///        voices and free of a cross relation, a diminished fourth and a doubled leading tone
+///        that rises in the other voice.
+///
+/// @param plan The harmony the melodic predicates read.
+/// @param texture Every sounding voice's material around the tone.
+/// @param line Index into `texture` of the line that sounds it.
+/// @param pitch The tone.
+/// @param from_tick Where it starts.
+/// @param to_tick Where it stops.
+bool soundsFreeOfOthers(const HarmonicPlan& plan, const std::vector<TextureVoice>& texture,
+                        std::size_t line, std::uint8_t pitch, Tick from_tick, Tick to_tick);
+
+/// @brief Whether `pitch` is the leading tone of the key at `tick`, over a dominant chord.
+/// @param plan The harmony; the key and the chord are read at `tick`.
+/// @param tick Where the tone is met.
+/// @param pitch The tone.
+bool isLeadingToneOverDominant(const HarmonicPlan& plan, Tick tick, int pitch);
+
+/// @brief Whether every leading tone the line sounds over a dominant chord in
+///        [from_tick, to_tick) goes on, without a rest, to the tonic a semitone above.
+/// @param plan The harmony; the key and the chord are read where each tone is met.
+/// @param line The line as it would ship, past `to_tick` too.
+/// @param from_tick Where the reading starts.
+/// @param to_tick Where it stops.
+bool leadingTonesRise(const HarmonicPlan& plan, const TextureVoice& line, Tick from_tick,
+                      Tick to_tick);
 
 /// @brief Find a clean way on from an installed suspension for the line it interrupts.
 ///
@@ -117,10 +166,9 @@ enum class RestOffer {
 ///      tone heard before the rest. Callers offer it only after every design without a rest.
 /// A way is clean when no motion up to that last onset forms a perfect-motion fault and the
 /// line goes on by no forbidden interval and none wider than an octave. A held resolution must
-/// also be a tone of the chord, consonant with every tone struck under it, uncrossed, and free
-/// of a cross relation, a diminished fourth and a doubled leading tone that rises in the other
-/// voice; the same goes for a resolution tone the line strikes again. A line that goes on
-/// earlier must neither stop nor cross before that last onset.
+/// also be a tone of the chord, consonant with every tone struck under it and free of the
+/// other voices (soundsFreeOfOthers); the last goes for a resolution tone the line strikes again
+/// too. A line that goes on earlier must neither stop nor cross before that last onset.
 ///
 /// @param plan The harmony the melodic predicates read.
 /// @param texture Every sounding voice's material around the figure as it would ship, the
@@ -128,9 +176,14 @@ enum class RestOffer {
 /// @param held Index into `texture` of the suspended voice.
 /// @param rest Whether the third way is offered, and what its re-entry may form.
 /// @param[in,out] pattern The figure; its release and resume ticks are written on success.
+/// @param sung_through Whether a way on without a rest is also read as one line: it starts on no
+///        tone off the beat that is dissonant over the bass, takes no forbidden interval up to the
+///        line's onset at two beats, and leadingTonesRise holds before that onset, the
+///        resolution included. Held into the line's last tone, that one is the caller's to answer.
 /// @return False when no way is clean; the figure should not be installed then.
 bool planResumption(const HarmonicPlan& plan, const std::vector<TextureVoice>& texture,
-                    std::size_t held, RestOffer rest, SuspensionPattern* pattern);
+                    std::size_t held, RestOffer rest, SuspensionPattern* pattern,
+                    bool sung_through = false);
 
 }  // namespace bach::composer
 

@@ -306,6 +306,7 @@ struct Interrupted {
   std::vector<MaterialNote> bass = {makeNote(0, 3 * kBar, 36)};
   HarmonicPlan plan;
   SuspensionPattern pattern;
+  bool sung_through = false;
 
   Interrupted() {
     plan.chords.push_back(ChordEvent{});
@@ -316,7 +317,8 @@ struct Interrupted {
     pattern.resolution_pitch = 64;
   }
   bool planned(RestOffer rest = RestOffer::kClean) {
-    return planResumption(plan, {{0, {&line}}, {1, {&middle}}, {2, {&bass}}}, 0, rest, &pattern);
+    return planResumption(plan, {{0, {&line}}, {1, {&middle}}, {2, {&bass}}}, 0, rest, &pattern,
+                          sung_through);
   }
   // The tick the line goes on at without a rest, or 0.
   Tick goesOnAt() {
@@ -331,6 +333,74 @@ TEST(PlanResumptionTest, StepsOnAtOnceWhereTheLineLiesAStepAway) {
   Interrupted site;
   site.line = {makeNote(kThirdBeat, kBeat, 62), makeNote(kFourthBeat, kBeat, 60)};
   EXPECT_EQ(site.goesOnAt(), kThirdBeat);
+}
+
+// Under a dominant from the third beat on, a leading tone goes to the tonic above it.
+TEST(LeadingTonesRiseTest, ReadsEachToneUnderADominantAndTheToneAfterIt) {
+  HarmonicPlan plan;
+  ChordEvent tonic;
+  ChordEvent dominant;
+  dominant.start_tick = kThirdBeat;
+  dominant.root_pc = 7;
+  plan.chords = {tonic, dominant};
+  std::vector<MaterialNote> notes = {makeNote(kThirdBeat, kBeat, 71),
+                                     makeNote(kFourthBeat, kBeat, 72)};
+  const TextureVoice line{0, {&notes}};
+  EXPECT_TRUE(leadingTonesRise(plan, line, kThirdBeat, kFourthBeat));
+  notes[1].pitch = 67;
+  EXPECT_FALSE(leadingTonesRise(plan, line, kThirdBeat, kFourthBeat));
+  // A rest after it answers nothing either.
+  notes[1] = makeNote(kFourthBeat + kBeat / 2, kBeat, 72);
+  EXPECT_FALSE(leadingTonesRise(plan, line, kThirdBeat, kFourthBeat));
+  // Over the tonic chord, and past the end of the reading, it is free.
+  notes[1] = makeNote(kFourthBeat, kBeat, 67);
+  plan.chords.pop_back();
+  EXPECT_TRUE(leadingTonesRise(plan, line, kThirdBeat, kFourthBeat));
+  dominant.start_tick = kFourthBeat;
+  plan.chords.push_back(dominant);
+  notes[1].pitch = 71;
+  EXPECT_TRUE(leadingTonesRise(plan, line, kThirdBeat, kFourthBeat));
+}
+
+// Read as one line, a way on starts on no off-beat tone dissonant over the bass.
+TEST(PlanResumptionTest, SungThroughRefusesADissonanceStruckOffTheBeat) {
+  Interrupted site;
+  site.line = {makeNote(kThirdBeat + kBeat / 2, kBeat / 2, 65), makeNote(kFourthBeat, kBeat, 60)};
+  EXPECT_EQ(site.goesOnAt(), kThirdBeat + kBeat / 2);
+  site.sung_through = true;
+  EXPECT_EQ(site.goesOnAt(), kFourthBeat);
+  // Over A the same F is a sixth.
+  site.bass[0].pitch = 33;
+  EXPECT_EQ(site.goesOnAt(), kThirdBeat + kBeat / 2);
+}
+
+// Nor does it take a tritone between two of the line's own tones further on.
+TEST(PlanResumptionTest, SungThroughRefusesAForbiddenIntervalBeforeTheLastOnset) {
+  Interrupted site;
+  site.line = {makeNote(kThirdBeat, kBeat, 62), makeNote(kFourthBeat, kBeat, 56)};
+  EXPECT_EQ(site.goesOnAt(), kThirdBeat);
+  site.sung_through = true;
+  EXPECT_EQ(site.goesOnAt(), kFourthBeat);
+  site.line[1].pitch = 57;
+  EXPECT_EQ(site.goesOnAt(), kThirdBeat);
+}
+
+// A resolution that is the leading tone over its dominant goes on to the tonic only; held into
+// the line's last tone, it is left to the caller.
+TEST(PlanResumptionTest, SungThroughTakesALeadingToneToTheTonic) {
+  Interrupted site;
+  site.plan.chords[0].root_pc = 7;
+  site.bass[0].pitch = 43;
+  site.pattern.preparation_pitch = site.pattern.suspension_pitch = 72;
+  site.pattern.resolution_pitch = 71;
+  site.line = {makeNote(kThirdBeat, kBeat, 69), makeNote(kFourthBeat, kBeat, 72)};
+  EXPECT_EQ(site.goesOnAt(), kThirdBeat);
+  site.sung_through = true;
+  EXPECT_EQ(site.goesOnAt(), kFourthBeat);
+  site.line = {makeNote(kFourthBeat, kBeat, 74)};
+  EXPECT_EQ(site.goesOnAt(), kFourthBeat);
+  site.line.push_back(makeNote(kFourthBeat + kBeat, kBeat, 72));
+  EXPECT_EQ(site.goesOnAt(), 0u);
 }
 
 TEST(PlanResumptionTest, TiesIntoTheBeatToReachTheToneAStepAway) {
@@ -408,6 +478,37 @@ TEST(PlanResumptionTest, ReentersByABattutaOnlyWhereOffered) {
   EXPECT_FALSE(site.planned());
   ASSERT_TRUE(site.planned(RestOffer::kBattuta));
   EXPECT_EQ(site.pattern.resume_tick, kFourthBeat);
+}
+
+TEST(PlanResumptionTest, ReentersByAHiddenPerfectOnlyWhereOffered) {
+  // Across the rest the line falls E-C and the middle voice A-C, both onto an octave.
+  InterruptedOverMovingBass site;
+  site.line = {makeNote(kFourthBeat, kBeat, 60)};
+  site.middle = {makeNote(0, kFourthBeat, 57), makeNote(kFourthBeat, kBeat, 48)};
+  EXPECT_FALSE(site.planned(RestOffer::kBattuta));
+  ASSERT_TRUE(site.planned(RestOffer::kHidden));
+  EXPECT_EQ(site.pattern.resume_tick, kFourthBeat);
+}
+
+TEST(ArrivesCleanlyTest, ReadsEveryPairFromTheEntryToTheResolution) {
+  Interrupted site;
+  site.line = {makeNote(0, kBar - kBeat, 60)};
+  const auto arrives = [&]() {
+    return arrivesCleanly({{0, {&site.line}}, {1, {&site.middle}}, {2, {&site.bass}}}, 0,
+                          site.pattern);
+  };
+  EXPECT_TRUE(arrives());
+  // The line enters its F from C while the middle voice rises to an F as well.
+  site.middle = {makeNote(0, kBar - kBeat, 51), makeNote(kBar - kBeat, 2 * kBar, 53)};
+  EXPECT_FALSE(arrives());
+  // The two other voices rise a fifth together under the held tone.
+  site.middle = {makeNote(0, kBar, 55), makeNote(kBar, 2 * kBar, 57)};
+  site.bass = {makeNote(0, kBar, 36), makeNote(kBar, 2 * kBar, 38)};
+  EXPECT_FALSE(arrives());
+  // The same step after the resolution is past the figure.
+  site.middle = {makeNote(0, kThirdBeat, 55), makeNote(kThirdBeat, kBar, 57)};
+  site.bass = {makeNote(0, kThirdBeat, 36), makeNote(kThirdBeat, kBar, 38)};
+  EXPECT_TRUE(arrives());
 }
 
 TEST(PlanResumptionTest, RefusesAPerfectIntervalHeardAcrossTheRest) {

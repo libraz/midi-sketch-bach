@@ -2157,10 +2157,9 @@ HarnessFixture buildTrioSonataForm(const ResolvedRequest& req) {
       // that fits -- returns a valid 7-6/4-3/9-8 an octave above the resuming
       // carrier, which is still an audible remote leap and is discarded, losing
       // the cadential suspension entirely.
-      const int splice_lo = std::max(middle_before, middle_after) - 12;
-      const int splice_hi = std::min(middle_before, middle_after) + 12;
-      const int design_lo = std::max(std::max(bass_prep, held_bass) + 1, splice_lo);
-      const int design_hi = std::min(ceiling, splice_hi);
+      const SpliceBand splice = spliceBand(middle_before, middle_after);
+      const int design_lo = std::max(std::max(bass_prep, held_bass) + 1, splice.low);
+      const int design_hi = std::min(ceiling, splice.high);
       struct Design {
         SuspensionPattern pattern;
         std::vector<MaterialNote> bass;

@@ -31,6 +31,7 @@
 
 #include "composer/chord_voicing.h"
 #include "composer/composer.h"
+#include "composer/delayed_resolution.h"
 #include "composer/figuration.h"
 #include "composer/form_director.h"
 #include "composer/harmonic_plan.h"
@@ -1184,6 +1185,301 @@ TEST(GroundVariationPassacaglia, ClosingSuspensionResolvesToADominantChordTone) 
       }
     }
   }
+}
+
+// The close goes from its resolution to the tonic without a rest, but for the few where every way
+// on brings a fault, and sounds the leading tone in one voice only. Where the top would double it,
+// the top falls to the tonic from the supertonic instead, over the leading tone of the middle line
+// and not in parallel with the ground.
+TEST(GroundVariationPassacaglia, ClosingSuspensionLeadsToTheTonicWithoutADoubledLeadingTone) {
+  int closes = 0;
+  int resting = 0;
+  int supertonic_tops = 0;
+  for (bool minor : {false, true}) {
+    for (SubjectCharacter character : kCharacters) {
+      for (std::uint16_t bars : {24, 72, 128}) {
+        for (std::uint32_t seed = 1; seed <= 8; ++seed) {
+          const HarnessFixture fx = build(FormType::Passacaglia, seed, minor, bars, character);
+          const ComposeResult r = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+          const Tick final_bar = (bars - 1) * kTicksPerBar34;
+          const Tick resolution_tick = final_bar - 2 * kTicksPerBeat;
+          const auto pattern = std::find_if(
+              fx.material.suspension_patterns.begin(), fx.material.suspension_patterns.end(),
+              [&](const SuspensionPattern& each) {
+                return each.resume_tick != 0 && each.resolution_tick == resolution_tick;
+              });
+          if (pattern == fx.material.suspension_patterns.end())
+            continue;
+          ++closes;
+          if (pattern->release_tick != pattern->resume_tick) {
+            ++resting;
+            continue;
+          }
+          const std::string where = "minor " + std::to_string(minor) + " character " +
+                                    std::to_string(static_cast<int>(character)) + " bars " +
+                                    std::to_string(bars) + " seed " + std::to_string(seed);
+          for (Tick tick = resolution_tick; tick < final_bar; tick += kTicksPerBeat / 2) {
+            std::array<int, 3> pitches = {{-1, -1, -1}};
+            for (const NoteEvent& note : r.notes) {
+              if (note.voice < pitches.size() && note.start_tick <= tick &&
+                  tick < note.start_tick + note.duration)
+                pitches[note.voice] = note.pitch;
+            }
+            EXPECT_GE(pitches[1], 0) << where << " tick " << tick;
+            EXPECT_LE(std::count_if(pitches.begin(), pitches.end(),
+                                    [](int pitch) {
+                                      return pitch >= 0 && pitch % 12 == interval::kMajor7th;
+                                    }),
+                      1)
+                << where << " tick " << tick;
+            if (tick == resolution_tick && pitches[0] % 12 == interval::kMajor2nd &&
+                pitches[1] % 12 == interval::kMajor7th)
+              ++supertonic_tops;
+          }
+          const auto pitch_at = [&](VoiceId voice, Tick tick) {
+            for (const NoteEvent& note : r.notes) {
+              if (note.voice == voice && note.start_tick <= tick &&
+                  tick < note.start_tick + note.duration)
+                return static_cast<int>(note.pitch);
+            }
+            return -1;
+          };
+          EXPECT_FALSE(formsStrictPerfectParallel(
+              pitch_at(0, final_bar - 1), pitch_at(0, final_bar),
+              pitch_at(groundVoice(FormType::Passacaglia), final_bar - 1),
+              pitch_at(groundVoice(FormType::Passacaglia), final_bar)))
+              << where;
+        }
+      }
+    }
+  }
+  RecordProperty("closes", closes);
+  RecordProperty("resting", resting);
+  RecordProperty("supertonic_tops", supertonic_tops);
+  EXPECT_GT(closes, 0);
+  EXPECT_LE(resting * 5, closes);
+  EXPECT_GT(supertonic_tops, 0);
+}
+
+// A leading tone the middle line holds up to the final bar goes to the tonic above it. The chord's
+// third comes to the top by step instead, through the closing trill, in the notes that ship.
+TEST(GroundVariationPassacaglia, ALeadingToneHeldIntoTheFinalBarRisesToTheTonic) {
+  int held = 0;
+  for (bool minor : {false, true}) {
+    for (SubjectCharacter character : kCharacters) {
+      for (std::uint16_t bars : {24, 48, 128}) {
+        for (std::uint32_t seed = 1; seed <= 8; ++seed) {
+          ComposeRequest request;
+          request.form = FormType::Passacaglia;
+          request.is_minor = minor;
+          request.character = character;
+          request.target_bars = bars;
+          request.seed = seed;
+          const test::ProductGateResult gate = test::runProductGate(request);
+          ASSERT_TRUE(gate.built);
+          const HarnessFixture& fx = gate.fixture;
+          const Tick final_bar = (bars - 1) * static_cast<Tick>(kTicksPerBar34);
+          const auto pattern = std::find_if(
+              fx.material.suspension_patterns.begin(), fx.material.suspension_patterns.end(),
+              [&](const SuspensionPattern& each) {
+                return each.release_tick == final_bar && each.resume_tick == final_bar &&
+                       each.resolution_pitch % 12 == interval::kMajor7th;
+              });
+          if (pattern == fx.material.suspension_patterns.end())
+            continue;
+          ++held;
+          const std::string where = "minor " + std::to_string(minor) + " character " +
+                                    std::to_string(static_cast<int>(character)) + " bars " +
+                                    std::to_string(bars) + " seed " + std::to_string(seed);
+          EXPECT_TRUE(gate.ships()) << where;
+          // Each voice's tones from the last beat of the dominant on, in time order.
+          const auto tones_of = [&](VoiceId voice) {
+            std::vector<NoteEvent> tones;
+            for (const NoteEvent& note : gate.shipped.notes) {
+              if (note.voice == voice &&
+                  note.start_tick + note.duration > final_bar - kTicksPerBeat)
+                tones.push_back(note);
+            }
+            std::sort(tones.begin(), tones.end(), [](const NoteEvent& lhs, const NoteEvent& rhs) {
+              return lhs.start_tick < rhs.start_tick;
+            });
+            return tones;
+          };
+          const std::vector<NoteEvent> top = tones_of(0);
+          const std::vector<NoteEvent> middle = tones_of(1);
+          ASSERT_GE(top.size(), 2u) << where;
+          ASSERT_EQ(middle.size(), 2u) << where;
+          EXPECT_EQ(middle[1].pitch, middle[0].pitch + 1) << where;
+          EXPECT_EQ(middle[1].start_tick, final_bar) << where;
+          EXPECT_EQ(top.back().start_tick, final_bar) << where;
+          const int third = top.back().pitch - middle[1].pitch;
+          EXPECT_GT(third, 0) << where;
+          EXPECT_TRUE(third % 12 == interval::kMinor3rd || third % 12 == interval::kMajor3rd)
+              << where;
+          for (std::size_t idx = 1; idx < top.size(); ++idx) {
+            const int step = std::abs(static_cast<int>(top[idx].pitch) - top[idx - 1].pitch);
+            EXPECT_TRUE(step == 1 || step == 2) << where << " by " << step;
+          }
+        }
+      }
+    }
+  }
+  RecordProperty("held", held);
+  EXPECT_GT(held, 0);
+}
+
+// With or without a figure, the closing dominant strikes its leading tone in one voice, and the
+// top stays above the middle line from there to the end.
+TEST(GroundVariationPassacaglia, EveryCloseStrikesOneLeadingToneUnderAnUncrossedTop) {
+  int closes = 0;
+  int bare = 0;
+  for (bool minor : {false, true}) {
+    for (SubjectCharacter character : kCharacters) {
+      for (std::uint16_t bars : {24, 48}) {
+        for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+          const HarnessFixture fx = build(FormType::Passacaglia, seed, minor, bars, character);
+          const ComposeResult r = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+          const Tick dominant_tick = (bars - 2) * static_cast<Tick>(kTicksPerBar34);
+          const std::string where = "minor " + std::to_string(minor) + " character " +
+                                    std::to_string(static_cast<int>(character)) + " bars " +
+                                    std::to_string(bars) + " seed " + std::to_string(seed);
+          ++closes;
+          bare += std::none_of(fx.material.suspension_patterns.begin(),
+                               fx.material.suspension_patterns.end(),
+                               [&](const SuspensionPattern& pattern) {
+                                 return pattern.suspension_tick == dominant_tick;
+                               });
+          const auto pitch_at = [&](VoiceId voice, Tick tick) {
+            for (const NoteEvent& note : r.notes) {
+              if (note.voice == voice && note.start_tick <= tick &&
+                  tick < note.start_tick + note.duration)
+                return static_cast<int>(note.pitch);
+            }
+            return -1;
+          };
+          const bool top_leads = pitch_at(0, dominant_tick) % 12 == interval::kMajor7th;
+          const bool middle_leads = pitch_at(1, dominant_tick) % 12 == interval::kMajor7th;
+          EXPECT_FALSE(top_leads && middle_leads) << where;
+          for (const NoteEvent& note : r.notes) {
+            if (note.start_tick < dominant_tick || note.voice > 1)
+              continue;
+            const int top = pitch_at(0, note.start_tick);
+            const int middle = pitch_at(1, note.start_tick);
+            if (top >= 0 && middle >= 0)
+              EXPECT_GT(top, middle) << where << " tick " << note.start_tick;
+          }
+        }
+      }
+    }
+  }
+  RecordProperty("closes", closes);
+  RecordProperty("bare", bare);
+  EXPECT_EQ(closes, 256);
+  EXPECT_GT(bare, 0);
+}
+
+// A middle line that goes on in the beat after an interior resolution takes a leading tone it
+// strikes over the dominant to the tonic, and so does a cadence that resolves on one. The
+// shortest form strikes none on its way on.
+TEST(GroundVariationPassacaglia, TheWayOnFromACadenceAnswersItsLeadingTones) {
+  int ways_on = 0;
+  int resolved_on_leading_tones = 0;
+  for (std::uint16_t bars : {48, 72, 96, 128}) {
+    int leading_tones = 0;
+    for (bool minor : {false, true}) {
+      for (SubjectCharacter character : kCharacters) {
+        for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+          const HarnessFixture fx = build(FormType::Passacaglia, seed, minor, bars, character);
+          ASSERT_FALSE(fx.material.trio_voices.empty());
+          std::vector<MaterialNote> notes = fx.material.trio_voices.front().notes;
+          const TextureVoice line{1, {&notes}};
+          for (const SuspensionPattern& pattern : fx.material.suspension_patterns) {
+            const Tick bar_head = pattern.resolution_tick + 2 * kTicksPerBeat;
+            if (pattern.resume_tick == 0 || pattern.release_tick != pattern.resume_tick)
+              continue;
+            if (isLeadingToneOverDominant(fx.harmony, pattern.resolution_tick,
+                                          pattern.resolution_pitch)) {
+              ++resolved_on_leading_tones;
+              EXPECT_EQ(soundingMaterialPitch(notes, pattern.release_tick),
+                        pattern.resolution_pitch + 1)
+                  << "minor " << minor << " character " << static_cast<int>(character) << " bars "
+                  << bars << " seed " << seed << " tick " << pattern.release_tick;
+            }
+            if (pattern.release_tick >= bar_head)
+              continue;
+            ++ways_on;
+            EXPECT_TRUE(leadingTonesRise(fx.harmony, line, pattern.release_tick, bar_head))
+                << "minor " << minor << " character " << static_cast<int>(character) << " bars "
+                << bars << " seed " << seed << " tick " << pattern.release_tick;
+            for (const MaterialNote& note : notes) {
+              const Tick tick = note.start_tick;
+              if (tick < pattern.release_tick || tick >= bar_head)
+                continue;
+              leading_tones += isLeadingToneOverDominant(fx.harmony, tick, note.pitch);
+            }
+          }
+        }
+      }
+    }
+    RecordProperty("leading_tones_" + std::to_string(bars), leading_tones);
+    EXPECT_GT(leading_tones, 0) << "bars " << bars;
+  }
+  RecordProperty("ways_on", ways_on);
+  RecordProperty("resolved_on_leading_tones", resolved_on_leading_tones);
+  EXPECT_GT(ways_on, 0);
+  EXPECT_GT(resolved_on_leading_tones, 0);
+}
+
+// An interior cadence whose line goes on stays in the register of the line it interrupts: its
+// first tone lies within an octave of the tone before it and its resolution within one of the
+// next bar head.
+// A cadence that rests may lie further off, but seldom does.
+TEST(GroundVariationPassacaglia, InteriorSuspensionsStayWithinAnOctaveOfTheirLine) {
+  int figures = 0;
+  int resting = 0;
+  int resting_outside = 0;
+  for (bool minor : {false, true}) {
+    for (SubjectCharacter character : kCharacters) {
+      for (std::uint32_t seed = 1; seed <= 8; ++seed) {
+        constexpr std::uint16_t kBars = 72;
+        const HarnessFixture fx = build(FormType::Passacaglia, seed, minor, kBars, character);
+        ASSERT_FALSE(fx.material.trio_voices.empty());
+        const std::vector<MaterialNote>& line = fx.material.trio_voices.front().notes;
+        for (const SuspensionPattern& pattern : fx.material.suspension_patterns) {
+          if (pattern.resume_tick == 0 ||
+              pattern.suspension_tick == (kBars - 2) * static_cast<Tick>(kTicksPerBar34))
+            continue;
+          const int before = soundingMaterialPitch(line, pattern.preparation_tick - 1);
+          const int after = soundingMaterialPitch(line, pattern.suspension_tick + kTicksPerBar34);
+          const std::string where = "minor " + std::to_string(minor) + " character " +
+                                    std::to_string(static_cast<int>(character)) + " seed " +
+                                    std::to_string(seed) + " tick " +
+                                    std::to_string(pattern.suspension_tick);
+          ASSERT_GE(before, 0) << where;
+          ASSERT_GE(after, 0) << where;
+          if (pattern.release_tick != pattern.resume_tick) {
+            ++resting;
+            resting_outside +=
+                std::abs(before - static_cast<int>(pattern.preparation_pitch)) >
+                    interval::kOctave ||
+                std::abs(after - static_cast<int>(pattern.resolution_pitch)) > interval::kOctave;
+            continue;
+          }
+          ++figures;
+          EXPECT_LE(std::abs(before - static_cast<int>(pattern.preparation_pitch)),
+                    interval::kOctave)
+              << where;
+          EXPECT_LE(std::abs(after - static_cast<int>(pattern.resolution_pitch)), interval::kOctave)
+              << where;
+        }
+      }
+    }
+  }
+  RecordProperty("figures", figures);
+  RecordProperty("resting", resting);
+  RecordProperty("resting_outside", resting_outside);
+  EXPECT_GT(figures, resting);
+  EXPECT_LE(resting_outside * 10, resting);
 }
 
 // The octave gate is closed for this form, so the shipped surface must carry no

@@ -2158,7 +2158,8 @@ HarnessFixture buildPassacagliaThreeVoice(const ResolvedRequest& req, int cycle_
       for (int idx = 0; idx < 3; ++idx) {
         MaterialNote step;
         step.start_tick = landing_tick + static_cast<Tick>(idx) * (kTicksPerBar34 / 6);
-        step.duration = kTicksPerBar34 / 6;
+        // The last tone sounds to the final bar line.
+        step.duration = idx == 2 ? static_cast<Tick>(kTicksPerBeat) : kTicksPerBar34 / 6;
         step.pitch = static_cast<std::uint8_t>(base + offsets[idx]);
         counter_notes.push_back(step);
       }
@@ -2845,6 +2846,216 @@ HarnessFixture buildGroundVariationForm(const ResolvedRequest& req, int cycle_ba
   return out;
 }
 
+/// @brief Append the notes of `notes` sounding in [from_tick, to_tick).
+void appendSounding(const std::vector<MaterialNote>& notes, Tick from_tick, Tick to_tick,
+                    std::vector<MaterialNote>* out) {
+  std::copy_if(notes.begin(), notes.end(), std::back_inserter(*out), [&](const MaterialNote& note) {
+    return note.start_tick < to_tick && note.start_tick + note.duration > from_tick;
+  });
+}
+
+/// @brief How the middle line goes on from a cadence, in the order an interior one tries them.
+///        A close tries the first alone.
+enum class WayOn : std::uint8_t {
+  kOwnTones,       // The line's own next tones, or the resolution held to the bar head.
+  kWrittenStep,    // A quarter written on a chord tone a step from the resolution.
+  kWrittenSkip,    // The same, a skip of up to a fifth from it.
+  kRest,           // A beat of rest, re-entered cleanly.
+  kRestOverFault,  // The same with a hidden re-entry, where the bare line writes a fault.
+  kBareRest,       // A beat of rest whatever the re-entry forms.
+};
+
+/// @brief The three lines around one cadence, the top as it would ship.
+struct CadenceLines {
+  std::vector<MaterialNote> top;
+  std::vector<MaterialNote> middle;
+  std::vector<MaterialNote> ground;
+
+  /// Points into these lines, which must outlive it.
+  std::vector<TextureVoice> texture() { return {{0, {&top}}, {1, {&middle}}, {2, {&ground}}}; }
+};
+
+/// @brief `notes` with the beat from `beat_tick` replaced by one quarter; a note sounding
+///        over the end of that beat is struck there.
+std::vector<MaterialNote> withWrittenBeat(const std::vector<MaterialNote>& notes, Tick beat_tick,
+                                          int pitch) {
+  const Tick beat_end = beat_tick + kTicksPerBeat;
+  std::vector<MaterialNote> out;
+  out.reserve(notes.size() + 1);
+  MaterialNote written;
+  written.start_tick = beat_tick;
+  written.duration = kTicksPerBeat;
+  written.pitch = static_cast<std::uint8_t>(pitch);
+  bool placed = false;
+  for (const MaterialNote& note : notes) {
+    const Tick note_end = note.start_tick + note.duration;
+    if (note.start_tick < beat_tick) {
+      out.push_back(note);
+      out.back().duration = std::min(note_end, beat_tick) - note.start_tick;
+    }
+    if (!placed && note_end > beat_tick) {
+      out.push_back(written);
+      placed = true;
+    }
+    if (note_end > beat_end) {
+      out.push_back(note);
+      out.back().start_tick = std::max(note.start_tick, beat_end);
+      out.back().duration = note_end - out.back().start_tick;
+    }
+  }
+  return out;
+}
+
+/// @brief Tones to write in the beat after a resolution, nearest first: steps from it, or
+///        skips up to a fifth. Equal distances go to the one nearer the tone that follows.
+std::vector<int> writtenBeatTones(WayOn way, int resolution, int following) {
+  std::vector<int> tones;
+  if (way == WayOn::kWrittenStep) {
+    tones = {resolution + 1, resolution - 1, resolution + 2, resolution - 2};
+  } else {
+    for (const int size :
+         {interval::kMinor3rd, interval::kMajor3rd, interval::kPerfect4th, interval::kPerfect5th}) {
+      tones.push_back(resolution + size);
+      tones.push_back(resolution - size);
+    }
+  }
+  std::stable_sort(tones.begin(), tones.end(), [&](int lhs, int rhs) {
+    if (way != WayOn::kWrittenStep && std::abs(lhs - resolution) != std::abs(rhs - resolution))
+      return std::abs(lhs - resolution) < std::abs(rhs - resolution);
+    return std::abs(lhs - following) < std::abs(rhs - following);
+  });
+  return tones;
+}
+
+/// @brief Lead the middle line on from a cadence by one way.
+///
+/// A written tone is a tone of the bar's chord on the beat, consonant there with both other
+/// lines and never a second leading tone; the running top may pass over it. It leads to the
+/// line's next tone by no forbidden interval and none past an octave. planResumption judges
+/// the rest, and reads every way on without a rest as one line.
+///
+/// @param plan The harmony the melodic predicates read.
+/// @param way The way tried.
+/// @param chord The cadence bar's chord.
+/// @param[in,out] lines The lines around the cadence; `middle` takes a written tone.
+/// @param[in,out] pattern The figure; its release and resume ticks are written on success.
+/// @return False when this way is not open; `lines` is unchanged then.
+bool leadOn(const HarmonicPlan& plan, WayOn way, const detail::ChordSpec& chord,
+            CadenceLines& lines, SuspensionPattern* pattern) {
+  const Tick next_beat = pattern->resolution_tick + kTicksPerBeat;
+  const Tick bar_head = next_beat + kTicksPerBeat;
+  const std::vector<const std::vector<MaterialNote>*> others = {&lines.top, &lines.ground};
+  if (way == WayOn::kBareRest) {
+    pattern->release_tick = next_beat;
+    pattern->resume_tick = bar_head;
+    return true;
+  }
+  if (way == WayOn::kOwnTones)
+    return planResumption(plan, lines.texture(), 1, RestOffer::kNone, pattern,
+                          /*sung_through=*/true);
+  if (way == WayOn::kRest)
+    return planResumption(plan, lines.texture(), 1, RestOffer::kClean, pattern,
+                          /*sung_through=*/true);
+  const int following = soundingMaterialPitch(lines.middle, bar_head);
+  if (following < 0)
+    return false;
+  if (way == WayOn::kRestOverFault) {
+    const int leaving = soundingMaterialPitch(lines.middle, bar_head - 1);
+    const bool bare_fault = std::any_of(others.begin(), others.end(), [&](const auto* other) {
+      const int other_now = soundingMaterialPitch(*other, bar_head);
+      return other_now >= 0 &&
+             perfectMotionRank(leaving, following, soundingMaterialPitch(*other, bar_head - 1),
+                               other_now) != kMotionRankClean;
+    });
+    return bare_fault && planResumption(plan, lines.texture(), 1, RestOffer::kHidden, pattern,
+                                        /*sung_through=*/true);
+  }
+
+  const int bass = soundingMaterialPitch(lines.ground, next_beat);
+  const auto stands = [&](int tone) {
+    const bool leading = rule_helpers::isLeadingTone(static_cast<std::uint8_t>(tone), plan);
+    return std::all_of(others.begin(), others.end(), [&](const auto* other) {
+      const int pitch = soundingMaterialPitch(*other, next_beat);
+      const bool doubled =
+          leading && std::any_of(other->begin(), other->end(), [&](const MaterialNote& note) {
+            return note.start_tick < bar_head && note.start_tick + note.duration > next_beat &&
+                   (note.pitch - tone) % 12 == 0;
+          });
+      return !doubled &&
+             (pitch < 0 || rule_helpers::isBassSensitiveConsonance(
+                               static_cast<std::uint8_t>(tone), static_cast<std::uint8_t>(pitch),
+                               static_cast<std::uint8_t>(bass < 0 ? tone : std::min(tone, bass))));
+    });
+  };
+  const detail::PcMask chord_tones = detail::chordPcMask(chord);
+  for (const int tone : writtenBeatTones(way, pattern->resolution_pitch, following)) {
+    if ((chord_tones & detail::pcBit(tone)) == 0 ||
+        std::abs(following - tone) > interval::kOctave ||
+        rule_helpers::isForbiddenMelodicLeap(static_cast<std::uint8_t>(tone),
+                                             static_cast<std::uint8_t>(following), plan, next_beat,
+                                             bar_head) ||
+        !stands(tone) ||
+        !soundsFreeOfOthers(plan, lines.texture(), 1, static_cast<std::uint8_t>(tone), next_beat,
+                            bar_head))
+      continue;
+    CadenceLines written = lines;
+    written.middle = withWrittenBeat(lines.middle, next_beat, tone);
+    SuspensionPattern led = *pattern;
+    if (!planResumption(plan, written.texture(), 1, RestOffer::kNone, &led,
+                        /*sung_through=*/true) ||
+        led.release_tick != next_beat)
+      continue;
+    *pattern = led;
+    lines.middle = std::move(written.middle);
+    return true;
+  }
+  return false;
+}
+
+/// @brief Another landing for the closing top: the tone struck on the resolution, and the
+///        final bar's, moved by these semitones.
+struct Landing {
+  Tick landing_tick = 0;
+  Tick final_tick = 0;
+  int shift = 0;
+  int final_shift = 0;
+};
+
+/// @brief `notes` of the top line with its closing landing moved.
+std::vector<MaterialNote> relanded(std::vector<MaterialNote> notes, const Landing& landing) {
+  for (MaterialNote& note : notes) {
+    if (note.start_tick == landing.landing_tick)
+      note.pitch = static_cast<std::uint8_t>(note.pitch + landing.shift);
+    else if (note.start_tick == landing.final_tick)
+      note.pitch = static_cast<std::uint8_t>(note.pitch + landing.final_shift);
+  }
+  return notes;
+}
+
+/// @brief What a closing top's tone at the dominant's head leaves unanswered.
+enum class TopFault : std::uint8_t {
+  kNone,
+  kSeventh,      // A second or seventh over the ground that does not fall by step.
+  kFourth,       // A fourth over the ground that does not fall by step.
+  kLeadingTone,  // A leading tone that does not rise to the tonic.
+};
+
+/// @brief Where the closing top moves by a seventh or by more than an octave.
+struct WideLeaps {
+  bool into = false;    ///< Onto its tone at the dominant's head.
+  bool out_of = false;  ///< Away from that tone.
+};
+
+/// @brief What a cadence search may offer.
+struct CadenceSearch {
+  Landing landing;
+  /// The line rests after the resolution and only the highest register of each type is read.
+  bool bare_rest = false;
+  /// The one fault the closing top may keep, and the wide leaps it may.
+  TopFault kept_fault = TopFault::kNone;
+  WideLeaps kept_leaps;
+};
+
 /// @brief A cadence figure and the top line it is voiced against, as they would ship.
 struct CadenceDesign {
   SuspensionPattern pattern;
@@ -2856,6 +3067,12 @@ struct CadenceDesign {
   int landing_offset = 0;
   /// The chord that must be declared a seventh to admit the preparation; -1 for none.
   std::ptrdiff_t seventh_event = -1;
+  Landing landing;
+  int written_pitch = -1;  ///< A quarter written at the release; -1 for none.
+  /// The final bar's tones where the middle line brings the leading tone to it; -1 for the
+  /// authored ones.
+  int final_top = -1;
+  int final_middle = -1;
 };
 
 /// @brief `notes` of the top line as `design` voices them.
@@ -2923,17 +3140,143 @@ std::vector<MaterialNote> voicedTop(const std::vector<MaterialNote>& notes,
   return rewritten;
 }
 
+/// @brief Take a leading tone the middle line holds up to the final bar to the tonic above it.
+///
+/// The chord's third, which the middle line would have leapt to, goes to the top by step.
+/// @param lines The lines around the close, the top as voiced.
+/// @param final_tick The final bar's head.
+/// @param manual_ceiling Highest tone the top may take.
+/// @param[in,out] design Its pattern is read; the final tones are written where they change.
+/// @return False where the third does not lie a step off or an arrival is not clean.
+bool answerLeadingToneAtTheEnd(const CadenceLines& lines, Tick final_tick, int manual_ceiling,
+                               CadenceDesign* design) {
+  const int leading = design->pattern.resolution_pitch;
+  const int authored = soundingMaterialPitch(lines.middle, final_tick);
+  if (design->pattern.release_tick != final_tick || leading % 12 != interval::kMajor7th ||
+      authored < 0 || authored % 12 == 0)
+    return true;
+  const int tonic = leading + 1;
+  const int top_from = soundingMaterialPitch(lines.top, final_tick - 1);
+  const int top_to = soundingMaterialPitch(lines.top, final_tick);
+  const int bass_from = soundingMaterialPitch(lines.ground, final_tick - 1);
+  const int bass_to = soundingMaterialPitch(lines.ground, final_tick);
+  const int third = top_to + authored % 12;
+  const int step = std::abs(third - top_from);
+  if (top_to % 12 != 0 ||
+      (authored % 12 != interval::kMinor3rd && authored % 12 != interval::kMajor3rd) ||
+      (step != 1 && step != 2) || third > manual_ceiling || third <= tonic || tonic <= bass_to ||
+      perfectMotionRank(top_from, third, bass_from, bass_to) != kMotionRankClean ||
+      perfectMotionRank(leading, tonic, bass_from, bass_to) != kMotionRankClean ||
+      perfectMotionRank(top_from, third, leading, tonic) != kMotionRankClean)
+    return false;
+  design->final_top = third;
+  design->final_middle = tonic;
+  return true;
+}
+
+/// @brief Give the note of `notes` that starts at `tick` another pitch.
+void repitchAt(std::vector<MaterialNote>* notes, Tick tick, int pitch) {
+  for (MaterialNote& note : *notes) {
+    if (note.start_tick == tick)
+      note.pitch = static_cast<std::uint8_t>(pitch);
+  }
+}
+
+/// @brief The wide leaps of the top around the tone sounding at `tick`.
+WideLeaps wideLeapsAt(const std::vector<MaterialNote>& top, Tick tick) {
+  const int struck = soundingMaterialPitch(top, tick);
+  const MaterialNote* before = nullptr;
+  const MaterialNote* after = nullptr;
+  for (const MaterialNote& note : top) {
+    if (note.start_tick + note.duration <= tick &&
+        (before == nullptr || note.start_tick > before->start_tick))
+      before = &note;
+    if (note.start_tick > tick && (after == nullptr || note.start_tick < after->start_tick))
+      after = &note;
+  }
+  const auto wide = [struck](const MaterialNote* other) {
+    if (other == nullptr || struck < 0)
+      return false;
+    const int size = std::abs(struck - static_cast<int>(other->pitch));
+    return size == interval::kMinor7th || size == interval::kMajor7th || size > interval::kOctave;
+  };
+  return {wide(before), wide(after)};
+}
+
+/// @brief What the top's tone at `tick` leaves unanswered over the ground.
+TopFault topFaultAt(const CadenceLines& lines, Tick tick) {
+  const int struck = soundingMaterialPitch(lines.top, tick);
+  const int bass = soundingMaterialPitch(lines.ground, tick);
+  if (struck < 0 || bass < 0)
+    return TopFault::kNone;
+  const MaterialNote* next = nullptr;
+  for (const MaterialNote& note : lines.top) {
+    if (note.start_tick > tick && note.pitch != struck &&
+        (next == nullptr || note.start_tick < next->start_tick))
+      next = &note;
+  }
+  if (struck % 12 == interval::kMajor7th && next != nullptr && next->pitch != struck + 1)
+    return TopFault::kLeadingTone;
+  if (next != nullptr && (struck - next->pitch == 1 || struck - next->pitch == 2))
+    return TopFault::kNone;
+  switch (((struck - bass) % 12 + 12) % 12) {
+    case 1:
+    case 2:
+    case 10:
+    case 11:
+      return TopFault::kSeventh;
+    case interval::kPerfect4th:
+      return TopFault::kFourth;
+    default:
+      return TopFault::kNone;
+  }
+}
+
+/// @brief Whether a moved landing is reached by a fifth at most through no forbidden interval,
+///        falls to the final bar without a perfect-motion fault over the ground, and stays above
+///        the middle line at every onset from the beat after it.
+bool landsCleanly(const HarmonicPlan& plan, const CadenceLines& lines, const Landing& landing) {
+  const Tick tick = landing.landing_tick;
+  const int before = soundingMaterialPitch(lines.top, tick - 1);
+  const int landed = soundingMaterialPitch(lines.top, tick);
+  if (before < 0 || std::abs(landed - before) > interval::kPerfect5th ||
+      rule_helpers::isForbiddenMelodicLeap(static_cast<std::uint8_t>(before),
+                                           static_cast<std::uint8_t>(landed), plan, tick - 1, tick))
+    return false;
+  if (perfectMotionRank(soundingMaterialPitch(lines.top, landing.final_tick - 1),
+                        soundingMaterialPitch(lines.top, landing.final_tick),
+                        soundingMaterialPitch(lines.ground, landing.final_tick - 1),
+                        soundingMaterialPitch(lines.ground, landing.final_tick)) !=
+      kMotionRankClean)
+    return false;
+  const auto above_at_onsets = [&](const std::vector<MaterialNote>& notes) {
+    return std::all_of(notes.begin(), notes.end(), [&](const MaterialNote& note) {
+      return note.start_tick < tick + kTicksPerBeat ||
+             soundingMaterialPitch(lines.top, note.start_tick) >
+                 soundingMaterialPitch(lines.middle, note.start_tick);
+    });
+  };
+  return above_at_onsets(lines.top) && above_at_onsets(lines.middle);
+}
+
 /// @brief Search the suspension over the head of `sus_bar` in the middle line of the
 ///        finished score. Nothing is written.
+///
+/// A line that goes on arrives without a perfect-motion fault: an interior cadence prefers that
+/// and a close demands it.
 /// @param out The score, with every cadence installed so far.
 /// @param req The resolved request.
 /// @param plan One chord for each bar of the cycle.
 /// @param manual_ceiling Highest tone the top may take.
 /// @param sus_bar The cadence bar.
+/// @param search What may be offered; the default is the line going on under the authored top.
 /// @return The first design admitted, or none.
 std::optional<CadenceDesign> designCadence(const HarnessFixture& out, const ResolvedRequest& req,
                                            const std::vector<CycleBar>& plan, int manual_ceiling,
-                                           int sus_bar) {
+                                           int sus_bar, const CadenceSearch& search = {}) {
+  std::vector<PassacagliaVariation> tops = out.material.passacaglia_variations;
+  for (PassacagliaVariation& variation : tops)
+    variation.notes = relanded(std::move(variation.notes), search.landing);
   const Tick suspension_tick = static_cast<Tick>(sus_bar) * kTicksPerBar34;
   const Tick preparation_tick = suspension_tick - kTicksPerBeat;
   const Tick resolution_tick = suspension_tick + kTicksPerBeat;
@@ -2944,7 +3287,7 @@ std::optional<CadenceDesign> designCadence(const HarnessFixture& out, const Reso
   };
   const auto upperPitchAt = [&](Tick tick) {
     int pitch = -1;
-    for (const auto& variation : out.material.passacaglia_variations) {
+    for (const auto& variation : tops) {
       const int candidate = soundingMaterialPitch(variation.notes, tick);
       if (candidate >= 0)
         pitch = candidate;
@@ -2961,7 +3304,7 @@ std::optional<CadenceDesign> designCadence(const HarnessFixture& out, const Reso
   const auto upperOnsetBefore = [&](Tick tick, Tick* onset_tick) {
     int pitch = -1;
     Tick best = 0;
-    for (const auto& variation : out.material.passacaglia_variations) {
+    for (const auto& variation : tops) {
       for (const MaterialNote& note : variation.notes) {
         if (note.start_tick < tick && (pitch < 0 || note.start_tick >= best)) {
           best = note.start_tick;
@@ -2976,7 +3319,7 @@ std::optional<CadenceDesign> designCadence(const HarnessFixture& out, const Reso
   const auto upperOnsetAfter = [&](Tick tick, Tick* onset_tick) {
     int pitch = -1;
     Tick earliest = std::numeric_limits<Tick>::max();
-    for (const auto& variation : out.material.passacaglia_variations) {
+    for (const auto& variation : tops) {
       for (const MaterialNote& note : variation.notes) {
         if (note.start_tick > tick && note.start_tick < earliest) {
           earliest = note.start_tick;
@@ -3028,7 +3371,7 @@ std::optional<CadenceDesign> designCadence(const HarnessFixture& out, const Reso
   const int prior_upper = upperOnsetBefore(suspension_tick, &prior_upper_onset);
   const int prior_upper_ground = prior_upper >= 0 ? groundPitchAt(prior_upper_onset) : -1;
   int upper_window_min = 127;
-  for (const auto& variation : out.material.passacaglia_variations) {
+  for (const auto& variation : tops) {
     for (const MaterialNote& note : variation.notes) {
       if (note.start_tick < resolution_tick + kTicksPerBeat &&
           note.start_tick + note.duration > preparation_tick)
@@ -3080,11 +3423,13 @@ std::optional<CadenceDesign> designCadence(const HarnessFixture& out, const Reso
     Pass pass;
     bool clean_joint;
     bool require_leading_tone = false;
+    WayOn way = WayOn::kOwnTones;
+    bool clean_arrival = true;  // refuse a perfect-motion fault up to the resolution.
   };
   const auto hasSingleBeatTone = [&](Tick tick) {
     int overlapping = 0;
     bool covers_beat = false;
-    for (const PassacagliaVariation& variation : out.material.passacaglia_variations) {
+    for (const PassacagliaVariation& variation : tops) {
       for (const MaterialNote& note : variation.notes) {
         const Tick note_end = note.start_tick + note.duration;
         if (note.start_tick < tick + kTicksPerBeat && note_end > tick) {
@@ -3123,7 +3468,7 @@ std::optional<CadenceDesign> designCadence(const HarnessFixture& out, const Reso
 
   const Tick piece_end = static_cast<Tick>(req.bars) * kTicksPerBar34;
   const int original_final = [&]() {
-    for (const PassacagliaVariation& variation : out.material.passacaglia_variations) {
+    for (const PassacagliaVariation& variation : tops) {
       if (variation.end_tick == piece_end)
         return soundingMaterialPitch(variation.notes, piece_end - kTicksPerBar34);
     }
@@ -3151,8 +3496,13 @@ std::optional<CadenceDesign> designCadence(const HarnessFixture& out, const Reso
     for (std::size_t pass = 0; pass < sizeof(kClosingPasses) / sizeof(kClosingPasses[0]); ++pass)
       attempts.push_back({original_upper_prep, 0, kClosingPasses[pass], false});
   } else {
-    for (const Pass& pass : kInteriorPasses)
-      attempts.push_back({original_upper_prep, 0, pass, false});
+    for (const WayOn way : {WayOn::kOwnTones, WayOn::kWrittenStep, WayOn::kWrittenSkip,
+                            WayOn::kRest, WayOn::kRestOverFault}) {
+      for (const bool clean_arrival : {true, false}) {
+        for (const Pass& pass : kInteriorPasses)
+          attempts.push_back({original_upper_prep, 0, pass, false, false, way, clean_arrival});
+      }
+    }
   }
   // The closing dominant must sound its leading tone above the bass, so the
   // close first offers every attempt only a pattern that keeps one there, and
@@ -3198,7 +3548,7 @@ std::optional<CadenceDesign> designCadence(const HarnessFixture& out, const Reso
       return false;
     bool heard = leading(suspension.suspension_pitch) || leading(suspension.resolution_pitch) ||
                  leading(upper_sus);
-    for (const PassacagliaVariation& variation : out.material.passacaglia_variations) {
+    for (const PassacagliaVariation& variation : tops) {
       for (const MaterialNote& note : variation.notes) {
         const Tick note_end = note.start_tick + note.duration;
         if (note_end <= resolution_tick || note.start_tick >= dominant_end)
@@ -3226,6 +3576,34 @@ std::optional<CadenceDesign> designCadence(const HarnessFixture& out, const Reso
     }
     return lower;
   };
+
+  if (search.bare_rest) {
+    for (Attempt& attempt : attempts) {
+      attempt.way = WayOn::kBareRest;
+      attempt.clean_arrival = false;
+    }
+  }
+
+  // The lines around the cadence, enough of them for every reading of the figure.
+  CadenceLines around;
+  const Tick around_from =
+      preparation_tick - std::min<Tick>(preparation_tick, static_cast<Tick>(kTicksPerBar34));
+  const Tick around_to = suspension_tick + 4 * static_cast<Tick>(kTicksPerBar34);
+  for (const PassacagliaVariation& variation : tops)
+    appendSounding(variation.notes, around_from, around_to, &around.top);
+  for (const TrioVoiceLine& line : out.material.trio_voices)
+    appendSounding(line.notes, around_from, around_to, &around.middle);
+  appendSounding(out.material.passacaglia_ground, around_from, around_to, &around.ground);
+  // Inside the piece a line that goes on stays within an octave of the tones it is cut at.
+  SpliceBand line_band = {0, organ_range::kManualHigh};
+  if (!closing_cadence && !search.bare_rest) {
+    const int line_before = soundingMaterialPitch(around.middle, preparation_tick - 1);
+    const int line_after =
+        soundingMaterialPitch(around.middle, resolution_tick + 2 * kTicksPerBeat);
+    if (line_before < 0 || line_after < 0)
+      return std::nullopt;
+    line_band = spliceBand(line_before, line_after);
+  }
 
   for (const Attempt& attempt : attempts) {
     const int upper_prep = attempt.preparation_pitch;
@@ -3305,7 +3683,7 @@ std::optional<CadenceDesign> designCadence(const HarnessFixture& out, const Reso
           if (attempt.clean_joint && preceding_prep_upper >= 0 &&
               formsAugmentedSecond(preceding_prep_upper, upper_prep))
             creates_augmented_second = true;
-          for (const auto& variation : out.material.passacaglia_variations) {
+          for (const auto& variation : tops) {
             for (std::size_t i = 0; i < variation.notes.size(); ++i) {
               const MaterialNote& note = variation.notes[i];
               if (note.start_tick > suspension_tick ||
@@ -3335,7 +3713,7 @@ std::optional<CadenceDesign> designCadence(const HarnessFixture& out, const Reso
         int candidate_window_min = upper_window_min;
         if (attempt.clean_joint) {
           std::vector<Tick> sample_ticks{preparation_tick, suspension_tick, resolution_tick};
-          for (const PassacagliaVariation& variation : out.material.passacaglia_variations) {
+          for (const PassacagliaVariation& variation : tops) {
             for (const MaterialNote& note : variation.notes) {
               if (preparation_tick <= note.start_tick &&
                   note.start_tick < resolution_tick + kTicksPerBeat)
@@ -3366,20 +3744,58 @@ std::optional<CadenceDesign> designCadence(const HarnessFixture& out, const Reso
              trill_upper <= lowerPitchAt(resolution_tick) ||
              final_upper <= lowerPitchAt(piece_end - kTicksPerBar34)))
           continue;
-        const int ceiling = std::min({upper_prep, upper_sus, upper_res, candidate_window_min}) - 1;
-        for (SuspensionType type :
-             {SuspensionType::Sus4_3, SuspensionType::Sus7_6, SuspensionType::Sus9_8}) {
-          SuspensionPattern suspension;
-          if (!designUpperSuspension(
-                  type, preparation_tick, suspension_tick, resolution_tick,
-                  /*voice=*/1, static_cast<std::uint8_t>(bass_prep),
-                  static_cast<std::uint8_t>(bass_sus), static_cast<std::uint8_t>(bass_res),
-                  static_cast<std::uint8_t>(upper_prep), static_cast<std::uint8_t>(upper_sus),
-                  static_cast<std::uint8_t>(upper_res),
-                  /*band_lo=*/std::max({bass_prep, bass_sus, bass_res}) + 1, ceiling, req.mode,
-                  &suspension, &suspension_spec, &preparation_spec,
-                  /*allow_prepared_seventh=*/closing_cadence))
+        CadenceDesign voicing;
+        voicing.pattern.preparation_tick = preparation_tick;
+        voicing.pattern.suspension_tick = suspension_tick;
+        voicing.pattern.resolution_tick = resolution_tick;
+        voicing.accented_pitch = upper_sus;
+        voicing.preparation_pitch = upper_prep;
+        voicing.landing_offset = attempt.landing_offset;
+        voicing.joint = attempt.clean_joint;
+        voicing.landing = search.landing;
+        CadenceLines lines = around;
+        lines.top = voicedTop(around.top, voicing);
+        if (closing_cadence && !search.bare_rest) {
+          const TopFault fault = topFaultAt(lines, suspension_tick);
+          if (fault != TopFault::kNone && fault != search.kept_fault)
             continue;
+          const WideLeaps leaps = wideLeapsAt(lines.top, suspension_tick);
+          if ((leaps.into && !search.kept_leaps.into) ||
+              (leaps.out_of && !search.kept_leaps.out_of))
+            continue;
+        }
+        if (search.landing.shift != 0 && !landsCleanly(out.harmony, lines, search.landing))
+          continue;
+        const int ceiling = std::min(
+            std::min({upper_prep, upper_sus, upper_res, candidate_window_min}) - 1, line_band.high);
+        const int floor = std::max({bass_prep + 1, bass_sus + 1, bass_res + 1, line_band.low});
+        const auto design_below = [&](SuspensionType type, int highest,
+                                      SuspensionPattern* pattern) {
+          return designUpperSuspension(
+              type, preparation_tick, suspension_tick, resolution_tick,
+              /*voice=*/1, static_cast<std::uint8_t>(bass_prep),
+              static_cast<std::uint8_t>(bass_sus), static_cast<std::uint8_t>(bass_res),
+              static_cast<std::uint8_t>(upper_prep), static_cast<std::uint8_t>(upper_sus),
+              static_cast<std::uint8_t>(upper_res), floor, highest, req.mode, pattern,
+              &suspension_spec, &preparation_spec,
+              /*allow_prepared_seventh=*/closing_cadence);
+        };
+        // Every register of a type is offered, the highest first; a suspended tone that could
+        // fall by a semitone or a tone falls by the semitone only.
+        SuspensionType type = SuspensionType::Sus4_3;
+        int highest = ceiling;
+        const auto next_design = [&](SuspensionPattern* pattern) {
+          while (!design_below(type, highest, pattern)) {
+            if (type == SuspensionType::Sus9_8)
+              return false;
+            type = type == SuspensionType::Sus4_3 ? SuspensionType::Sus7_6 : SuspensionType::Sus9_8;
+            highest = ceiling;
+          }
+          highest = search.bare_rest ? floor - 1 : static_cast<int>(pattern->suspension_pitch) - 1;
+          return true;
+        };
+        SuspensionPattern suspension;
+        while (next_design(&suspension)) {
           // A preparation dissonant over its bass is the seventh of ii; it is
           // admitted only where the plan's chord there can declare it.
           const ChordEvent* preparation_event = nullptr;
@@ -3430,17 +3846,21 @@ std::optional<CadenceDesign> designCadence(const HarnessFixture& out, const Reso
             continue;
           if (!closingSuspensionFits(suspension, upper_sus, attempt))
             continue;
-          suspension.release_tick = resolution_tick + kTicksPerBeat;
-          suspension.resume_tick = suspension.release_tick + kTicksPerBeat;
-          CadenceDesign design;
+          if (attempt.clean_arrival && !arrivesCleanly(lines.texture(), 1, suspension))
+            continue;
+          CadenceLines led = lines;
+          if (!leadOn(out.harmony, attempt.way, suspension_spec, led, &suspension))
+            continue;
+          CadenceDesign design = voicing;
           design.pattern = suspension;
-          design.accented_pitch = upper_sus;
-          design.preparation_pitch = upper_prep;
-          design.landing_offset = attempt.landing_offset;
-          design.joint = attempt.clean_joint;
+          if (attempt.way == WayOn::kWrittenStep || attempt.way == WayOn::kWrittenSkip)
+            design.written_pitch = soundingMaterialPitch(led.middle, suspension.release_tick);
           if (prepared_seventh)
             design.seventh_event =
                 static_cast<std::ptrdiff_t>(preparation_event - out.harmony.chords.data());
+          if (closing_cadence && !answerLeadingToneAtTheEnd(lines, piece_end - kTicksPerBar34,
+                                                            manual_ceiling, &design))
+            continue;
           return design;
         }
       }
@@ -3472,8 +3892,85 @@ bool installCadence(const CadenceDesign& design, HarnessFixture* out) {
     }
   }
   for (PassacagliaVariation& variation : out->material.passacaglia_variations)
-    variation.notes = voicedTop(variation.notes, design);
+    variation.notes = voicedTop(relanded(std::move(variation.notes), design.landing), design);
+  if (design.written_pitch >= 0) {
+    for (TrioVoiceLine& line : out->material.trio_voices)
+      line.notes = withWrittenBeat(line.notes, design.pattern.release_tick, design.written_pitch);
+  }
+  if (design.final_top >= 0) {
+    for (PassacagliaVariation& variation : out->material.passacaglia_variations)
+      repitchAt(&variation.notes, design.pattern.resume_tick, design.final_top);
+  }
+  if (design.final_middle >= 0) {
+    for (TrioVoiceLine& line : out->material.trio_voices)
+      repitchAt(&line.notes, design.pattern.resume_tick, design.final_middle);
+  }
   return true;
+}
+
+/// Lowest tone of the closing top.
+constexpr int kClosingTopFloor = 60;
+
+/// @brief Search a cadence whose line rests after its resolution.
+std::optional<CadenceDesign> designRestingCadence(const HarnessFixture& out,
+                                                  const ResolvedRequest& req,
+                                                  const std::vector<CycleBar>& plan,
+                                                  int manual_ceiling, int sus_bar) {
+  CadenceSearch resting;
+  resting.bare_rest = true;
+  return designCadence(out, req, plan, manual_ceiling, sus_bar, resting);
+}
+
+/// @brief Search the closing cadence: the authored top first, then, where it lands on the
+///        leading tone, the supertonic above it and below it.
+///
+/// The top's tone over the suspension leaves nothing unanswered that the resting close answers,
+/// and leaps no wider. Where every way on fails, the resting close is the answer.
+std::optional<CadenceDesign> designClose(const HarnessFixture& out, const ResolvedRequest& req,
+                                         const std::vector<CycleBar>& plan, int manual_ceiling) {
+  const int sus_bar = static_cast<int>(req.bars) - 2;
+  const Tick suspension_tick = static_cast<Tick>(sus_bar) * kTicksPerBar34;
+  std::vector<Landing> landings = {{}};
+  const Tick landing_tick = suspension_tick + kTicksPerBeat;
+  const Tick final_tick = suspension_tick + kTicksPerBar34;
+  CadenceLines authored;
+  for (const PassacagliaVariation& variation : out.material.passacaglia_variations)
+    appendSounding(variation.notes, suspension_tick - kTicksPerBeat, final_tick + kTicksPerBar34,
+                   &authored.top);
+  appendSounding(out.material.passacaglia_ground, suspension_tick, final_tick, &authored.ground);
+  const int landed = soundingMaterialPitch(authored.top, landing_tick);
+  const int final_tone = soundingMaterialPitch(authored.top, final_tick);
+  if (landed >= 0 && landed % 12 == interval::kMajor7th) {
+    // Room for the trill's upper tone above the raised landing.
+    if (landed + interval::kPerfect4th <= manual_ceiling)
+      landings.push_back({landing_tick, final_tick, interval::kMinor3rd, 0});
+    if (landed - interval::kMajor6th >= kClosingTopFloor &&
+        final_tone - interval::kOctave >= kClosingTopFloor)
+      landings.push_back({landing_tick, final_tick, -interval::kMajor6th, -interval::kOctave});
+  }
+  const std::optional<CadenceDesign> resting =
+      designRestingCadence(out, req, plan, manual_ceiling, sus_bar);
+  if (resting)
+    authored.top = voicedTop(authored.top, *resting);
+  const TopFault resting_fault = topFaultAt(authored, suspension_tick);
+  const WideLeaps resting_leaps = wideLeapsAt(authored.top, suspension_tick);
+  // A seventh or a fourth the resting close leaves too is taken only after every clean top. Its
+  // leading tone is not put off: the clean tops there leave one unanswered in the middle line.
+  std::vector<TopFault> kept_faults = {resting_fault};
+  if (resting_fault != TopFault::kLeadingTone && resting_fault != TopFault::kNone)
+    kept_faults.insert(kept_faults.begin(), TopFault::kNone);
+  for (const TopFault kept_fault : kept_faults) {
+    for (const Landing& landing : landings) {
+      CadenceSearch search;
+      search.landing = landing;
+      search.kept_fault = kept_fault;
+      search.kept_leaps = resting_leaps;
+      if (std::optional<CadenceDesign> design =
+              designCadence(out, req, plan, manual_ceiling, sus_bar, search))
+        return design;
+    }
+  }
+  return resting;
 }
 
 /**
@@ -3629,8 +4126,8 @@ HarnessFixture buildPassacagliaForm(const ResolvedRequest& req) {
   const int manual_ceiling = std::min(static_cast<int>(organ_range::kManualHigh),
                                       upperVoiceCeiling(FormType::Passacaglia, req, ground_pitch));
 
-  // Cadential 4-3 in the middle counter-line, with a one-beat preparation,
-  // one-beat resolution, and one-beat rest. The immutable ground supplies the bass at
+  // Cadential 4-3 in the middle counter-line, prepared for one beat and resolved
+  // after one; leadOn carries the line on. The immutable ground supplies the bass at
   // all three positions; the actual final variation bounds the upper register
   // so the inserted carrier cannot cross either neighbour.
   //
@@ -3653,8 +4150,13 @@ HarnessFixture buildPassacagliaForm(const ResolvedRequest& req) {
   }
 
   for (const int sus_bar : suspension_bars) {
-    const std::optional<CadenceDesign> design =
-        designCadence(out, req, plan, manual_ceiling, sus_bar);
+    const bool closing = sus_bar == static_cast<int>(req.bars) - 2;
+    std::optional<CadenceDesign> design =
+        closing ? designClose(out, req, plan, manual_ceiling)
+                : designCadence(out, req, plan, manual_ceiling, sus_bar);
+    // Where every way on brings a fault of its own the line rests instead.
+    if (!design && !closing)
+      design = designRestingCadence(out, req, plan, manual_ceiling, sus_bar);
     if (design)
       installCadence(*design, &out);
   }

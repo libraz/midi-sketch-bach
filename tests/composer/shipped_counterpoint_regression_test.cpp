@@ -2096,7 +2096,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // 14 -> 29, anti 3 -> 0 (worst cell 1 -> 0), worst-cell hidden 1 -> 2, successions
     // 28027 -> 28066. Delayed resolutions in the upper voices: successions 28066 -> 28165.
     // Ornament groups read as their authored tone: fourths 107 -> 98.
-    {FormType::Passacaglia, 0, 0, 29, 0, 0, 0, 2, 0, 0, 28165, {14, 54, 7, 23}},
+    // The upper lines go on from their cadence figures where they rested: hidden 29 -> 25,
+    // successions 28165 -> 28905.
+    {FormType::Passacaglia, 0, 0, 25, 0, 0, 0, 2, 0, 0, 28905, {14, 54, 7, 23}},
     // Its stretto reads four canon configurations and refuses one that sounds a
     // true parallel, where the follower would otherwise be the leader's exact
     // imitation an octave away at a fixed one-bar delay -- the subject's own

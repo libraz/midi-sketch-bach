@@ -318,8 +318,105 @@ bool admitDelayedResolution(const VoicePlan& voice_plan, const HarmonicPlan& pla
   return true;
 }
 
+bool arrivesCleanly(const std::vector<TextureVoice>& texture, std::size_t held,
+                    const SuspensionPattern& pattern) {
+  std::vector<Tick> onsets = {pattern.preparation_tick, pattern.resolution_tick};
+  for (std::size_t idx = 0; idx < texture.size(); ++idx) {
+    if (idx != held)
+      collectOnsets(texture[idx], pattern.preparation_tick, pattern.resolution_tick, &onsets);
+  }
+  const auto pitch_at = [&](std::size_t idx, Tick tick) {
+    if (idx != held || tick < pattern.preparation_tick)
+      return soundingTexturePitch(texture[idx], tick);
+    return static_cast<int>(tick < pattern.resolution_tick ? pattern.suspension_pitch
+                                                           : pattern.resolution_pitch);
+  };
+  for (const Tick tick : onsets) {
+    if (tick == 0)
+      continue;
+    for (std::size_t upper = 0; upper < texture.size(); ++upper) {
+      for (std::size_t lower = upper + 1; lower < texture.size(); ++lower) {
+        const int upper_now = pitch_at(upper, tick);
+        const int lower_now = pitch_at(lower, tick);
+        if (upper_now >= 0 && lower_now >= 0 &&
+            perfectMotionRank(pitch_at(upper, tick - 1), upper_now, pitch_at(lower, tick - 1),
+                              lower_now) != kMotionRankClean)
+          return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool soundsFreeOfOthers(const HarmonicPlan& plan, const std::vector<TextureVoice>& texture,
+                        std::size_t line, std::uint8_t pitch, Tick from_tick, Tick to_tick) {
+  const KeyContext key = localKeyAt(plan, from_tick);
+  const bool leading_tone = rule_helpers::isLeadingTone(pitch, plan);
+  // The leading tone against the minor third: four semitones, spelled as a diminished fourth.
+  const auto misspelled = [&](std::uint8_t other) {
+    const int above_tonic = (other - key.tonic_pc + 12) % 12;
+    const int pitch_above = (pitch - key.tonic_pc + 12) % 12;
+    return key.is_minor &&
+           ((above_tonic == interval::kMajor7th && pitch_above == interval::kMinor3rd) ||
+            (above_tonic == interval::kMinor3rd && pitch_above == interval::kMajor7th));
+  };
+  for (std::size_t idx = 0; idx < texture.size(); ++idx) {
+    if (idx == line)
+      continue;
+    const TextureVoice& voice = texture[idx];
+    if (soundsAny(voice, from_tick, to_tick,
+                  [&](std::uint8_t other) {
+                    return misspelled(other) ||
+                           rule_helpers::isCrossRelationPc(pitch, other, key.tonic_pc,
+                                                           key.is_minor) ||
+                           (voice.voice < texture[line].voice ? other < pitch : other > pitch);
+                  }) ||
+        (leading_tone && soundsRisingLeadingTone(voice, pitch % 12, from_tick, to_tick)))
+      return false;
+  }
+  return true;
+}
+
+/// The tone of `line` sounding at `tick`; null where it is silent.
+const MaterialNote* toneAt(const TextureVoice& line, Tick tick) {
+  const MaterialNote* tone = nullptr;
+  for (const std::vector<MaterialNote>* part : line.parts) {
+    for (const MaterialNote& note : *part) {
+      if (tone == nullptr && note.start_tick <= tick && note.start_tick + note.duration > tick)
+        tone = &note;
+    }
+  }
+  return tone;
+}
+
+bool isLeadingToneOverDominant(const HarmonicPlan& plan, Tick tick, int pitch) {
+  const int tonic_pc = localKeyAt(plan, tick).tonic_pc;
+  const detail::PcMask dominant = detail::pcBit(tonic_pc + interval::kPerfect5th) |
+                                  detail::pcBit(tonic_pc + interval::kMajor7th) |
+                                  detail::pcBit(tonic_pc + interval::kMajor2nd);
+  return (pitch - tonic_pc + 12) % 12 == interval::kMajor7th &&
+         (rule_helpers::chordPcsAt(plan, tick) & dominant) == dominant;
+}
+
+bool leadingTonesRise(const HarmonicPlan& plan, const TextureVoice& line, Tick from_tick,
+                      Tick to_tick) {
+  Tick tick = from_tick;
+  while (tick < to_tick) {
+    const MaterialNote* tone = toneAt(line, tick);
+    if (tone == nullptr)
+      return true;
+    const Tick note_end = tone->start_tick + tone->duration;
+    if (isLeadingToneOverDominant(plan, tick, tone->pitch) &&
+        soundingTexturePitch(line, note_end) != tone->pitch + 1)
+      return false;
+    tick = note_end;
+  }
+  return true;
+}
+
 bool planResumption(const HarmonicPlan& plan, const std::vector<TextureVoice>& texture,
-                    std::size_t held, RestOffer rest, SuspensionPattern* pattern) {
+                    std::size_t held, RestOffer rest, SuspensionPattern* pattern,
+                    bool sung_through) {
   const TextureVoice& line = texture[held];
   const std::uint8_t resolved_pitch = pattern->resolution_pitch;
   const Tick next_beat = pattern->resolution_tick + kTicksPerBeat;
@@ -332,6 +429,7 @@ bool planResumption(const HarmonicPlan& plan, const std::vector<TextureVoice>& t
   if (last == onsets.end())
     return false;
   const Tick latest = *last;
+  const bool line_ends = last + 1 == onsets.end();
   onsets.erase(last + 1, onsets.end());
 
   const auto singable = [&](Tick onset) {
@@ -340,34 +438,9 @@ bool planResumption(const HarmonicPlan& plan, const std::vector<TextureVoice>& t
            !rule_helpers::isForbiddenMelodicLeap(resolved_pitch, static_cast<std::uint8_t>(pitch),
                                                  plan, pattern->resolution_tick, onset);
   };
-  const KeyContext key = localKeyAt(plan, pattern->resolution_tick);
-  const bool leading_tone = rule_helpers::isLeadingTone(resolved_pitch, plan);
-  // The leading tone against the minor third: four semitones, spelled as a diminished fourth.
-  const auto misspelled = [&](std::uint8_t pitch) {
-    const int above_tonic = (pitch - key.tonic_pc + 12) % 12;
-    const int resolved_above = (resolved_pitch - key.tonic_pc + 12) % 12;
-    return key.is_minor &&
-           ((above_tonic == interval::kMajor7th && resolved_above == interval::kMinor3rd) ||
-            (above_tonic == interval::kMinor3rd && resolved_above == interval::kMajor7th));
-  };
-  // Whether the resolution tone, held or struck again, sounds free of these up to `until`.
+  // Whether the resolution tone, held or struck again, sounds free of the others up to `until`.
   const auto spelled_cleanly = [&](Tick until) {
-    for (std::size_t idx = 0; idx < texture.size(); ++idx) {
-      if (idx == held)
-        continue;
-      const TextureVoice& other = texture[idx];
-      if (soundsAny(other, next_beat, until,
-                    [&](std::uint8_t pitch) {
-                      return misspelled(pitch) ||
-                             rule_helpers::isCrossRelationPc(resolved_pitch, pitch, key.tonic_pc,
-                                                             key.is_minor) ||
-                             (other.voice < line.voice ? pitch < resolved_pitch
-                                                       : pitch > resolved_pitch);
-                    }) ||
-          (leading_tone && soundsRisingLeadingTone(other, resolved_pitch % 12, next_beat, until)))
-        return false;
-    }
-    return true;
+    return soundsFreeOfOthers(plan, texture, held, resolved_pitch, next_beat, until);
   };
   const auto holds_cleanly = [&](Tick until) {
     if (!spelled_cleanly(until))
@@ -421,20 +494,9 @@ bool planResumption(const HarmonicPlan& plan, const std::vector<TextureVoice>& t
     return true;
   };
 
-  // The line's tone sounding at `tick`; null where it is silent.
-  const auto tone_at = [&](Tick tick) {
-    const MaterialNote* tone = nullptr;
-    for (const std::vector<MaterialNote>* part : line.parts) {
-      for (const MaterialNote& note : *part) {
-        if (tone == nullptr && note.start_tick <= tick && note.start_tick + note.duration > tick)
-          tone = &note;
-      }
-    }
-    return tone;
-  };
   // A resolution tone struck again before the last onset is read as the hold it replaces.
   const auto repeats_cleanly = [&](Tick onset) {
-    const MaterialNote* tone = tone_at(onset);
+    const MaterialNote* tone = toneAt(line, onset);
     return onset >= latest || tone == nullptr || tone->pitch != resolved_pitch ||
            spelled_cleanly(std::min(tone->start_tick + tone->duration, latest));
   };
@@ -443,7 +505,7 @@ bool planResumption(const HarmonicPlan& plan, const std::vector<TextureVoice>& t
   const auto carries_on = [&](Tick onset) {
     Tick tick = onset;
     while (tick < latest) {
-      const MaterialNote* tone = tone_at(tick);
+      const MaterialNote* tone = toneAt(line, tick);
       if (tone == nullptr)
         return false;
       const Tick note_end = tone->start_tick + tone->duration;
@@ -461,10 +523,41 @@ bool planResumption(const HarmonicPlan& plan, const std::vector<TextureVoice>& t
     return true;
   };
 
+  // Whether the way on from `onset` reads as one line from the resolution to the last onset.
+  const auto reads_as_a_line = [&](Tick onset) {
+    if (onset % kTicksPerBeat != 0) {
+      const auto pitch = static_cast<std::uint8_t>(soundingTexturePitch(line, onset));
+      int bass = -1;
+      for (std::size_t idx = 0; idx < texture.size(); ++idx) {
+        const int other = idx == held ? -1 : soundingTexturePitch(texture[idx], onset);
+        if (other >= 0 && (bass < 0 || other < bass))
+          bass = other;
+      }
+      if (bass >= 0 && !rule_helpers::isConsonantAboveBass(pitch, static_cast<std::uint8_t>(bass)))
+        return false;
+    }
+    if (!(onset == latest && line_ends) &&
+        isLeadingToneOverDominant(plan, pattern->resolution_tick, resolved_pitch) &&
+        soundingTexturePitch(line, onset) != resolved_pitch + 1)
+      return false;
+    auto before = resolved_pitch;
+    for (auto next = std::lower_bound(onsets.begin(), onsets.end(), onset); next != onsets.end();
+         ++next) {
+      const auto pitch = static_cast<std::uint8_t>(soundingTexturePitch(line, *next));
+      if (std::abs(pitch - before) > interval::kOctave ||
+          rule_helpers::isForbiddenMelodicLeap(before, pitch, plan, pattern->resolution_tick,
+                                               *next))
+        return false;
+      before = pitch;
+    }
+    return leadingTonesRise(plan, line, onset, two_beats);
+  };
+
   Tick release_tick = 0;
   for (const Tick onset : onsets) {
     if (!carries_on(onset) || !singable(onset) || !holds_cleanly(onset) ||
-        !repeats_cleanly(onset) || !moves_cleanly(onset))
+        !repeats_cleanly(onset) || !moves_cleanly(onset) ||
+        (sung_through && !reads_as_a_line(onset)))
       continue;
     release_tick = onset;
     const int step = std::abs(soundingTexturePitch(line, onset) - static_cast<int>(resolved_pitch));
@@ -480,7 +573,9 @@ bool planResumption(const HarmonicPlan& plan, const std::vector<TextureVoice>& t
   const int reentry = soundingTexturePitch(line, two_beats);
   if (rest == RestOffer::kNone || reentry < 0 || !singable(two_beats))
     return false;
-  const int worst_rank = rest == RestOffer::kBattuta ? kMotionRankBattuta : kMotionRankClean;
+  const int worst_rank = rest == RestOffer::kHidden    ? kMotionRankHidden
+                         : rest == RestOffer::kBattuta ? kMotionRankBattuta
+                                                       : kMotionRankClean;
   for (std::size_t idx = 0; idx < texture.size(); ++idx) {
     if (idx == held)
       continue;

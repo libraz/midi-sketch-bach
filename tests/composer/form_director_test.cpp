@@ -481,7 +481,7 @@ TEST(FormDirectorBuild, TouchStaysOutOfTheScoreStageChannel) {
 // The voice an installed suspension interrupts sounds its next tone where the plan says, and
 // goes on without a rest except at a few sites where no motion into its next tone is clean.
 TEST(FormDirectorBuild, InstalledSuspensionsRarelyRestAfterTheirResolution) {
-  for (FormType form : {FormType::ChoralePrelude, FormType::TrioSonata}) {
+  for (FormType form : {FormType::ChoralePrelude, FormType::TrioSonata, FormType::Passacaglia}) {
     std::size_t installed = 0;
     std::size_t rests = 0;
     for (bool minor : {false, true}) {
@@ -529,6 +529,32 @@ TEST(FormDirectorBuild, InstalledSuspensionsRarelyRestAfterTheirResolution) {
     }
     EXPECT_GT(installed, 0u) << "form=" << static_cast<int>(form);
     EXPECT_LE(rests * 10, installed) << "form=" << static_cast<int>(form);
+  }
+}
+
+TEST(FormDirectorBuild, PassacagliaMiddleVoiceLeavesNoShortGapBeforeTheFinalBar) {
+  for (bool minor : {false, true}) {
+    for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+      ComposeRequest req;
+      req.form = FormType::Passacaglia;
+      req.is_minor = minor;
+      req.seed = seed;
+      HarnessFixture fixture;
+      ASSERT_EQ(buildFormFixture(req, &fixture), FormDirectorStatus::Ok);
+      const ComposeResult result =
+          Composer{}.run(fixture.material, fixture.harmony, fixture.voice_plan);
+      Tick final_bar = 0;
+      for (const NoteEvent& note : result.notes)
+        final_bar = std::max(final_bar, note.start_tick + note.duration);
+      final_bar -= 3 * kTicksPerBeat;
+      Tick sounds_until = 0;
+      for (const NoteEvent& note : result.notes) {
+        if (note.voice == 1 && note.start_tick < final_bar)
+          sounds_until = std::max(sounds_until, note.start_tick + note.duration);
+      }
+      EXPECT_TRUE(sounds_until >= final_bar || sounds_until + kTicksPerBeat <= final_bar)
+          << "minor=" << minor << " seed=" << seed << " gap " << final_bar - sounds_until;
+    }
   }
 }
 
