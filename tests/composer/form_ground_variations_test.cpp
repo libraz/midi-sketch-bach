@@ -1256,8 +1256,9 @@ TEST(GroundVariationPassacaglia, ClosingSuspensionLeadsToTheTonicWithoutADoubled
   RecordProperty("closes", closes);
   RecordProperty("resting", resting);
   RecordProperty("supertonic_tops", supertonic_tops);
-  EXPECT_GT(closes, 0);
-  EXPECT_LE(resting * 5, closes);
+  // The counts of this grid as it stands: a ratchet, not a rule of Bach's.
+  EXPECT_GE(closes, 175);
+  EXPECT_LE(resting, 13);
   EXPECT_GT(supertonic_tops, 0);
 }
 
@@ -1376,6 +1377,8 @@ TEST(GroundVariationPassacaglia, EveryCloseStrikesOneLeadingToneUnderAnUncrossed
   RecordProperty("bare", bare);
   EXPECT_EQ(closes, 256);
   EXPECT_GT(bare, 0);
+  // The count of this grid as it stands: a ratchet, not a rule of Bach's.
+  EXPECT_LE(bare, 17);
 }
 
 // A middle line that goes on in the beat after an interior resolution takes a leading tone it
@@ -1433,7 +1436,7 @@ TEST(GroundVariationPassacaglia, TheWayOnFromACadenceAnswersItsLeadingTones) {
 // An interior cadence whose line goes on stays in the register of the line it interrupts: its
 // first tone lies within an octave of the tone before it and its resolution within one of the
 // next bar head.
-// A cadence that rests may lie further off, but seldom does.
+// Cadences that rest are counted and not read one by one.
 TEST(GroundVariationPassacaglia, InteriorSuspensionsStayWithinAnOctaveOfTheirLine) {
   int figures = 0;
   int resting = 0;
@@ -1478,8 +1481,10 @@ TEST(GroundVariationPassacaglia, InteriorSuspensionsStayWithinAnOctaveOfTheirLin
   RecordProperty("figures", figures);
   RecordProperty("resting", resting);
   RecordProperty("resting_outside", resting_outside);
-  EXPECT_GT(figures, resting);
-  EXPECT_LE(resting_outside * 10, resting);
+  // The counts of this grid as it stands: a ratchet, not a rule of Bach's.
+  EXPECT_GE(figures, 280);
+  EXPECT_LE(resting, 26);
+  EXPECT_EQ(resting_outside, 0);
 }
 
 // The octave gate is closed for this form, so the shipped surface must carry no
