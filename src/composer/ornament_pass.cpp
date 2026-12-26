@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
+#include <iterator>
 #include <optional>
 #include <vector>
 
@@ -1029,6 +1030,18 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     return false;
   };
 
+  // Bach opens a slide on a fourth over a bass struck with it on the beat once in 171. Over a held
+  // bass and off the beat he does not avoid it.
+  const auto opens_on_struck_fourth = [&](const Expansion& slide) {
+    const NoteEvent& opening = slide.notes.front();
+    const LowestTone lowest = lowest_at(opening.start_tick);
+    return opening.start_tick % kTicksPerBeat == 0 &&
+           (static_cast<int>(opening.pitch) - lowest.pitch) % 12 == interval::kPerfect4th &&
+           std::any_of(result.notes.begin(), result.notes.end(), [&](const NoteEvent& tone) {
+             return tone.voice == lowest.voice && tone.start_tick == opening.start_tick;
+           });
+  };
+
   // Declared-suspension guard. The final validation measures each declared suspension
   // against the lowest other voice at its three ticks; a figure that changes that tone
   // (decorating it, or dropping below it) voids the declaration, so it stays plain.
@@ -1085,13 +1098,14 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     Expansion figure;
   };
   std::vector<OtherOpening> better_on_main;
+  std::vector<std::size_t> slides;
 
   for (std::size_t idx = 0; idx < result.notes.size(); ++idx) {
     const NoteEvent& note = result.notes[idx];
-    const NoteProvenance& prov = result.provenance[idx];
 
     Expansion exp;
     bool is_turn = false;
+    bool is_slide = false;
     // A mandatory cadence trill whose opening a guard refuses tries the other
     // long opening before the landing is left plain.
     Expansion cadence_fallback;
@@ -1373,6 +1387,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
             is_turn = true;
           } else if (want_slide) {
             exp = buildSlide(note, params.mode, params.harmonic_plan);
+            is_slide = true;
           } else if (want_mordent) {
             exp = buildMordent(note, lower);
           } else if (want_trill) {
@@ -1463,6 +1478,37 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     assert(exp.notes.back().pitch == note.pitch);
     sounding.replaceTone(note.voice, note.start_tick, exp.notes);
     figures[idx] = std::move(exp);
+    if (is_slide)
+      slides.push_back(idx);
+  }
+
+  const auto sound_figures = [&] {
+    sounding = written.tones;
+    for (std::size_t idx = 0; idx < figures.size(); ++idx)
+      sounding.replaceTone(result.notes[idx].voice, result.notes[idx].start_tick,
+                           figures[idx].notes);
+  };
+
+  // Those slides go back to the written tone once every figure stands, so that no other figure is
+  // gained by it. The figures struck with one are then read again under the guard that let them in
+  // beside the slide, until a round takes none.
+  std::vector<std::size_t> plain_again;
+  std::copy_if(slides.begin(), slides.end(), std::back_inserter(plain_again),
+               [&](std::size_t idx) { return opens_on_struck_fourth(figures[idx]); });
+  while (!plain_again.empty()) {
+    for (const std::size_t idx : plain_again)
+      figures[idx].notes.clear();
+    sound_figures();
+    std::vector<std::size_t> exposed;
+    for (std::size_t other = 0; other < figures.size(); ++other) {
+      const NoteEvent& note = result.notes[other];
+      const bool struck_with_one = std::any_of(
+          plain_again.begin(), plain_again.end(),
+          [&](std::size_t idx) { return result.notes[idx].start_tick == note.start_tick; });
+      if (struck_with_one && !figures[other].notes.empty() && breaks_texture(figures[other], note))
+        exposed.push_back(other);
+    }
+    plain_again = std::move(exposed);
   }
 
   // A line comes to those trills on the written tone once every figure stands, so that no other
@@ -1473,10 +1519,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
         breaks_texture(other.figure, note))
       continue;
     figures[other.idx] = std::move(other.figure);
-    sounding = written.tones;
-    for (std::size_t idx = 0; idx < figures.size(); ++idx)
-      sounding.replaceTone(result.notes[idx].voice, result.notes[idx].start_tick,
-                           figures[idx].notes);
+    sound_figures();
   }
 
   std::vector<NoteEvent> out_notes;

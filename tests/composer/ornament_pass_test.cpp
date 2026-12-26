@@ -2822,6 +2822,126 @@ TEST(OrnamentPassTest, TrillOpenedOnTheWrittenToneTakesTheInflectionTheLineGoesO
   EXPECT_EQ(trillsBetween(/*before=*/65, /*main=*/74, /*onward=*/76, 75).auxiliaries, 0);
 }
 
+bool isSlide(const OrnamentFigure& figure) {
+  return figure.notes.size() == kSlideTones && figure.notes[0].pitch < figure.notes[1].pitch &&
+         figure.notes[1].pitch < figure.notes[2].pitch;
+}
+
+// Whether `figure` opens a fourth over the lowest tone, struck with it or, with `struck` false,
+// held from before.
+bool opensOnFourth(const ComposeResult& result, const OrnamentFigure& figure, bool struck) {
+  const NoteEvent& opening = figure.notes.front();
+  const LowestTone lowest = lowestAt(result.notes, opening.start_tick);
+  if ((int{opening.pitch} - lowest.pitch) % 12 != 5)
+    return false;
+  return struck == std::any_of(result.notes.begin(), result.notes.end(), [&](const auto& note) {
+           return note.voice == lowest.voice && note.start_tick == opening.start_tick;
+         });
+}
+
+// The slides two upper lines take when both leap up over a bass that strikes with them: the top one
+// from 71 to 76 through 72, the middle one from 62 to 67 through 64. Under a plain 76 the middle
+// slide would open on a hidden octave, so it is only let in beside the top one.
+struct SlidesOfTwo {
+  int top = 0;
+  int middle_beside_it = 0;
+  int middle_alone = 0;  ///< Under a top line left plain.
+};
+SlidesOfTwo slidesOfTwoLines(std::uint8_t bass) {
+  SlidesOfTwo slides;
+  for (std::uint32_t seed = 1; seed <= 64; ++seed) {
+    ComposeResult r;
+    for (int bar = 0; bar < 16; ++bar) {
+      const Tick start = barToTick(bar);
+      const Tick arrival = start + kTicksPerBeat * 2;
+      for (const NoteEvent& note :
+           {makeNote(start, kTicksPerBeat * 2, 71, 0), makeNote(start, kTicksPerBeat * 2, 62, 1),
+            makeNote(start, kTicksPerBeat * 2, 50, 2), makeNote(arrival, kTicksPerBeat * 2, 76, 0),
+            makeNote(arrival, kTicksPerBeat * 2, 67, 1),
+            makeNote(arrival, kTicksPerBeat * 2, bass, 2)}) {
+        r.notes.push_back(note);
+        r.provenance.push_back(composeProv(note.voice));
+      }
+    }
+    r.tracks = Renderer{}.render(r.notes);
+    OrnamentParams p = baseParams();  // Playful: the slide belongs to its vocabulary.
+    p.seed = seed;
+    applyOrnamentPass(r, p, kNoSuspensions);
+    const std::vector<OrnamentFigure> figures = ornamentFigures(r);
+    for (const OrnamentFigure& figure : figures) {
+      if (!isSlide(figure))
+        continue;
+      if (figure.voice == 0) {
+        ++slides.top;
+        continue;
+      }
+      const auto above = std::find_if(figures.begin(), figures.end(), [&](const auto& other) {
+        return other.voice == 0 && other.authored_start == figure.authored_start;
+      });
+      if (above == figures.end())
+        ++slides.middle_alone;
+      else if (isSlide(*above))
+        ++slides.middle_beside_it;
+    }
+  }
+  return slides;
+}
+
+// A slide that would open a fourth over a bass struck with it is left out, and with it the slide
+// under it that only stood beside it. Over a bass a third below, both stand.
+TEST(OrnamentPassTest, SlideOnAStruckFourthGoesPlainWithTheOneItCovered) {
+  const SlidesOfTwo over_third = slidesOfTwoLines(/*bass=*/45);
+  EXPECT_GT(over_third.top, 0);
+  EXPECT_GT(over_third.middle_beside_it, 0);
+  EXPECT_EQ(over_third.middle_alone, 0);
+  const SlidesOfTwo over_fourth = slidesOfTwoLines(/*bass=*/43);
+  EXPECT_EQ(over_fourth.top, 0);
+  EXPECT_EQ(over_fourth.middle_alone, 0);
+}
+
+// No slide that ships on a quarter beat opens a fourth over a bass struck with it, whatever the
+// character. Over a held bass, where Bach writes them, such slides stay.
+TEST(OrnamentPassTest, ShippedSlidesOpenOnNoFourthOverAStruckBass) {
+  constexpr std::uint16_t kBars = 64;
+  std::size_t slides = 0;
+  std::size_t held_fourths = 0;
+  for (const FormType form : kAllForms) {
+    for (const SubjectCharacter character : kAllCharacters) {
+      std::size_t of_character = 0;
+      for (std::uint32_t seed = 9; seed <= 12; ++seed) {
+        for (const bool is_minor : {false, true}) {
+          ComposeResult plain;
+          ComposeResult decorated;
+          Tick tpb = 0;
+          if (!decorateShippedForm(form, character, seed, &plain, &decorated, &tpb, is_minor,
+                                   test::shippedTonic(seed), kBars))
+            continue;
+          for (const OrnamentFigure& figure : ornamentFigures(decorated)) {
+            if (!isSlide(figure))
+              continue;
+            ++of_character;
+            held_fourths += opensOnFourth(decorated, figure, /*struck=*/false) ? 1 : 0;
+            if (figure.authored_start % kTicksPerBeat != 0)
+              continue;
+            EXPECT_FALSE(opensOnFourth(decorated, figure, /*struck=*/true))
+                << formTypeToString(form) << " " << subjectCharacterToString(character)
+                << (is_minor ? " minor" : " major") << " seed " << seed << " voice "
+                << int{figure.voice} << " tick " << figure.authored_start;
+          }
+        }
+      }
+      if (of_character > 0)
+        std::printf("[slide-opening] %-20s %-10s slides %zu\n", formTypeToString(form),
+                    subjectCharacterToString(character), of_character);
+      slides += of_character;
+    }
+  }
+  std::printf("[slide-opening] slides %zu, on a fourth over a held bass %zu\n", slides,
+              held_fourths);
+  EXPECT_GT(slides, held_fourths);
+  EXPECT_GT(held_fourths, 0u);
+}
+
 // A lean, a turn and a slide have no other opening. Where the bass that comes under the written
 // tone steps back to a consonance, they stay; where it leaps on, they are not placed.
 TEST(OrnamentPassTest, ShortFigureIsNotPlacedWhereNothingResolvesItsLanding) {
@@ -2860,8 +2980,8 @@ TEST(OrnamentPassTest, ShortFigureIsNotPlacedWhereNothingResolvesItsLanding) {
                kSlideTones,
                57,
                64,
-               {55, 53},
-               {55, 59},
+               {49, 47},
+               {49, 54},
                duration::kSixteenthNote,
                "slide"},
        }) {

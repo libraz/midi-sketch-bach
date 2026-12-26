@@ -1489,7 +1489,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // short steps 14 -> 12, successions 51148 -> 51112. One count rises, fourths held 68 -> 70:
     // noble and severe A flat major, 44 bars, seed 8, bar 25, where the moved bass steps down
     // under a held tone and is then suspended.
-    {FormType::Fugue, 0, 0, 16, 26, 0, 0, 2, 2, 0, 51112, {70, 12, 5, 5}},
+    // A slide opens no fourth over a bass struck with it:
+    // successions 51112 -> 51100.
+    {FormType::Fugue, 0, 0, 16, 26, 0, 0, 2, 2, 0, 51100, {70, 12, 5, 5}},
     // The fugue half is assembled by the same section builder as the bare fugue,
     // so every closure above holds here unchanged. The prelude half writes its
     // two voices through the same parallel-aware wave: its bass support tone is
@@ -1957,7 +1959,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // tone: successions 25719 -> 25695.
     // A turn keeps its auxiliaries off a tritone with the bass:
     // successions 25695 -> 25683.
-    {FormType::ToccataAndFugue, 84, 84, 11, 1, 0, 7, 2, 1, 0, 25683, {9, 3, 0, 0}},
+    // A slide opens no fourth over a bass struck with it:
+    // successions 25683 -> 25647.
+    {FormType::ToccataAndFugue, 84, 84, 11, 1, 0, 7, 2, 1, 0, 25647, {9, 3, 0, 0}},
     // The counter figuration is one continuous voice across the ground cycles
     // and is read as one at every seam; its oscillation tones rank a hidden
     // perfect below a true one; the cadential suspension is chosen against the
@@ -2102,7 +2106,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // Ornament groups read as their authored tone: fourths 107 -> 98.
     // The upper lines go on from their cadence figures where they rested: hidden 29 -> 25,
     // successions 28165 -> 28905.
-    {FormType::Passacaglia, 0, 0, 25, 0, 0, 0, 2, 0, 0, 28905, {14, 54, 7, 23}},
+    // A slide opens no fourth over a bass struck with it:
+    // successions 28905 -> 28899.
+    {FormType::Passacaglia, 0, 0, 25, 0, 0, 0, 2, 0, 0, 28899, {14, 54, 7, 23}},
     // Its stretto reads four canon configurations and refuses one that sounds a
     // true parallel, where the follower would otherwise be the leader's exact
     // imitation an octave away at a fixed one-bar delay -- the subject's own
@@ -2197,7 +2203,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // tone: successions 30823 -> 30666.
     // A turn keeps its auxiliaries off a tritone with the bass:
     // successions 30666 -> 30660.
-    {FormType::FantasiaAndFugue, 0, 0, 15, 1, 16, 0, 2, 1, 1, 30660, {12, 6, 0, 0}},
+    // A slide opens no fourth over a bass struck with it:
+    // successions 30660 -> 30636.
+    {FormType::FantasiaAndFugue, 0, 0, 15, 1, 16, 0, 2, 1, 1, 30636, {12, 6, 0, 0}},
     {FormType::CelloPrelude, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0, 0, 0, 0}},
     // Two voices only, so an arrival on a perfect interval meets a fixed bass
     // with no third part to hide behind. No true parallel of either class
@@ -3036,7 +3044,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // battuta 158 -> 156, fourths held 602 -> 600, short steps 79 -> 75, other short 40 -> 39,
     // successions 502239 -> 501849. One count rises, hidden 86 -> 87: playful C sharp minor,
     // 128 bars, seed 7, bar 16.
-    {FormType::Fugue, 0, 0, 87, 156, 0, 0, 4, 3, 0, 501849, {600, 75, 75, 39}},
+    // A slide opens no fourth over a bass struck with it:
+    // successions 501849 -> 501730.
+    {FormType::Fugue, 0, 0, 87, 156, 0, 0, 4, 3, 0, 501730, {600, 75, 75, 39}},
     // The fugue half carries the same choices and the prelude half adds no true
     // parallel of its own at any length. Its hidden column is the one that rises
     // with the beat anchor's contrary tier reaching past the bar head, and the
@@ -3182,7 +3192,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // A figuration's bar head that would strike no chord takes a clean scale tone:
     // fourths held 428 -> 421, short steps 56 -> 50, short leaps 87 -> 83,
     // successions 645753 -> 645669.
-    {FormType::PreludeAndFugue, 0, 0, 112, 112, 0, 0, 4, 3, 0, 645669, {421, 50, 83, 26}},
+    // A slide opens no fourth over a bass struck with it:
+    // successions 645669 -> 645637.
+    {FormType::PreludeAndFugue, 0, 0, 112, 112, 0, 0, 4, 3, 0, 645637, {421, 50, 83, 26}},
 }};
 
 // Sweeps `entry`'s form at every shipped length and compares it against the row's pins.
@@ -3301,7 +3313,9 @@ constexpr std::array<LengthCeiling, 2> kSectionalLengthCeilings = {{
     // successions 294864 -> 294861.
     // A figuration's bar head that would strike no chord takes a clean scale tone:
     // successions 294861 -> 294879.
-    {FormType::ToccataAndFugue, 336, 336, 41, 1, 0, 7, 2, 1, 0, 294879, {56, 14, 0, 0}},
+    // A slide opens no fourth over a bass struck with it:
+    // successions 294879 -> 294726.
+    {FormType::ToccataAndFugue, 336, 336, 41, 1, 0, 7, 2, 1, 0, 294726, {56, 14, 0, 0}},
     // An ornament that brings a perfect-motion fault or a cross relation yields to its written
     // tone: successions 331183 -> 330229.
     // A turn keeps its auxiliaries off a tritone with the bass:
@@ -3310,7 +3324,9 @@ constexpr std::array<LengthCeiling, 2> kSectionalLengthCeilings = {{
     // successions 330049 -> 330085.
     // A figuration's bar head that would strike no chord takes a clean scale tone:
     // successions 330085 -> 330103.
-    {FormType::FantasiaAndFugue, 0, 0, 59, 1, 40, 0, 2, 1, 1, 330103, {71, 26, 0, 0}},
+    // A slide opens no fourth over a bass struck with it:
+    // successions 330103 -> 329833.
+    {FormType::FantasiaAndFugue, 0, 0, 59, 1, 40, 0, 2, 1, 1, 329833, {71, 26, 0, 0}},
 }};
 
 TEST(ShippedCounterpointRatchet, SectionalFormsMatchPinnedCountsAtEveryLength) {
