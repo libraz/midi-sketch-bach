@@ -380,10 +380,29 @@ void addFigurationSpan(FugueAssembly& asm_ctx, VoiceId voice, int first_bar, int
     // the ornament pass has a strong-beat quarter-or-longer top note for the
     // mandatory section-cadence trill.
     const bool cadential_close = cadential_close_last_bar && (bar == last_bar);
-    appendFigurationWaveBar(asm_ctx.theme_tones, section, bar, voice,
-                            chords[static_cast<std::size_t>(bar - plan_base)], mode, notes_per_beat,
+    const ChordSpec& chord = chords[static_cast<std::size_t>(bar - plan_base)];
+    int entry_anchor = prev_anchor;
+    const std::size_t heads_before = section.off_chord_anchor_ticks.size();
+    const WaveVetoStats before = waveVetoStats();
+    appendFigurationWaveBar(asm_ctx.theme_tones, section, bar, voice, chord, mode, notes_per_beat,
                             offset, prev_anchor, kBandLo[voice], kBandHi[voice], kFugueVoices,
-                            cadential_close);
+                            cadential_close, &asm_ctx.out->harmony);
+    if (section.off_chord_anchor_ticks.size() == heads_before)
+      continue;
+    // The line only reads the other voices, so the same registry serves the bar built again.
+    OnChordBar on_chord;
+    on_chord.off_chord_stats = waveVetoStats();
+    waveVetoStats() = before;
+    ThemeToneRegistry registry = asm_ctx.theme_tones;
+    on_chord.section.voice = voice;
+    on_chord.section.start_tick = barTick(bar);
+    on_chord.section.end_tick = barTick(bar + 1);
+    appendFigurationWaveBar(registry, on_chord.section, bar, voice, chord, mode, notes_per_beat,
+                            offset, entry_anchor, kBandLo[voice], kBandHi[voice], kFugueVoices,
+                            cadential_close, &asm_ctx.out->harmony, /*head_on_chord=*/true);
+    on_chord.on_chord_stats = waveVetoStats();
+    waveVetoStats() = on_chord.off_chord_stats;
+    asm_ctx.on_chord_bars.push_back(std::move(on_chord));
   }
   coalesceConsecutiveSamePitch(section.notes);
   asm_ctx.out->material.figuration_sections.push_back(section);
@@ -2657,10 +2676,10 @@ struct PlacedTone {
 /// @param section_start Tones starting before this tick are left as their builder wrote them.
 /// @return Every tone this pass moved, so a later pass reading the placement
 ///         registry (which keeps the authored tone) can see the current one.
-std::vector<PlacedTone> spellFreeLinesInLocalKey(FugueAssembly& asm_ctx, Tick section_start) {
+std::vector<PlacedTone> spellFreeLinesInLocalKey(FugueAssembly& asm_ctx, Tick section_start,
+                                                 std::vector<PlacedTone> respelled) {
   HarnessFixture& out = *asm_ctx.out;
   const HarmonicPlan& plan = out.harmony;
-  std::vector<PlacedTone> respelled;
   const KeyContext home{static_cast<std::uint8_t>(plan.tonic_pc % 12), plan.is_minor};
 
   struct KeyArea {
@@ -2729,36 +2748,6 @@ std::vector<PlacedTone> spellFreeLinesInLocalKey(FugueAssembly& asm_ctx, Tick se
     return true;
   };
 
-  const auto chord_at = [&](Tick tick) { return rule_helpers::chordAt(plan, tick); };
-  const auto harmony_holds = [&](const ChordEvent* chord, int pitch, int bent,
-                                 const KeyContext& key) {
-    if (chord == nullptr) {
-      return false;
-    }
-    std::size_t tone_count = 0;
-    const auto tones = chordPitchClasses(*chord, &tone_count);
-    const int pitch_class = ((pitch % 12) + 12) % 12;
-    const int bent_class = ((bent % 12) + 12) % 12;
-    for (std::size_t tone = 0; tone < tone_count; ++tone) {
-      if (tones[tone] == pitch_class) {
-        return true;  // the tone IS the harmony; its spelling outranks the scale.
-      }
-      if (tones[tone] == bent_class) {
-        return false;  // the bend lands ON the harmony, which is where it belongs.
-      }
-    }
-    for (std::size_t tone = 0; tone < tone_count; ++tone) {
-      const int tone_class = tones[tone];
-      if (inKey(tone_class, key)) {
-        continue;
-      }
-      const int distance = ((tone_class - bent_class) % 12 + 12) % 12;
-      if (distance == 1 || distance == 11) {
-        return true;  // bending here would clash with the chord's own foreign tone.
-      }
-    }
-    return false;
-  };
   const auto carrier_voice = [&](Tick tick) {
     for (const Span& span : out.voice_plan.spans) {
       if (span.intent == VoiceIntent::CountersubjectCarrier && span.start_tick <= tick &&
@@ -2854,7 +2843,7 @@ std::vector<PlacedTone> spellFreeLinesInLocalKey(FugueAssembly& asm_ctx, Tick se
       if (bent == pitch || bent < 0 || bent > 127) {
         return;
       }
-      if (harmony_holds(chord_at(note.start_tick), pitch, bent, area.key)) {
+      if (chordKeepsSpelling(plan, note.start_tick, pitch, bent, area.key)) {
         return;
       }
       // A moved tone is one end of two successions -- the arrival at it and the
@@ -3769,6 +3758,24 @@ bool leavesBassFourth(const Sounding& sounding, VoiceId voice, int cand, Tick on
   return false;
 }
 
+/// @brief Whether `cand` at a bar head strikes a sound outside every seventh chord where
+///        `original` does not.
+template <typename Sounding>
+bool newlyOutsideChord(const Sounding& sounding, VoiceId voice, int own_prev, int original,
+                       int cand, Tick onset) {
+  if (onset == 0 || onset % kTicksPerBar != 0)
+    return false;
+  std::array<ConcurrentMotion, kFugueVoices> motions;
+  for (VoiceId other = 0; other < kFugueVoices; ++other) {
+    if (other != voice)
+      motions[other] = {other, sounding(other, onset - 1), sounding(other, onset)};
+  }
+  const ConcurrentMotion* first = motions.data();
+  const ConcurrentMotion* last = first + motions.size();
+  return strikesOutsideChord(cand, own_prev, first, last) &&
+         !strikesOutsideChord(original, own_prev, first, last);
+}
+
 /// @brief Re-aim the tone an accompaniment span or an episode line hands over with.
 ///
 /// A span boundary is the one place in this form where two voices can both
@@ -3791,7 +3798,8 @@ bool leavesBassFourth(const Sounding& sounding, VoiceId voice, int cand, Tick on
 /// spanned; it may take a dissonance only where the tone it replaces was
 /// consonant and no consonant tone improves on the fault, which is the same
 /// order of preference the accompaniment's own anchor guard uses one layer down.
-/// Nor may it leave a fourth over the bass the displaced tone did not.
+/// Nor may it leave a fourth over the bass the displaced tone did not, nor strike a sound
+/// outside every seventh chord at a bar head where that tone did not.
 ///
 /// A line that stops on such a fourth and rests a beat or more is re-aimed too, whatever
 /// follows: to the nearest consonant tone that worsens no motion, or, where none exists,
@@ -3964,6 +3972,13 @@ std::vector<PlacedTone> relieveFigurationSeams(FugueAssembly& asm_ctx, Tick sect
              (own_prev < 0 || std::abs(cand - own_prev) <= entry_ceiling) &&
              (own_next < 0 || std::abs(own_next - cand) <= exit_ceiling);
     };
+    // Asked last, so that it counts only tones the pass would have taken.
+    const auto refused_at_head = [&](int cand) {
+      const bool refused =
+          newlyOutsideChord(sounding, voice, own_prev, original, cand, tail.start_tick);
+      waveVetoStats().seam_relief_refused += refused ? 1 : 0;
+      return refused;
+    };
     auto admissible = [&](int cand, bool allow_dissonance, int worst_fault) {
       if (!fits_line(cand))
         return false;
@@ -3989,8 +4004,9 @@ std::vector<PlacedTone> relieveFigurationSeams(FugueAssembly& asm_ctx, Tick sect
         return false;
       if (read_only_here && !enters_no_worse(cand))
         return false;
-      return original_bass_fourth ||
-             !leavesBassFourth(sounding, voice, cand, tail.start_tick, seam);
+      return (original_bass_fourth ||
+              !leavesBassFourth(sounding, voice, cand, tail.start_tick, seam)) &&
+             !refused_at_head(cand);
     };
 
     // Dissonant pairs the tail makes at an accent, the declared chord's own seventh apart.
@@ -4075,7 +4091,8 @@ std::vector<PlacedTone> relieveFigurationSeams(FugueAssembly& asm_ctx, Tick sect
           for (const int cand : {original - dist, original + dist}) {
             if (fits_line(cand) && agrees(cand, allow_sixth) && seam_fault(cand) <= worst_fault &&
                 enters_no_worse(cand) && dissonates_no_more(cand) && adds_no_fault(cand) &&
-                !leavesBassFourth(sounding, voice, cand, tail.start_tick, seam))
+                !leavesBassFourth(sounding, voice, cand, tail.start_tick, seam) &&
+                !refused_at_head(cand))
               return cand;
           }
         }
@@ -4164,8 +4181,9 @@ std::vector<PlacedTone> relieveFigurationSeams(FugueAssembly& asm_ctx, Tick sect
 /// better on both sides. The parallel ranks above the contrary arrival, as the
 /// seam relief ranks them, so a parallel may still be relieved onto a contrary
 /// arrival while a contrary arrival is relieved only onto a tone free of both.
-/// Nor may it leave a fourth over the bass the original did not. Anything else is
-/// left as placed.
+/// Nor may it leave a fourth over the bass the original did not, nor strike a sound
+/// outside every seventh chord at a bar head where the original did not. Anything
+/// else is left as placed.
 ///
 /// @param asm_ctx Assembly whose figuration is re-aimed in place.
 /// @param section_start Tones starting before this tick are left as their builder wrote them.
@@ -4233,6 +4251,12 @@ std::vector<PlacedTone> relieveFigurationParallels(FugueAssembly& asm_ctx, Tick 
         }
         return false;
       };
+      // Asked last, so that it counts only tones the pass would have taken.
+      const auto refused_at_head = [&](int cand) {
+        const bool refused = newlyOutsideChord(sounding, voice, own_prev, original, cand, onset);
+        waveVetoStats().parallel_relief_refused += refused ? 1 : 0;
+        return refused;
+      };
       for (int dist = 1; dist <= 7; ++dist) {
         bool placed = false;
         for (const int sgn : {-1, 1}) {
@@ -4241,7 +4265,8 @@ std::vector<PlacedTone> relieveFigurationParallels(FugueAssembly& asm_ctx, Tick 
               (chord != nullptr && !chord_tone(cand)) ||
               (original_consonant && !consonant_with_others(cand)) ||
               motion_fault(cand) >= original_fault ||
-              (!original_bass_fourth && leavesBassFourth(sounding, voice, cand, onset, release))) {
+              (!original_bass_fourth && leavesBassFourth(sounding, voice, cand, onset, release)) ||
+              refused_at_head(cand)) {
             continue;
           }
           note.pitch = static_cast<std::uint8_t>(cand);
@@ -4255,6 +4280,168 @@ std::vector<PlacedTone> relieveFigurationParallels(FugueAssembly& asm_ctx, Tick 
     }
   }
   return replaced;
+}
+
+/// @brief Choose again each bar head set off the chord that a later relief left dissonant.
+///
+/// The head was consonant with the upper voices as they were then placed. Where one of them has
+/// since moved to a second, seventh or tritone with it, or to a fourth over it as the bass, the
+/// nearest tone of the chord or the scale with none of these at its onset and no worse motion is
+/// taken. A head that comes to repeat the tone after it is joined to it.
+///
+/// @param asm_ctx Assembly whose figuration is re-aimed in place.
+/// @param section_start Tones starting before this tick are left as their builder wrote them.
+/// @param replaced Tones already moved after their span was built.
+/// @param stranded Receives the bar of each such head that has no such tone.
+/// @return `replaced` extended by every tone this pass moved.
+std::vector<PlacedTone> resettleOffChordHeads(FugueAssembly& asm_ctx, Tick section_start,
+                                              std::vector<PlacedTone> replaced,
+                                              std::vector<OnChordBar>* stranded) {
+  const HarmonicPlan& plan = asm_ctx.out->harmony;
+  const auto sounding = [&](VoiceId voice, Tick tick) {
+    for (auto rep = replaced.rbegin(); rep != replaced.rend(); ++rep) {
+      if (rep->voice == voice && tick >= rep->start && tick < rep->start + rep->duration)
+        return rep->pitch;
+    }
+    return asm_ctx.theme_tones.soundingPitchInVoice(voice, tick);
+  };
+  for (FigurationSection& section : asm_ctx.out->material.figuration_sections) {
+    const VoiceId voice = section.voice;
+    for (std::size_t idx = 0; idx < section.notes.size(); ++idx) {
+      MaterialNote& note = section.notes[idx];
+      const Tick onset = note.start_tick;
+      const Tick release = onset + note.duration;
+      const auto head = std::find(section.off_chord_anchor_ticks.begin(),
+                                  section.off_chord_anchor_ticks.end(), onset);
+      if (onset == 0 || onset < section_start || head == section.off_chord_anchor_ticks.end())
+        continue;
+      const int own_prev = sounding(voice, onset - 1);
+      const int own_next = sounding(voice, release);
+      std::array<ConcurrentMotion, kFugueVoices> into;
+      std::array<ConcurrentMotion, kFugueVoices> out_of;
+      for (VoiceId other = 0; other < kFugueVoices; ++other) {
+        if (other == voice)
+          continue;
+        into[other] = {other, sounding(other, onset - 1), sounding(other, onset)};
+        out_of[other] = {other, sounding(other, release - 1), sounding(other, release)};
+      }
+      const auto lowest_with = [&](int pitch) {
+        int lowest = pitch;
+        for (const ConcurrentMotion& motion : into)
+          lowest = motion.curr >= 0 ? std::min(lowest, motion.curr) : lowest;
+        return lowest;
+      };
+      // Every dissonance is one class: a second, seventh, tritone, or a fourth over the bass.
+      const auto dissonates = [&](int pitch) {
+        const bool is_bass = lowest_with(pitch) == pitch;
+        return std::any_of(into.begin(), into.end(), [&](const ConcurrentMotion& motion) {
+          return motion.curr >= 0 &&
+                 (!isConsonantPair(pitch, motion.curr) ||
+                  (is_bass && (motion.curr - pitch) % 12 == interval::kPerfect4th));
+        });
+      };
+      const int original = static_cast<int>(note.pitch);
+      if (!dissonates(original))
+        continue;
+      const auto motion_fault = [&](int pitch) {
+        int worst = kMotionRankClean;
+        for (const ConcurrentMotion& motion : into)
+          worst = std::max(worst, perfectMotionRank(own_prev, pitch, motion.prev, motion.curr));
+        for (const ConcurrentMotion& motion : out_of)
+          worst = std::max(worst, perfectMotionRank(pitch, own_next, motion.prev, motion.curr));
+        return worst;
+      };
+      const auto joins = [](int from, int to) {
+        const int size = std::abs(to - from);
+        return from < 0 || to < 0 || (size % 12 != interval::kTritone && size <= interval::kOctave);
+      };
+      // Which of the other voices lie below `pitch`; a head keeps its place among them.
+      const auto place = [&](int pitch) {
+        std::array<bool, kFugueVoices> below{};
+        for (VoiceId other = 0; other < kFugueVoices; ++other)
+          below[other] = into[other].curr >= 0 && into[other].curr < pitch;
+        return below;
+      };
+      const KeyContext key = localKeyAt(plan, onset);
+      const detail::PcMask chord = rule_helpers::chordPcsAt(plan, onset);
+      const auto of_the_chord = [&](int pitch) { return (chord & detail::pcBit(pitch)) != 0; };
+      const auto clean = [&](int cand) {
+        return cand >= kBandLo[voice] && cand <= kBandHi[voice] &&
+               (of_the_chord(cand) || inKey(cand, key)) && place(cand) == place(original) &&
+               !dissonates(cand) && joins(own_prev, cand) && joins(cand, own_next) &&
+               motion_fault(cand) <= motion_fault(original);
+      };
+      int chosen = original;
+      for (int dist = 1; dist <= kBandHi[voice] - kBandLo[voice] && chosen == original; ++dist) {
+        for (const int cand : {original + dist, original - dist})
+          chosen = clean(cand) ? cand : chosen;
+      }
+      if (chosen == original) {
+        const auto bar = std::find_if(asm_ctx.on_chord_bars.begin(), asm_ctx.on_chord_bars.end(),
+                                      [&](const OnChordBar& on_chord) {
+                                        return on_chord.section.voice == voice &&
+                                               on_chord.section.start_tick == onset;
+                                      });
+        if (bar != asm_ctx.on_chord_bars.end())
+          stranded->push_back(*bar);
+        continue;
+      }
+      note.pitch = static_cast<std::uint8_t>(chosen);
+      replaced.push_back({onset, note.duration, voice, chosen});
+      if (of_the_chord(chosen))
+        section.off_chord_anchor_ticks.erase(head);
+      if (own_next == chosen && idx + 1 < section.notes.size() &&
+          section.notes[idx + 1].start_tick == release) {
+        note.duration += section.notes[idx + 1].duration;
+        section.notes.erase(section.notes.begin() + static_cast<std::ptrdiff_t>(idx) + 1);
+      }
+    }
+  }
+  return replaced;
+}
+
+/// @brief Put `bar`, built with its head on the chord, in place of its voice's figuration there.
+/// @param replaced Extended by the bar's tones, which the placement registry does not hold.
+void returnBarToChord(const FigurationSection& bar, HarnessFixture* out,
+                      std::vector<PlacedTone>* replaced) {
+  for (const MaterialNote& note : bar.notes)
+    replaced->push_back({note.start_tick, note.duration, bar.voice, static_cast<int>(note.pitch)});
+  for (FigurationSection& section : out->material.figuration_sections) {
+    if (section.voice != bar.voice || section.start_tick > bar.start_tick ||
+        section.end_tick < bar.end_tick)
+      continue;
+    std::vector<MaterialNote> notes;
+    bool placed = false;
+    const auto place = [&] {
+      if (!placed)
+        notes.insert(notes.end(), bar.notes.begin(), bar.notes.end());
+      placed = true;
+    };
+    for (const MaterialNote& note : section.notes) {
+      const Tick end = note.start_tick + note.duration;
+      if (note.start_tick < bar.start_tick) {
+        // A tone joined to the head this bar no longer has ends where the bar begins.
+        notes.push_back(note);
+        notes.back().duration = std::min(note.duration, bar.start_tick - note.start_tick);
+        continue;
+      }
+      place();
+      if (end <= bar.end_tick)
+        continue;
+      // A tone the bar was joined to across its end keeps what sounds after it.
+      notes.push_back(note);
+      notes.back().start_tick = std::max(note.start_tick, bar.end_tick);
+      notes.back().duration = end - notes.back().start_tick;
+    }
+    place();
+    coalesceConsecutiveSamePitch(notes);
+    section.notes = std::move(notes);
+    std::vector<Tick>& heads = section.off_chord_anchor_ticks;
+    heads.erase(std::remove(heads.begin(), heads.end(), bar.start_tick), heads.end());
+    section.relaxed_anchor_ticks.insert(section.relaxed_anchor_ticks.end(),
+                                        bar.relaxed_anchor_ticks.begin(),
+                                        bar.relaxed_anchor_ticks.end());
+  }
 }
 
 /// @brief Take the seventh back out of any chord the voices do not support.
@@ -5717,13 +5904,32 @@ int fugueSectionOrdinal(FormType form) {
 
 void settleFugueSection(FugueAssembly& asm_ctx, int first_bar) {
   const Tick section_start = barTick(first_bar);
-  std::vector<PlacedTone> replaced = spellFreeLinesInLocalKey(asm_ctx, section_start);
-  replaced = agreeWithThemeInflections(asm_ctx, section_start, std::move(replaced));
-  // Up to here a tone moved only to be spelled in its key.
-  const std::size_t first_cure = replaced.size();
-  replaced = relieveFigurationHandoffs(asm_ctx, section_start, std::move(replaced));
-  replaced = relieveFigurationSeams(asm_ctx, section_start, std::move(replaced));
-  replaced = relieveFigurationParallels(asm_ctx, section_start, std::move(replaced));
+  // Where the reliefs leave a head set off the chord no clean tone, its bar goes back to the chord
+  // and they run again over it. Each round returns a bar at least, so the rounds end.
+  const bool may_return = !asm_ctx.on_chord_bars.empty();
+  HarnessFixture as_built = may_return ? *asm_ctx.out : HarnessFixture{};
+  WaveVetoStats stats = waveVetoStats();
+  std::vector<PlacedTone> returned;
+  std::vector<PlacedTone> replaced;
+  std::size_t first_cure = 0;
+  for (std::vector<OnChordBar> stranded;; stranded.clear()) {
+    replaced = spellFreeLinesInLocalKey(asm_ctx, section_start, returned);
+    replaced = agreeWithThemeInflections(asm_ctx, section_start, std::move(replaced));
+    // Up to here a tone moved only to be spelled in its key.
+    first_cure = replaced.size();
+    replaced = relieveFigurationHandoffs(asm_ctx, section_start, std::move(replaced));
+    replaced = relieveFigurationSeams(asm_ctx, section_start, std::move(replaced));
+    replaced = relieveFigurationParallels(asm_ctx, section_start, std::move(replaced));
+    replaced = resettleOffChordHeads(asm_ctx, section_start, std::move(replaced), &stranded);
+    if (stranded.empty())
+      break;
+    for (const OnChordBar& bar : stranded) {
+      returnBarToChord(bar.section, &as_built, &returned);
+      stats.replace(bar.off_chord_stats, bar.on_chord_stats);
+    }
+    *asm_ctx.out = as_built;
+    waveVetoStats() = stats;
+  }
   retractUnsupportedSevenths(asm_ctx, section_start);
   replaced = chainEpisodeSuspensions(asm_ctx, section_start, std::move(replaced));
   replaced = holdFigurationSteps(asm_ctx, section_start, std::move(replaced));

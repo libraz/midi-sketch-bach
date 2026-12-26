@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "composer/bar_material.h"
+#include "composer/chord_voicing.h"
 #include "composer/material_pair_guard.h"
 #include "composer/minor_material.h"
 #include "composer/rule_helpers.h"
@@ -868,6 +869,77 @@ std::vector<int> lineRankFromLastTone(int last_tone, Tick onset, int band_lo, in
     ranks.push_back(rank);
   }
   return ranks;
+}
+
+namespace {
+
+/// @brief Whether one dominant, minor, half-diminished, major or diminished seventh chord holds
+///        every tone of `sounding`.
+bool fitsSeventhChord(detail::PcMask sounding) {
+  constexpr int kChords[][4] = {
+      {0, 4, 7, 10}, {0, 3, 7, 10}, {0, 3, 6, 10}, {0, 4, 7, 11}, {0, 3, 6, 9}};
+  for (int root = 0; root < 12; ++root) {
+    for (const auto& chord : kChords) {
+      detail::PcMask held = 0;
+      for (const int step : chord)
+        held = static_cast<detail::PcMask>(held | detail::pcBit(root + step));
+      if ((sounding & ~held) == 0)
+        return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool strikesOutsideChord(int cand, int line_prev, const ConcurrentMotion* first,
+                         const ConcurrentMotion* last) {
+  if (cand == line_prev)
+    return false;
+  int lowest = cand;
+  detail::PcMask sounding = detail::pcBit(cand);
+  for (const ConcurrentMotion* motion = first; motion != last; ++motion) {
+    if (motion->curr < 0)
+      continue;
+    lowest = std::min(lowest, motion->curr);
+    sounding = static_cast<detail::PcMask>(sounding | detail::pcBit(motion->curr));
+  }
+  const bool strikes = std::any_of(first, last, [&](const ConcurrentMotion& motion) {
+    return motion.curr >= 0 && motion.prev != motion.curr &&
+           (cand == lowest || motion.curr == lowest) && !isConsonantIc(cand - motion.curr);
+  });
+  return strikes && !fitsSeventhChord(sounding);
+}
+
+bool chordKeepsSpelling(const HarmonicPlan& plan, Tick tick, int pitch, int bent,
+                        const KeyContext& key) {
+  const ChordEvent* chord = rule_helpers::chordAt(plan, tick);
+  if (chord == nullptr) {
+    return false;
+  }
+  std::size_t tone_count = 0;
+  const auto tones = chordPitchClasses(*chord, &tone_count);
+  const int pitch_class = ((pitch % 12) + 12) % 12;
+  const int bent_class = ((bent % 12) + 12) % 12;
+  for (std::size_t tone = 0; tone < tone_count; ++tone) {
+    if (tones[tone] == pitch_class) {
+      return true;  // the tone IS the harmony; its spelling outranks the scale.
+    }
+    if (tones[tone] == bent_class) {
+      return false;  // the bend lands ON the harmony, which is where it belongs.
+    }
+  }
+  for (std::size_t tone = 0; tone < tone_count; ++tone) {
+    const int tone_class = tones[tone];
+    if (inKey(tone_class, key)) {
+      continue;
+    }
+    const int distance = ((tone_class - bent_class) % 12 + 12) % 12;
+    if (distance == 1 || distance == 11) {
+      return true;  // bending here would clash with the chord's own foreign tone.
+    }
+  }
+  return false;
 }
 
 int consonantChordTone(const detail::ChordSpec& chord, int voice, int band_lo, int band_hi,

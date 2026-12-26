@@ -188,6 +188,18 @@ struct ConcurrentMotion {
   int curr = -1;      // sounding pitch at the current onset (-1 = silent).
 };
 
+/// @brief Whether `cand`, struck after `line_prev`, makes a second, seventh or tritone with the
+///        struck lowest tone in a sound that no seventh chord holds.
+/// @param first First of the other voices' motions into the onset.
+/// @param last One past the last of them.
+bool strikesOutsideChord(int cand, int line_prev, const ConcurrentMotion* first,
+                         const ConcurrentMotion* last);
+
+/// @brief Whether the chord at `tick` keeps `pitch` from being respelled as `bent` in `key`: it
+///        names the tone, or the respelling would lie a semitone from its tone foreign to the key.
+bool chordKeepsSpelling(const HarmonicPlan& plan, Tick tick, int pitch, int bent,
+                        const KeyContext& key);
+
 /// @brief Perfect-motion fault ranks a moving line can form against another,
 ///        clean to worst: battuta, hidden perfect, contrary arrival at the same
 ///        perfect class, true parallel. Callers relieve a fault only onto a

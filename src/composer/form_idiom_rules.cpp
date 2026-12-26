@@ -793,7 +793,9 @@ void checkFormIdiomRules(const FormIdiomContext& context, ValidationReport* out_
   // it walk freely through non-chord tones, and the two constraints can close on
   // each other until no chord tone in the voice band is playable at all. The
   // builder stamps that bit only after scanning the whole band, so the exemption
-  // is carried by proof rather than granted by default.
+  // is carried by proof rather than granted by default. FigurationAnchorOffChord
+  // exempts the heads whose chord tone would have struck a sound no seventh chord
+  // holds.
   // For each note stamped FigurationCommitted (and not PedalPreparation)
   // whose onset lands on a bar downbeat (start_tick % ticks_per_bar == 0), resolve
   // the active ChordEvent (latest plan.chords entry with start_tick <= the note's
@@ -811,6 +813,8 @@ void checkFormIdiomRules(const FormIdiomContext& context, ValidationReport* out_
         continue;  // pedal points are held against changing harmony.
       if (hasRuleBit(provenance, i, RuleBit::FigurationAnchorRelaxed))
         continue;  // no chord tone was reachable; the builder proved exhaustion.
+      if (hasRuleBit(provenance, i, RuleBit::FigurationAnchorOffChord))
+        continue;  // the chord tone would have struck no chord.
       const auto& note = notes[i];
       const Tick authored_tick =
           provenance[i].has_authored_note ? provenance[i].authored_start_tick : note.start_tick;

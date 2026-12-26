@@ -391,6 +391,11 @@ struct FigurationSection {
   // theme tones, inside the voice-order window, and free of a perfect parallel.
   // The replay stamps FigurationAnchorRelaxed on the notes starting here.
   std::vector<Tick> relaxed_anchor_ticks;
+  // Bar-downbeat onsets set on a clean scale tone because the chord tone would
+  // have struck a sound no seventh chord holds. The replay stamps
+  // FigurationAnchorOffChord on the notes sounding here: a head repeating the
+  // line's tone is joined to the note before the bar.
+  std::vector<Tick> off_chord_anchor_ticks;
 };
 
 // Organ Toccata. The four Bach toccata archetypes:

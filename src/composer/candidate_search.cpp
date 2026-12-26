@@ -606,6 +606,13 @@ std::vector<Candidate> CandidateSearch::enumerate(const Span& span,
         if (std::find(section.relaxed_anchor_ticks.begin(), section.relaxed_anchor_ticks.end(),
                       mnote.start_tick) != section.relaxed_anchor_ticks.end())
           note_bits |= (ruleBitMask(RuleBit::FigurationAnchorRelaxed));
+        // An off-chord head repeating the line's tone was joined to the note before the bar.
+        if (std::any_of(section.off_chord_anchor_ticks.begin(),
+                        section.off_chord_anchor_ticks.end(), [&clipped](Tick head) {
+                          return clipped.start_tick <= head &&
+                                 head < clipped.start_tick + clipped.duration;
+                        }))
+          note_bits |= ruleBitMask(RuleBit::FigurationAnchorOffChord);
         out.push_back(emitReplayNote(clipped, span.voice, harmonic_plan, material, note_bits));
       }
     }

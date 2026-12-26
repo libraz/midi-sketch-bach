@@ -744,6 +744,208 @@ void appendScalarWaveBar(std::vector<MaterialNote>& dst, int bar, const detail::
   prev_pitch = last_pitch;
 }
 
+namespace {
+
+/// @brief One beat onset of the wave line, as its anchor is chosen.
+struct WaveOnset {
+  const detail::ChordSpec& chord;
+  detail::Mode mode;
+  int voice;
+  int band_lo;
+  int band_hi;
+  int target;     // the line's running pitch the anchor stays near.
+  int line_prev;  // the line's last sounding tone (-1 = none).
+  Tick tick;
+  const std::vector<int>& theme_pitches;
+  const std::vector<ConcurrentMotion>& motions;
+  const std::vector<int>& window_pitches;
+  const HarmonicPlan* plan;
+  const ThemeToneRegistry& registry;
+  VoiceId num_voices;
+  Tick line_prev_tick;  // where `line_prev` starts.
+};
+
+/// @brief `pitch` as the local key respells a free tone at `tick`, read before the line is whole:
+///        the respelling also declines a worse perfect motion or a repeated tone, which only the
+///        finished line shows.
+int spelledInLocalKey(const HarmonicPlan* plan, int pitch, Tick tick) {
+  if (plan == nullptr || pitch < 0)
+    return pitch;
+  const KeyContext key = localKeyAt(*plan, tick);
+  if (key.tonic_pc == plan->tonic_pc % 12 && key.is_minor == plan->is_minor)
+    return pitch;
+  const int bent = bendIntoKey(pitch, key, rule_helpers::chordPcsAt(*plan, tick));
+  return bent == pitch || chordKeepsSpelling(*plan, tick, pitch, bent, key) ? pitch : bent;
+}
+
+/// @brief A candidate as it will sound: respelled, unless that turns a tone consonant with every
+///        other voice into a dissonant one.
+int soundsInLocalKey(const WaveOnset& onset, int pitch) {
+  const int bent = spelledInLocalKey(onset.plan, pitch, onset.tick);
+  const auto consonant = [&](int tone) {
+    return std::all_of(onset.motions.begin(), onset.motions.end(),
+                       [&](const ConcurrentMotion& motion) {
+                         return motion.curr < 0 || isConsonantPair(tone, motion.curr);
+                       });
+  };
+  return consonant(pitch) && !consonant(bent) ? pitch : bent;
+}
+
+Tick tickBefore(Tick tick) {
+  return tick > 0 ? tick - 1 : Tick{0};
+}
+
+/// @brief The line's last tone as it will sound: respelled, unless that turns a tone consonant with
+///        every voice at its own onset into a dissonant one.
+int lineTailInLocalKey(const WaveOnset& onset) {
+  const int bent = spelledInLocalKey(onset.plan, onset.line_prev, onset.line_prev_tick);
+  bool consonant = true;
+  bool bent_consonant = true;
+  for (VoiceId other = 0; other < onset.num_voices; ++other) {
+    const int sounding = other == static_cast<VoiceId>(onset.voice)
+                             ? -1
+                             : onset.registry.soundingPitchInVoice(other, onset.line_prev_tick);
+    if (sounding < 0)
+      continue;
+    consonant = consonant && isConsonantPair(onset.line_prev, sounding);
+    bent_consonant = bent_consonant && isConsonantPair(bent, sounding);
+  }
+  return consonant && !bent_consonant ? onset.line_prev : bent;
+}
+
+/// @brief Whether the line enters `pitch` by a melodic tritone, both tones as they will sound.
+bool enteredByTritone(const WaveOnset& onset, int pitch) {
+  if (onset.line_prev < 0)
+    return false;
+  return std::abs(soundsInLocalKey(onset, pitch) - lineTailInLocalKey(onset)) % 12 ==
+         interval::kTritone;
+}
+
+/// @brief Whether `pitch` inflects a degree another voice spells otherwise at the onset or just
+///        before it.
+///
+/// The other tone may be a theme's, which keeps its spelling, or a free one, which may not, so it
+/// counts only where both readings of it cross.
+bool crossesAnotherVoice(const WaveOnset& onset, int pitch) {
+  if (onset.plan == nullptr)
+    return false;
+  const KeyContext key = localKeyAt(*onset.plan, onset.tick);
+  const int own = soundsInLocalKey(onset, pitch);
+  const auto crosses = [&](int other) {
+    return other >= 0 && rule_helpers::isCrossRelationPc(static_cast<std::uint8_t>(own % 12),
+                                                         static_cast<std::uint8_t>(other % 12),
+                                                         key.tonic_pc, key.is_minor);
+  };
+  const auto crosses_either_way = [&](int other, Tick tick) {
+    return crosses(other) && crosses(spelledInLocalKey(onset.plan, other, tick));
+  };
+  return std::any_of(onset.motions.begin(), onset.motions.end(),
+                     [&](const ConcurrentMotion& motion) {
+                       return crosses_either_way(motion.curr, onset.tick) ||
+                              crosses_either_way(motion.prev, tickBefore(onset.tick));
+                     });
+}
+
+/// @brief Best tone of the band that `admits` takes, consonant with every sounding voice, with no
+///        fourth over it as the bass and free of every perfect-motion class; -1 when none is.
+///
+/// Ordered as consonantChordTone orders its clean tier: within a fifth of the running pitch, then
+/// by clashes inside the sustain window, then by distance.
+template <typename Admits>
+int bestCleanTone(const WaveOnset& onset, const Admits& admits) {
+  int ceiling = onset.band_hi;
+  int floor = onset.band_lo;
+  for (const ConcurrentMotion& motion : onset.motions) {
+    if (motion.curr >= 0 && motion.voice < onset.voice)
+      ceiling = std::min(ceiling, motion.curr);
+    else if (motion.curr >= 0 && motion.voice > onset.voice)
+      floor = std::max(floor, motion.curr);
+  }
+  if (floor > ceiling) {
+    ceiling = onset.band_hi;
+    floor = onset.band_lo;
+  }
+  int lowest = 128;
+  for (const int theme : onset.theme_pitches)
+    lowest = std::min(lowest, theme);
+  for (const ConcurrentMotion& motion : onset.motions) {
+    if (motion.curr >= 0)
+      lowest = std::min(lowest, motion.curr);
+  }
+  const auto clean_against = [&](int pitch, int other) {
+    const bool fourth_over_bass = pitch < lowest && (other - pitch) % 12 == interval::kPerfect4th;
+    return isConsonantPair(pitch, other) && !fourth_over_bass;
+  };
+  int best = -1;
+  int best_key = 0;
+  for (int pitch = floor; pitch <= ceiling; ++pitch) {
+    const bool clean =
+        std::all_of(onset.theme_pitches.begin(), onset.theme_pitches.end(),
+                    [&](int theme) { return clean_against(pitch, theme); }) &&
+        std::all_of(onset.motions.begin(), onset.motions.end(),
+                    [&](const ConcurrentMotion& motion) {
+                      return motion.curr < 0 || clean_against(pitch, motion.curr);
+                    }) &&
+        worstPerfectMotionRank(onset.line_prev, pitch, onset.motions) == kMotionRankClean;
+    if (!clean || !admits(pitch, lowest))
+      continue;
+    const int window_clashes = static_cast<int>(
+        std::count_if(onset.window_pitches.begin(), onset.window_pitches.end(), [&](int sounding) {
+          return !isConsonantPair(pitch, sounding) &&
+                 !(isChordTonePc(onset.chord, pitch) && isChordTonePc(onset.chord, sounding));
+        }));
+    const int dist = std::abs(pitch - onset.target);
+    const int key = (dist > 7 ? 1 << 13 : 0) + window_clashes * 128 + dist;
+    if (best < 0 || key < best_key) {
+      best = pitch;
+      best_key = key;
+    }
+  }
+  return best;
+}
+
+/// @brief The scale tone off the chord a bar head takes when `anchor` would strike a sound no
+///        seventh chord holds; -1 when `anchor` stands.
+///
+/// The tone is not entered by a melodic tritone and crosses no other voice's spelling where the
+/// chord tone does not.
+int headOffTheChord(const WaveOnset& onset, int anchor) {
+  const ConcurrentMotion* first = onset.motions.data();
+  if (!strikesOutsideChord(anchor, onset.line_prev, first, first + onset.motions.size()))
+    return -1;
+  const bool anchor_crosses = crossesAnotherVoice(onset, anchor);
+  return bestCleanTone(onset, [&](int pitch, int /*lowest*/) {
+    return !isChordTonePc(onset.chord, pitch) && detail::inScale(pitch, onset.mode, &onset.chord) &&
+           !enteredByTritone(onset, pitch) &&
+           (anchor_crosses || !crossesAnotherVoice(onset, pitch));
+  });
+}
+
+/// @brief The clean tone a beat takes in place of an `anchor` entered by a melodic tritone, clear
+///        of a fourth against the lowest voice; `anchor` when it is not so entered or none exists.
+int beatClearOfTritone(const WaveOnset& onset, int anchor) {
+  if (!enteredByTritone(onset, anchor))
+    return anchor;
+  const auto doubles_seventh = [&](int pitch) {
+    const auto is_seventh = [&](int tone) {
+      return onset.chord.seventh && tone % 12 == detail::chordSeventhPc(onset.chord);
+    };
+    return is_seventh(pitch) && std::any_of(onset.motions.begin(), onset.motions.end(),
+                                            [&](const ConcurrentMotion& motion) {
+                                              return motion.curr >= 0 && is_seventh(motion.curr);
+                                            });
+  };
+  const int cleaner = bestCleanTone(onset, [&](int pitch, int lowest) {
+    return (isChordTonePc(onset.chord, pitch) ||
+            detail::inScale(pitch, onset.mode, &onset.chord)) &&
+           !doubles_seventh(pitch) && !enteredByTritone(onset, pitch) &&
+           (pitch < lowest || (pitch - lowest) % 12 != interval::kPerfect4th);
+  });
+  return cleaner < 0 ? anchor : cleaner;
+}
+
+}  // namespace
+
 WaveVetoStats& waveVetoStats() {
   // Per-thread so concurrent compositions on distinct handles share no storage.
   thread_local WaveVetoStats stats;
@@ -753,7 +955,8 @@ WaveVetoStats& waveVetoStats() {
 void appendFigurationWaveBar(ThemeToneRegistry& registry, FigurationSection& section, int bar,
                              int voice, const detail::ChordSpec& chord, detail::Mode mode,
                              int notes_per_beat, int offset, int& prev_anchor, int band_lo,
-                             int band_hi, VoiceId num_voices, bool cadential_close) {
+                             int band_hi, VoiceId num_voices, bool cadential_close,
+                             const HarmonicPlan* plan, bool head_on_chord) {
   // Register centre for the wave: a few scale degrees above the band floor,
   // shifted by the seed offset, kept clear of the band ceiling so a stepwise
   // fill never runs out of band. The per-beat anchor chain is gently pulled
@@ -865,6 +1068,7 @@ void appendFigurationWaveBar(ThemeToneRegistry& registry, FigurationSection& sec
   int line_prev_anchor = (prev_anchor > 0) ? prev_anchor : -1;
   std::vector<ConcurrentMotion> motions;
   std::vector<int> window_pitches;
+  bool head_left_chord = false;
   for (int beat = 0; beat < 4; ++beat) {
     const Tick beat_tick = barTick(bar) + static_cast<Tick>(beat) * kTicksPerBeat;
     registry.concurrentThemePitches(beat_tick, static_cast<VoiceId>(voice), theme_pitches);
@@ -903,9 +1107,24 @@ void appendFigurationWaveBar(ThemeToneRegistry& registry, FigurationSection& sec
     }
     // Snap the beat onset to the nearest consonant, parallel-free anchor tone
     // (a chord tone on the downbeat, any diatonic tone off the downbeat).
-    const int anchor = consonantChordTone(chord, voice, band_lo, band_hi, cursor, theme_pitches,
-                                          audible_from, motions, mode, beat == 0, window_pitches,
-                                          /*parallel_free_over_consonant=*/true);
+    int anchor = consonantChordTone(chord, voice, band_lo, band_hi, cursor, theme_pitches,
+                                    audible_from, motions, mode, beat == 0, window_pitches,
+                                    /*parallel_free_over_consonant=*/true);
+    const Tick line_prev_tick =
+        section.notes.empty() ? tickBefore(beat_tick) : section.notes.back().start_tick;
+    const WaveOnset onset{chord,          mode,         voice,     band_lo,       band_hi,
+                          cursor,         audible_from, beat_tick, theme_pitches, motions,
+                          window_pitches, plan,         registry,  num_voices,    line_prev_tick};
+    if (beat == 0) {
+      const int off_chord = head_on_chord ? -1 : headOffTheChord(onset, anchor);
+      if (off_chord >= 0) {
+        anchor = off_chord;
+        head_left_chord = true;
+        section.off_chord_anchor_ticks.push_back(beat_tick);
+      }
+    } else if (head_left_chord) {
+      anchor = beatClearOfTritone(onset, anchor);
+    }
     int snapped = std::clamp(anchor, band_lo, band_hi);
     // consonantChordTone relaxes parallel avoidance when every admissible
     // chord tone is parallel-tied (its second/third preference tiers), so the

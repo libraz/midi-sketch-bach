@@ -139,7 +139,7 @@ struct RuleObservation {
 };
 
 /**
- * @brief Firing counters for appendFigurationWaveBar's reactive layers.
+ * @brief Firing counters for appendFigurationWaveBar's reactive layers and the reliefs after it.
  *
  * Each counter increments only when the layer actually CHANGED the note the
  * wave was about to emit (a veto that confirmed the default costs nothing).
@@ -171,8 +171,26 @@ struct WaveVetoStats {
   // displacement is exhausted reads as a quiet layer rather than a blocked one --
   // and the onsets that actually ship a fault are exactly the ones nothing counts.
   long anchor_fault_held = 0;  ///< Beat anchor kept its fault; no admissible tone in reach.
+  // Times a relief pass refused a bar-head tone it would have taken, because it strikes a sound
+  // outside every seventh chord where the tone in place does not; one tone may count again under a
+  // wider search. Not exported, and outside the total: a refusal is not a change.
+  long seam_relief_refused = 0;      ///< By the relief of a line's handover tone.
+  long parallel_relief_refused = 0;  ///< By the relief of a parallel or contrary perfect.
 
   void reset() { *this = WaveVetoStats{}; }
+  /// Counts `kept` in place of `discarded`, two builds of the same music.
+  void replace(const WaveVetoStats& discarded, const WaveVetoStats& kept) {
+    anchor_parallel_displaced +=
+        kept.anchor_parallel_displaced - discarded.anchor_parallel_displaced;
+    wobble_breaker_fired += kept.wobble_breaker_fired - discarded.wobble_breaker_fired;
+    step_parallel_adjusted += kept.step_parallel_adjusted - discarded.step_parallel_adjusted;
+    step_harsh_adjusted += kept.step_harsh_adjusted - discarded.step_harsh_adjusted;
+    order_clamp_changed += kept.order_clamp_changed - discarded.order_clamp_changed;
+    window_expanded += kept.window_expanded - discarded.window_expanded;
+    anchor_fault_held += kept.anchor_fault_held - discarded.anchor_fault_held;
+    seam_relief_refused += kept.seam_relief_refused - discarded.seam_relief_refused;
+    parallel_relief_refused += kept.parallel_relief_refused - discarded.parallel_relief_refused;
+  }
   // Vetoes that changed a note. A held fault changed nothing by definition, so it
   // stays out of the total and is read on its own.
   long total() const {

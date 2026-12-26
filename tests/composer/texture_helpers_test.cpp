@@ -585,6 +585,51 @@ TEST(TextureHelpersTest, ThemeToneRegistryConcurrentMotions) {
   EXPECT_EQ(motions[1].curr, 60);
 }
 
+// --- strikesOutsideChord / chordKeepsSpelling ---------------------------------
+
+TEST(StrikesOutsideChord, FiresOnlyOnAStruckDissonanceNoSeventhChordHolds) {
+  const auto strikes = [](int cand, int line_prev, const std::vector<ConcurrentMotion>& motions) {
+    return strikesOutsideChord(cand, line_prev, motions.data(), motions.data() + motions.size());
+  };
+  // D under a held G and a struck C: no seventh chord holds D-G-C.
+  EXPECT_TRUE(strikes(50, 47, {{0, 74, 72}, {1, 55, 55}}));
+  // The upper voice of the pair, over a struck lowest tone.
+  EXPECT_TRUE(strikes(72, 74, {{1, 55, 55}, {2, 47, 50}}));
+  // The C was already sounding, so nothing is struck against it.
+  EXPECT_FALSE(strikes(50, 47, {{0, 72, 72}, {1, 55, 55}}));
+  // The tone itself is only repeated.
+  EXPECT_FALSE(strikes(50, 50, {{0, 74, 72}, {1, 55, 55}}));
+  // B-F under G is a dominant seventh.
+  EXPECT_FALSE(strikes(47, 48, {{0, 76, 77}, {1, 55, 55}}));
+  // Every pair with the lowest tone is consonant.
+  EXPECT_FALSE(strikes(48, 47, {{0, 74, 76}, {1, 57, 57}}));
+  // The tone clashes with an upper voice, not with the lowest.
+  EXPECT_FALSE(strikes(62, 64, {{1, 59, 60}, {2, 41, 43}}));
+  EXPECT_FALSE(strikes(50, 47, {{0, -1, -1}, {1, 55, -1}}));
+  EXPECT_FALSE(strikes(50, 47, {}));
+}
+
+TEST(ChordKeepsSpelling, HoldsAChordToneAndRefusesABendAgainstAForeignOne) {
+  const KeyContext g_major{7, false};
+  HarmonicPlan plan;
+  // No chord sounds, so nothing keeps the tone.
+  EXPECT_FALSE(chordKeepsSpelling(plan, 0, 65, 66, g_major));
+
+  ChordEvent chord;
+  chord.start_tick = 0;
+  chord.root_pc = 5;
+  chord.quality = ChordQuality::Major;
+  plan.chords = {chord};
+  EXPECT_TRUE(chordKeepsSpelling(plan, 0, 65, 66, g_major)) << "F is the chord's root";
+  chord.root_pc = 2;
+  plan.chords = {chord};
+  EXPECT_FALSE(chordKeepsSpelling(plan, 0, 65, 66, g_major)) << "F sharp is the chord's third";
+  // B flat is foreign to G major and a semitone above the A the bend would sound.
+  chord.root_pc = 3;
+  plan.chords = {chord};
+  EXPECT_TRUE(chordKeepsSpelling(plan, 0, 68, 69, g_major));
+}
+
 TEST(TextureHelpersTest, ConsonantChordToneReturnsChordToneOnDownbeat) {
   // C major triad chord; an empty texture; the downbeat anchor must be a genuine
   // chord tone (pitch class in {0,4,7}) nearest the target.

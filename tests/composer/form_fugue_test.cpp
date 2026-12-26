@@ -30,6 +30,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <map>
 #include <set>
@@ -4020,6 +4021,7 @@ TEST(FormFugueChainTest, MiddleVoiceUnderAChainOpensItsBarsOnTheChord) {
                                              {FormType::PreludeAndFugue, true, 16},
                                              {FormType::PreludeAndFugue, true, 61},
                                              {FormType::PreludeAndFugue, true, 87}}};
+  int set_off_chord_heads = 0;
   for (const Piece& piece : kPieces) {
     const std::uint16_t bars = piece.form == FormType::Fugue ? 44 : 48;
     const HarnessFixture fx = buildChainFixture(piece.form, SubjectCharacter::Severe, piece.minor,
@@ -4036,17 +4038,33 @@ TEST(FormFugueChainTest, MiddleVoiceUnderAChainOpensItsBarsOnTheChord) {
         std::any_of(links.begin(), links.end(),
                     [&](const auto& link) { return link.first.suspension_tick >= last_episode; }))
         << where << ": no chain under two accompanying voices";
+    // A head its own selector set off the chord carries the stamp; a chain moved no such head.
+    const auto set_off_chord = [&](VoiceId voice, Tick tick) {
+      for (std::size_t idx = 0; idx < result.notes.size(); ++idx) {
+        const NoteProvenance& prov = result.provenance[idx];
+        if (result.notes[idx].voice == voice && prov.has_authored_note &&
+            prov.authored_start_tick == tick &&
+            (prov.satisfied_rules & ruleBitMask(RuleBit::FigurationAnchorOffChord)).any())
+          return true;
+      }
+      return false;
+    };
     for (const FigurationSection& section : fx.material.figuration_sections) {
       for (const MaterialNote& note : section.notes) {
         const auto& relaxed = section.relaxed_anchor_ticks;
         if (note.start_tick % kBar != 0 || section.is_pedal_prep ||
             std::find(relaxed.begin(), relaxed.end(), note.start_tick) != relaxed.end())
           continue;
+        if (set_off_chord(section.voice, note.start_tick)) {
+          ++set_off_chord_heads;
+          continue;
+        }
         EXPECT_TRUE(rule_helpers::isFigurationAnchorTone(fx.harmony, note.start_tick, note.pitch))
             << where << " voice " << static_cast<int>(section.voice) << " tick " << note.start_tick;
       }
     }
   }
+  std::printf("[figuration] bar heads set off the chord under a chain: %d\n", set_off_chord_heads);
 }
 
 // The sixteenths leading into a chain start on a beat, so the first of them never stands an

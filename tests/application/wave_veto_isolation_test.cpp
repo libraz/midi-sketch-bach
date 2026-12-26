@@ -29,7 +29,9 @@ bool sameCounts(const composer::WaveVetoStats& lhs, const composer::WaveVetoStat
          lhs.step_harsh_adjusted == rhs.step_harsh_adjusted &&
          lhs.order_clamp_changed == rhs.order_clamp_changed &&
          lhs.window_expanded == rhs.window_expanded &&
-         lhs.anchor_fault_held == rhs.anchor_fault_held;
+         lhs.anchor_fault_held == rhs.anchor_fault_held &&
+         lhs.seam_relief_refused == rhs.seam_relief_refused &&
+         lhs.parallel_relief_refused == rhs.parallel_relief_refused;
 }
 
 }  // namespace

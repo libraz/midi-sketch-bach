@@ -338,6 +338,15 @@ enum RuleBit : std::uint8_t {
   // proof -- not a general licence -- that exempts the note from the Validator's
   // figuration_harmonic_consistency rule.
   FigurationAnchorRelaxed = 69,
+  // A figuration bar downbeat set off the chord by choice: the chord tone at hand
+  // would have struck a second, seventh or tritone with the struck lowest tone in
+  // a sound no seventh chord holds, and the line took a clean scale tone instead.
+  // Exempt from figuration_harmonic_consistency like the bit above, which keeps
+  // its own meaning: there no chord tone was playable at all. Where that tone repeats
+  // the one before the bar, the bit is on the joined note sounding through the bar
+  // line. A later pass may still move such a tone, back onto the chord included, or
+  // hold a suspension over it; the bit stays on the note sounding there.
+  FigurationAnchorOffChord = 70,
 };
 
 constexpr RuleIdMask ruleBitMask(int bit) {

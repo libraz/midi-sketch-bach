@@ -1338,7 +1338,7 @@ void appendFugueTail(SectionalAssembly& asm_ctx, int first_bar, int bars,
                               : notes_per_beat;
       appendFigurationWaveBar(registry, section, bar, voice, plan[static_cast<std::size_t>(bar)],
                               mode, density, fig_offset, prev_anchor, kBandLo[voice],
-                              kBandHi[voice], kTailVoices);
+                              kBandHi[voice], kTailVoices, /*cadential_close=*/false, &out.harmony);
     }
     coalesceConsecutiveSamePitch(section.notes);
     out.material.figuration_sections.push_back(section);

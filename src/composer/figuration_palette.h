@@ -277,11 +277,15 @@ void appendScalarWaveBar(std::vector<MaterialNote>& dst, int bar, const detail::
  *        passes, the normal running wave is emitted for the second half instead
  *        (graceful degradation). This gives the ornament pass a strong-beat
  *        quarter-or-longer top note to place a mandatory section-cadence trill on.
+ * @param plan Plan the line is later spelled under. The bar-head escape reads its melodic
+ *        tritones and cross relations as spelled there; null reads the tones as written.
+ * @param head_on_chord When true the bar head takes the chord tone whatever it strikes.
  */
 void appendFigurationWaveBar(ThemeToneRegistry& registry, FigurationSection& section, int bar,
                              int voice, const detail::ChordSpec& chord, detail::Mode mode,
                              int notes_per_beat, int offset, int& prev_anchor, int band_lo,
-                             int band_hi, VoiceId num_voices, bool cadential_close = false);
+                             int band_hi, VoiceId num_voices, bool cadential_close = false,
+                             const HarmonicPlan* plan = nullptr, bool head_on_chord = false);
 
 /// @brief Per-thread accumulator for the wave's reactive-layer firings.
 /// @note The counters live on WaveVetoStats (composer/validation.h) so a

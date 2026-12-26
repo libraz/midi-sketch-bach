@@ -30,6 +30,7 @@ set(BACH_COMPOSER_TEST_SOURCES
   arrival_relief_test.cpp
   figuration_palette_test.cpp
   figuration_anchor_relaxation_test.cpp
+  figuration_off_chord_anchor_test.cpp
   texture_expression_test.cpp
   composer_nct_test.cpp
   arpeggio_flow_test.cpp

@@ -15,6 +15,7 @@
 #include "composer/harness_fixture.h"
 #include "composer/span.h"
 #include "composer/texture_helpers.h"
+#include "composer/validation.h"
 #include "core/basic_types.h"
 
 namespace bach::composer {
@@ -58,6 +59,13 @@ struct EpisodeChainSite {
   detail::Mode mode = detail::Mode::Major;  ///< Home mode of the section.
 };
 
+/// @brief A figuration bar whose head was set off its chord, as the wave writes it on the chord.
+struct OnChordBar {
+  FigurationSection section;
+  WaveVetoStats off_chord_stats;  ///< The counters after the bar was built off its chord.
+  WaveVetoStats on_chord_stats;   ///< The same counters after it was built on it instead.
+};
+
 /// @brief Accumulator every builder that states a fugue section writes into.
 ///
 /// Span ids and the next-id counter are shared, so sections concatenated into
@@ -72,6 +80,8 @@ struct FugueAssembly {
   ThemeToneRegistry theme_tones;
   /// Episode strides drawn to host a suspension chain, in build order.
   std::vector<EpisodeChainSite> chain_sites = {};
+  /// Each figuration bar whose head was set off its chord, as the wave writes it on the chord.
+  std::vector<OnChordBar> on_chord_bars = {};
 };
 
 /// @brief Position of a form among the forms that attach a fugue section.
