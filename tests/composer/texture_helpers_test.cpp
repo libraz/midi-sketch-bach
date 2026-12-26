@@ -467,6 +467,63 @@ TEST(TextureHelpersTest, ThemeToneRegistryLatestOnsetWins) {
   EXPECT_EQ(registry.soundingPitchInVoice(0, 700), 67);
 }
 
+// The range over a span of voices is the one a walk over every tone gives, whichever of the tones
+// sharing an onset was recorded first.
+TEST(TextureHelpersTest, ThemeToneRegistryRangeAtATickMatchesAWalkOverEveryTone) {
+  struct Tone {
+    Tick tick;
+    Tick duration;
+    VoiceId voice;
+    int pitch;
+  };
+  const std::vector<Tone> written = {
+      {0, 1920, 0, 72},  {480, 240, 1, 60},  {480, 960, 1, 64},  {480, 480, 2, 67},
+      {960, 240, 1, 55}, {960, 480, 3, 40},  {960, 480, 3, 52},  {1440, 240, 2, 50},
+      {1680, 0, 1, 90},  {1680, 240, 0, 76}, {1680, 240, 3, 43},
+  };
+  constexpr VoiceId kVoices = 4;
+  int sounding = 0;
+  int silent = 0;
+  int shared_onsets = 0;
+  for (const bool reversed : {false, true}) {
+    std::vector<Tone> tones = written;
+    if (reversed)
+      std::reverse(tones.begin(), tones.end());
+    ThemeToneRegistry registry;
+    for (const Tone& tone : tones)
+      registry.record(tone.tick, tone.voice, tone.pitch, tone.duration);
+    for (Tick tick = 0; tick <= 1920; tick += 120) {
+      for (VoiceId first = 0; first <= kVoices; ++first) {
+        for (VoiceId end = first; end <= kVoices; ++end) {
+          int lowest = -1;
+          int highest = -1;
+          int struck = 0;
+          for (const Tone& tone : tones) {
+            if (tone.voice < first || tone.voice >= end || tone.tick > tick ||
+                tick >= tone.tick + tone.duration)
+              continue;
+            lowest = lowest < 0 ? tone.pitch : std::min(lowest, tone.pitch);
+            highest = std::max(highest, tone.pitch);
+            struck += tone.tick == tick ? 1 : 0;
+          }
+          int read_lowest = 0;
+          int read_highest = 0;
+          registry.pitchRangeAt(tick, first, end, read_lowest, read_highest);
+          const std::string where = "tick " + std::to_string(tick) + " voices " +
+                                    std::to_string(first) + "-" + std::to_string(end);
+          EXPECT_EQ(read_lowest, lowest) << where;
+          EXPECT_EQ(read_highest, highest) << where;
+          ++(lowest < 0 ? silent : sounding);
+          shared_onsets += struck > 1 ? 1 : 0;
+        }
+      }
+    }
+  }
+  EXPECT_GT(sounding, 0);
+  EXPECT_GT(silent, 0);
+  EXPECT_GT(shared_onsets, 0);
+}
+
 TEST(TextureHelpersTest, ThemeToneRegistryConcurrentThemePitches) {
   ThemeToneRegistry registry;
   registry.record(/*tick=*/0, /*voice=*/0, /*pitch=*/72, /*duration=*/480);

@@ -314,6 +314,21 @@ void ThemeToneRegistry::pitchRangeDuring(VoiceId voice, Tick start, Tick end, in
   }
 }
 
+void ThemeToneRegistry::pitchRangeAt(Tick tick, VoiceId first, VoiceId end, int& out_lowest,
+                                     int& out_highest) const {
+  out_lowest = -1;
+  out_highest = -1;
+  for (VoiceId voice = first; voice < end; ++voice) {
+    int lowest = -1;
+    int highest = -1;
+    pitchRangeDuring(voice, tick, tick + 1, lowest, highest);
+    if (lowest < 0)
+      continue;
+    out_lowest = out_lowest < 0 ? lowest : std::min(out_lowest, lowest);
+    out_highest = std::max(out_highest, highest);
+  }
+}
+
 void ThemeToneRegistry::concurrentThemePitches(Tick tick, VoiceId voice,
                                                std::vector<int>& out_pitches) const {
   // Collected as indices first: the pitches are handed out in the order they were recorded.

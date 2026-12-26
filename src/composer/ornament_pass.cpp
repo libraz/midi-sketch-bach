@@ -311,66 +311,54 @@ Expansion buildMordent(const NoteEvent& base, int lower) {
   return exp;
 }
 
-// Lowest concurrent pitch among notes that sound at `tick` (start <= tick <
-// start+dur). Returns INT_MAX-equivalent sentinel (256) when nothing sounds.
-int lowestSoundingPitch(const std::vector<NoteEvent>& notes, Tick tick) {
-  int lowest = 256;
-  for (const auto& note : notes) {
-    if (note.start_tick <= tick && tick < note.start_tick + note.duration) {
-      if (note.pitch < lowest)
-        lowest = note.pitch;
-    }
-  }
-  return lowest;
+// The written texture as the clean-bass, top-line and crossing guards read it, voices ranked
+// top first.
+struct WrittenTexture {
+  ThemeToneRegistry tones;
+  VoiceId num_voices = 0;
+};
+
+// Lowest pitch sounding at `tick`, or 256 when nothing sounds.
+int lowestSoundingPitch(const WrittenTexture& written, Tick tick) {
+  int lowest = -1;
+  int highest = -1;
+  written.tones.pitchRangeAt(tick, 0, written.num_voices, lowest, highest);
+  return lowest < 0 ? 256 : lowest;
 }
 
-// Highest pitch sounding at `tick` in any voice other than `voice`. Returns -1
-// when no other voice sounds. Used to keep the cadence ornament on the TOP
-// line only: two voices trilling the final cadence simultaneously clash at the
-// alternation level.
-int highestOtherSoundingPitch(const std::vector<NoteEvent>& notes, VoiceId voice, Tick tick) {
+// Lowest concurrent pitch in a higher-ranked voice, or 256 when none sounds.
+// Ornament tones in a lower voice must stay strictly below it even when the two
+// base notes are already close; selecting the ceiling by the candidate's current
+// pitch misses exactly the case where a lower neighbour reaches or crosses a
+// higher voice.
+int nextHigherVoiceCeiling(const WrittenTexture& written, VoiceId ref_voice, Tick tick) {
+  int lowest = -1;
   int highest = -1;
-  for (const auto& note : notes) {
-    if (note.voice == voice)
-      continue;
-    if (note.start_tick <= tick && tick < note.start_tick + note.duration) {
-      if (note.pitch > highest)
-        highest = note.pitch;
-    }
-  }
+  written.tones.pitchRangeAt(tick, 0, ref_voice, lowest, highest);
+  return lowest < 0 ? 256 : lowest;
+}
+
+// Highest concurrent pitch in a lower-ranked voice, or -1 when none sounds.
+// Ornament tones in a higher voice must stay strictly above it even when both
+// base notes initially share a pitch; otherwise a lower-neighbour turn can
+// create a new crossing.
+int nextLowerVoiceFloor(const WrittenTexture& written, VoiceId ref_voice, Tick tick) {
+  int lowest = -1;
+  int highest = -1;
+  written.tones.pitchRangeAt(tick, static_cast<VoiceId>(ref_voice + 1), written.num_voices, lowest,
+                             highest);
   return highest;
 }
 
-// Lowest concurrent pitch in a higher-ranked voice. Ornament tones in a lower
-// voice must stay strictly below it even when the two base notes are already
-// close; selecting the ceiling by the candidate's current pitch misses exactly
-// the case where a lower neighbour reaches or crosses a higher voice.
-int nextHigherVoiceCeiling(const std::vector<NoteEvent>& notes, VoiceId ref_voice, Tick tick) {
-  int ceiling = 256;
-  for (const auto& note : notes) {
-    if (note.voice >= ref_voice)
-      continue;
-    if (note.start_tick <= tick && tick < note.start_tick + note.duration) {
-      if (note.pitch < ceiling)
-        ceiling = note.pitch;
-    }
-  }
-  return ceiling;
-}
-
-// Highest concurrent pitch in a lower-ranked voice. Ornament tones in a higher
-// voice must stay strictly above it even when both base notes initially share a
-// pitch; otherwise a lower-neighbour turn can create a new crossing.
-int nextLowerVoiceFloor(const std::vector<NoteEvent>& notes, VoiceId ref_voice, Tick tick) {
-  int floor = -1;
-  for (const auto& note : notes) {
-    if (note.voice <= ref_voice)
-      continue;
-    if (note.start_tick <= tick && tick < note.start_tick + note.duration && note.pitch > floor) {
-      floor = note.pitch;
-    }
-  }
-  return floor;
+// Highest pitch sounding at `tick` in any voice other than `voice`, or -1 when
+// no other voice sounds. Used to keep the cadence ornament on the TOP line only:
+// two voices trilling the final cadence simultaneously clash at the alternation
+// level.
+int highestOtherSoundingPitch(const WrittenTexture& written, VoiceId voice, Tick tick) {
+  int lowest = -1;
+  int highest = -1;
+  written.tones.pitchRangeAt(tick, 0, voice, lowest, highest);
+  return std::max(highest, nextLowerVoiceFloor(written, voice, tick));
 }
 
 bool isExempt(const std::vector<VoiceId>& exempt, VoiceId voice) {
@@ -563,6 +551,12 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     }
   }
 
+  WrittenTexture written;
+  for (const NoteEvent& note : result.notes) {
+    written.tones.record(note.start_tick, note.voice, static_cast<int>(note.pitch), note.duration);
+    written.num_voices = std::max(written.num_voices, static_cast<VoiceId>(note.voice + 1));
+  }
+
   // Per-note previous attack in the same voice (pitch and duration), resolved
   // in onset order. The melodic approach selects the ornament site: a falling
   // third leaves a gap the appoggiatura fills, a stepwise descent carries the
@@ -632,9 +626,9 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
       if (static_cast<int>(note.start_tick / tpb) != bar || note.duration < kQuarter ||
           isExempt(params.skeleton_exempt_voices, note.voice) || !decorable(idx))
         continue;
-      if (multi_voice && note.pitch <= lowestSoundingPitch(result.notes, note.start_tick))
+      if (multi_voice && note.pitch <= lowestSoundingPitch(written, note.start_tick))
         continue;
-      if (highestOtherSoundingPitch(result.notes, note.voice, note.start_tick) > note.pitch)
+      if (highestOtherSoundingPitch(written, note.voice, note.start_tick) > note.pitch)
         continue;
       if (best == result.notes.size() || note.duration > result.notes[best].duration ||
           (note.duration == result.notes[best].duration &&
@@ -699,12 +693,8 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
 
   // The pass's own picture of the texture as it ships, gone when it returns: every
   // tone plain until its figure is admitted.
-  ThemeToneRegistry sounding;
-  VoiceId num_voices = 0;
-  for (const NoteEvent& note : result.notes) {
-    sounding.record(note.start_tick, note.voice, static_cast<int>(note.pitch), note.duration);
-    num_voices = std::max(num_voices, static_cast<VoiceId>(note.voice + 1));
-  }
+  ThemeToneRegistry sounding = written.tones;
+  const VoiceId num_voices = written.num_voices;
 
   // Heard-fault guard. A figure replaces the arrival tone the form builder judged
   // and adds tones nothing has judged, so each is read as the shipped counters
@@ -929,7 +919,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
       // Clean-bass guard: never ornament the lowest-sounding voice. A
       // single-voice piece has no bass to protect, so the guard is multi-voice
       // only.
-      const int lowest = lowestSoundingPitch(result.notes, note.start_tick);
+      const int lowest = lowestSoundingPitch(written, note.start_tick);
       const bool is_bass = multi_voice && note.pitch <= lowest;
 
       // Cadence ornaments belong to the TOP sounding line only: simultaneous
@@ -938,8 +928,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
       // window or an interior section-cadence bar. A note with NO other voice
       // sounding is a solo entry -- the one context where the clean-bass guard
       // lifts (pedal-solo mordent).
-      const int highest_other =
-          highestOtherSoundingPitch(result.notes, note.voice, note.start_tick);
+      const int highest_other = highestOtherSoundingPitch(written, note.voice, note.start_tick);
       const bool is_top = highest_other <= static_cast<int>(note.pitch);
       const bool solo_now = highest_other < 0;
 
@@ -953,9 +942,9 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
 
       // Ceiling guard: the upper neighbour must not cross above the next-higher
       // voice's concurrent pitch.
-      const int ceiling = nextHigherVoiceCeiling(result.notes, note.voice, note.start_tick);
+      const int ceiling = nextHigherVoiceCeiling(written, note.voice, note.start_tick);
       const bool upper_clears_ceiling = upper >= 0 && upper < ceiling;
-      const int floor = nextLowerVoiceFloor(result.notes, note.voice, note.start_tick);
+      const int floor = nextLowerVoiceFloor(written, note.voice, note.start_tick);
       const bool lower_clears_floor = lower >= 0 && lower > floor;
 
       if (neighbours_ok && upper_clears_ceiling && lower_clears_floor &&
@@ -1216,8 +1205,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
       for (const NoteEvent& ornament : cand_exp.notes) {
         if (static_cast<int>(ornament.pitch) > ornament_pitch_ceiling)
           return true;
-        const int ornament_floor =
-            nextLowerVoiceFloor(result.notes, note.voice, ornament.start_tick);
+        const int ornament_floor = nextLowerVoiceFloor(written, note.voice, ornament.start_tick);
         if (static_cast<int>(ornament.pitch) <= ornament_floor)
           return true;
       }

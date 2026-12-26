@@ -285,6 +285,10 @@ class ThemeToneRegistry {
   void pitchRangeDuring(VoiceId voice, Tick start, Tick end, int& out_lowest,
                         int& out_highest) const;
 
+  /// @brief Lowest and highest pitch sounding at `tick` in the voices [first, end), or -1 when
+  ///        they are silent.
+  void pitchRangeAt(Tick tick, VoiceId first, VoiceId end, int& out_lowest, int& out_highest) const;
+
   /// @brief Collect concurrent theme-tone pitches at `tick` excluding `voice`.
   ///
   /// The figuration on `voice` must not clash with any statement sounding at the
