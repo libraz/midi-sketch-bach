@@ -1483,7 +1483,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // hidden 17 -> 16, fourths held 82 -> 68, successions 51142 -> 51157.
     // An ornament is not left on a dissonance a new bass brings:
     // successions 51157 -> 51160.
-    {FormType::Fugue, 0, 0, 16, 26, 0, 0, 2, 2, 0, 51160, {68, 14, 5, 5}},
+    // A trill reached by a seventh or a chromatic step opens on its written tone:
+    // successions 51160 -> 51148.
+    {FormType::Fugue, 0, 0, 16, 26, 0, 0, 2, 2, 0, 51148, {68, 14, 5, 5}},
     // The fugue half is assembled by the same section builder as the bare fugue,
     // so every closure above holds here unchanged. The prelude half writes its
     // two voices through the same parallel-aware wave: its bass support tone is
@@ -3022,7 +3024,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // hidden 103 -> 86, fourths held 705 -> 602, successions 502158 -> 502183.
     // An ornament is not left on a dissonance a new bass brings:
     // successions 502183 -> 502295.
-    {FormType::Fugue, 0, 0, 86, 158, 0, 0, 4, 3, 0, 502295, {602, 79, 75, 40}},
+    // A trill reached by a seventh or a chromatic step opens on its written tone:
+    // successions 502295 -> 502239.
+    {FormType::Fugue, 0, 0, 86, 158, 0, 0, 4, 3, 0, 502239, {602, 79, 75, 40}},
     // The fugue half carries the same choices and the prelude half adds no true
     // parallel of its own at any length. Its hidden column is the one that rises
     // with the beat anchor's contrary tier reaching past the bar head, and the
@@ -3162,7 +3166,10 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // battuta 111 -> 112: severe F sharp minor, 128 bars, seed 6, bar 54, a hidden octave before.
     // An ornament is not left on a dissonance a new bass brings:
     // successions 645746 -> 645794.
-    {FormType::PreludeAndFugue, 0, 0, 111, 112, 0, 0, 4, 3, 0, 645794, {428, 56, 87, 26}},
+    // A trill reached by a seventh or a chromatic step opens on its written tone:
+    // successions 645794 -> 645753. One count rises, hidden 111 -> 112: playful C sharp
+    // major, 48 bars, seed 7, where the compass sets the bass an octave up under the trill.
+    {FormType::PreludeAndFugue, 0, 0, 112, 112, 0, 0, 4, 3, 0, 645753, {428, 56, 87, 26}},
 }};
 
 // Sweeps `entry`'s form at every shipped length and compares it against the row's pins.
@@ -3277,12 +3284,16 @@ constexpr std::array<LengthCeiling, 2> kSectionalLengthCeilings = {{
     // tone: successions 295258 -> 295062.
     // A turn keeps its auxiliaries off a tritone with the bass:
     // successions 295062 -> 294864.
-    {FormType::ToccataAndFugue, 336, 336, 41, 1, 0, 7, 2, 1, 0, 294864, {56, 14, 0, 0}},
+    // A trill reached by a seventh or a chromatic step opens on its written tone:
+    // successions 294864 -> 294861.
+    {FormType::ToccataAndFugue, 336, 336, 41, 1, 0, 7, 2, 1, 0, 294861, {56, 14, 0, 0}},
     // An ornament that brings a perfect-motion fault or a cross relation yields to its written
     // tone: successions 331183 -> 330229.
     // A turn keeps its auxiliaries off a tritone with the bass:
     // successions 330229 -> 330049.
-    {FormType::FantasiaAndFugue, 0, 0, 59, 1, 40, 0, 2, 1, 1, 330049, {71, 26, 0, 0}},
+    // A trill reached by a seventh or a chromatic step opens on its written tone:
+    // successions 330049 -> 330085.
+    {FormType::FantasiaAndFugue, 0, 0, 59, 1, 40, 0, 2, 1, 1, 330085, {71, 26, 0, 0}},
 }};
 
 TEST(ShippedCounterpointRatchet, SectionalFormsMatchPinnedCountsAtEveryLength) {

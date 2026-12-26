@@ -2649,6 +2649,55 @@ Openings openingsOverBass(SubjectCharacter character, std::size_t tones, std::ui
 }
 
 constexpr std::uint8_t kNoLead = 0;
+constexpr int kNoAuxiliary = -1;  // the tones at an auxiliary are not counted
+
+// How the trills on a half note `main` open in a C minor line that comes to it from `before` and
+// goes on to `onward`, over a G that `bass_before` leads to, and how many tones they sound at
+// `auxiliary`.
+struct TrillsBetween {
+  int on_written = 0;
+  int off_written = 0;
+  int auxiliaries = 0;
+};
+TrillsBetween trillsBetween(std::uint8_t before, std::uint8_t main, std::uint8_t onward,
+                            int auxiliary, std::uint8_t bass_before = 43) {
+  HarmonicPlan plan;
+  plan.is_minor = true;
+  TrillsBetween trills;
+  for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+    ComposeResult r;
+    for (int bar = 0; bar < 16; ++bar) {
+      const Tick start = barToTick(bar);
+      for (const NoteEvent& note :
+           {makeNote(start, kTicksPerBeat * 3, 43, 1),
+            makeNote(start + kTicksPerBeat * 3, kTicksPerBeat, bass_before, 1),
+            makeNote(start, kTicksPerBeat * 2, main, 0),
+            makeNote(start + kTicksPerBeat * 2, kTicksPerBeat, onward, 0),
+            makeNote(start + kTicksPerBeat * 3, kTicksPerBeat, before, 0)}) {
+        r.notes.push_back(note);
+        r.provenance.push_back(composeProv(note.voice));
+      }
+    }
+    r.tracks = Renderer{}.render(r.notes);
+    OrnamentParams p = baseParams();
+    p.mode = detail::Mode::Minor;
+    p.harmonic_plan = &plan;
+    p.seed = seed;
+    applyOrnamentPass(r, p, kNoSuspensions);
+    // The first bar is come to from nothing, and a cadence trill may open from below.
+    for (const OrnamentFigure& figure : ornamentFigures(r)) {
+      if (figure.voice != 0 || figure.authored_start % kTicksPerBar != 0 ||
+          figure.authored_start < barToTick(1) || figure.authored_start >= barToTick(14) ||
+          figure.notes.size() < kTrillTones)
+        continue;
+      ++(figure.notes.front().pitch == main ? trills.on_written : trills.off_written);
+      trills.auxiliaries += static_cast<int>(std::count_if(
+          figure.notes.begin(), figure.notes.end(),
+          [&](const NoteEvent& note) { return static_cast<int>(note.pitch) == auxiliary; }));
+    }
+  }
+  return trills;
+}
 
 }  // namespace
 
@@ -2685,6 +2734,92 @@ TEST(OrnamentPassTest, TrillOpensOnTheWrittenToneWhereTheBassLeavesItUnresolved)
     EXPECT_GT(row.reopens ? openings.on_written : openings.off_written, 0) << row.what;
     EXPECT_EQ(row.reopens ? openings.off_written : openings.on_written, 0) << row.what;
   }
+}
+
+// E flat stands above 74 in C minor. A trill opens on it, or on the written tone where that is
+// nearer to a line a seventh away, or where E flat goes up to E natural.
+TEST(OrnamentPassTest, TrillOpensOnTheWrittenToneWhereASeventhOrAChromaticStepLeadsToTheUpper) {
+  struct Row {
+    std::uint8_t before;
+    std::uint8_t onward;
+    bool on_written;
+    const char* what;
+  };
+  for (const Row& row : {
+           Row{67, 72, false, "a sixth up"},
+           Row{66, 72, false, "nine semitones up"},
+           Row{65, 72, true, "a minor seventh up"},
+           Row{64, 72, true, "a major seventh up"},
+           Row{63, 72, false, "an octave up"},
+           Row{62, 72, false, "a ninth up"},
+           Row{86, 72, false, "eleven semitones down, the written tone an octave"},
+           Row{75, 76, true, "E flat, the figure's upper tone E natural"},
+           Row{75, 72, false, "E flat, the figure's upper tone the same"},
+           Row{76, 72, false, "E natural, the figure's upper tone E flat"},
+           Row{72, 76, false, "a step below the written tone"},
+       }) {
+    const TrillsBetween trills = trillsBetween(row.before, /*main=*/74, row.onward, 75);
+    EXPECT_GT(row.on_written ? trills.on_written : trills.off_written, 0) << row.what;
+    EXPECT_EQ(row.on_written ? trills.off_written : trills.on_written, 0) << row.what;
+  }
+}
+
+// D over a G the bass steps up to is a hidden fifth, which the auxiliary covers.
+TEST(OrnamentPassTest, TrillKeepsItsAuxiliaryWhereTheWrittenToneArrivesOnAHiddenPerfect) {
+  const TrillsBetween trills =
+      trillsBetween(/*before=*/65, /*main=*/74, /*onward=*/72, 75, /*bass_before=*/41);
+  EXPECT_GT(trills.off_written, 0);
+  EXPECT_EQ(trills.on_written, 0);
+}
+
+// The line comes to the auxiliary by a minor seventh. The written tone, struck over G, is a fourth
+// or a ninth there: a trill opens on it where the line steps on into a consonance, and keeps its
+// auxiliary where the line leaves the dissonance open.
+TEST(OrnamentPassTest, TrillKeepsItsAuxiliaryWhereTheWrittenToneStrikesADissonanceLeftOpen) {
+  struct Row {
+    std::uint8_t before;
+    std::uint8_t main;
+    std::uint8_t onward;
+    bool on_written;
+    const char* what;
+  };
+  for (const Row& row : {
+           Row{64, 72, 71, true, "a fourth, down a step to a third"},
+           Row{64, 72, 79, false, "a fourth, up to an octave by leap"},
+           Row{64, 72, 77, false, "a fourth, up to a seventh"},
+           Row{60, 68, 67, true, "a ninth, down a step to an octave"},
+           Row{60, 68, 74, false, "a ninth, up to a fifth by leap"},
+       }) {
+    const TrillsBetween trills = trillsBetween(row.before, row.main, row.onward, kNoAuxiliary);
+    EXPECT_GT(row.on_written ? trills.on_written : trills.off_written, 0) << row.what;
+    EXPECT_EQ(row.on_written ? trills.off_written : trills.on_written, 0) << row.what;
+  }
+}
+
+// Two voices trill on one beat, the upper's auxiliary a seventh up. Opened on its written tone
+// it would run in perfect intervals with the lower trill, so both stand as they are. One known
+// place: prelude and fugue, restless, G major, 128 bars, seed 1.
+TEST(OrnamentPassTest, NoFigureGivesWayToATrillThatWouldOpenOnItsWrittenTone) {
+  ComposeResult plain;
+  ComposeResult decorated;
+  Tick ticks_per_bar = 0;
+  ASSERT_TRUE(decorateShippedForm(FormType::PreludeAndFugue, SubjectCharacter::Restless, 1, &plain,
+                                  &decorated, &ticks_per_bar, /*is_minor=*/false, Key::G, 128));
+  const Tick beat = 79 * ticks_per_bar;
+  std::vector<VoiceId> trilling;
+  for (const OrnamentFigure& figure : ornamentFigures(decorated)) {
+    if (figure.authored_start == beat && figure.notes.size() >= kTrillTones)
+      trilling.push_back(figure.voice);
+  }
+  std::sort(trilling.begin(), trilling.end());
+  EXPECT_EQ(trilling, (std::vector<VoiceId>{0, 1}));
+}
+
+// F to E natural is a major seventh, which a trill may not open by; opened on the written tone, it
+// takes E natural inside, for the line goes on to it.
+TEST(OrnamentPassTest, TrillOpenedOnTheWrittenToneTakesTheInflectionTheLineGoesOnTo) {
+  EXPECT_GT(trillsBetween(/*before=*/65, /*main=*/74, /*onward=*/76, 76).auxiliaries, 0);
+  EXPECT_EQ(trillsBetween(/*before=*/65, /*main=*/74, /*onward=*/76, 75).auxiliaries, 0);
 }
 
 // A lean, a turn and a slide have no other opening. Where the bass that comes under the written

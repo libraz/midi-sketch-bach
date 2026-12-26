@@ -59,6 +59,8 @@ constexpr Tick kHalf = duration::kHalfNote;        // 960
 constexpr Tick kEighth = duration::kEighthNote;    // 240
 constexpr int kMidiMin = 0;
 constexpr int kMidiMax = 127;
+constexpr int kMinorSeventh = 10;
+constexpr int kMajorSeventh = 11;
 
 // Auxiliary tones are the next letter above or below the main note in the key
 // as spelled at the note (detail::spellScale): the local key and its chord when
@@ -667,10 +669,6 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
 
   // Build replacement views WITHOUT mutating the live note list until the full
   // plan is assembled (build-then-swap).
-  std::vector<NoteEvent> out_notes;
-  std::vector<NoteProvenance> out_prov;
-  out_notes.reserve(result.notes.size() * 2);
-  out_prov.reserve(result.provenance.size() * 2);
 
   // Ornament windows already committed in this pass: (voice, start, end, base
   // pitch). Two voices alternating ornaments at the SAME time with their base
@@ -752,6 +750,21 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     return false;
   };
 
+  // Whether the step into the written tone itself is one of those faults.
+  const auto arrives_on_perfect_fault = [&](const NoteEvent& base) {
+    motions.assign(
+        1, ConcurrentMotion{base.voice,
+                            sounding.soundingPitchInVoice(base.voice, base.start_tick - 1), 0});
+    sounding.hearAcrossRests(base.start_tick, longest_rest, motions);
+    const int from = motions.front().prev;
+    const int pitch = static_cast<int>(base.pitch);
+    if (from < 0 || from == pitch)
+      return false;
+    sounding.motionsIntoOnset(base.start_tick, base.voice, num_voices, motions);
+    sounding.hearAcrossRests(base.start_tick, longest_rest, motions);
+    return perfectFaultRank(from, pitch, motions) != 0;
+  };
+
   // An upper auxiliary takes the inflection its own voice goes on to, unless another voice
   // sounds against it there.
   const auto agreeing_with_onward = [&](int upper, std::size_t idx) {
@@ -773,6 +786,23 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
            rule_helpers::isForbiddenMelodicLeap(static_cast<std::uint8_t>(from),
                                                 figure.notes.front().pitch, *params.harmonic_plan,
                                                 onset - prev_dur_in_voice[idx], onset);
+  };
+
+  // Whether `figure` opens on an auxiliary the voice reaches by a seventh with the written tone
+  // nearer, or by a chromatic semitone up from the same letter.
+  const auto written_tone_opens_better = [&](const Expansion& figure, std::size_t idx) {
+    const NoteEvent& base = result.notes[idx];
+    const int from = prev_pitch_in_voice[idx];
+    const int opening = static_cast<int>(figure.notes.front().pitch);
+    const int main = static_cast<int>(base.pitch);
+    if (from < 0 || opening <= main)
+      return false;
+    const int leap = std::abs(opening - from);
+    if (leap == kMinorSeventh || leap == kMajorSeventh)
+      return std::abs(main - from) < leap;
+    return from < opening && params.harmonic_plan != nullptr &&
+           isOtherUpperInflection(opening, from, main,
+                                  localKeyAt(*params.harmonic_plan, base.start_tick));
   };
 
   // The figure with each auxiliary that forms a cross relation taking the inflection
@@ -975,6 +1005,13 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     return landing && !resolves_after(base, *landing);
   };
 
+  // Whether the written tone itself strikes a dissonance over the bass that the lines leave open.
+  const auto strikes_unresolved = [&](const NoteEvent& base) {
+    const int bass = lowest_at(base.start_tick).pitch;
+    return bass < base.pitch && dissonant_over(bass, base.pitch) &&
+           !resolves_after(base, base.start_tick);
+  };
+
   // Bach strikes no upper auxiliary a tritone from the bass, and his lower ones stand there
   // far less often a whole tone under the note than a semitone under, so only the last may.
   // Read at both ends of the auxiliary, as the bass may move under it.
@@ -1028,6 +1065,26 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     }
     return false;
   };
+
+  const auto breaks_texture = [&](const Expansion& figure, const NoteEvent& base) {
+    for (const NoteEvent& tone : figure.notes) {
+      if (static_cast<int>(tone.pitch) > ornament_pitch_ceiling ||
+          static_cast<int>(tone.pitch) <= nextLowerVoiceFloor(written, base.voice, tone.start_tick))
+        return true;
+    }
+    return expansion_adds_heard_fault(figure, base) ||
+           expansion_sustains_dissonance(figure, base) || expansion_crosses_voice(figure, base) ||
+           expansion_moves_suspension_read(figure, base);
+  };
+
+  // The figure of each note, empty where the note stays plain.
+  std::vector<Expansion> figures(result.notes.size());
+  // The trills whose written tone is the better one to come to, opened on it.
+  struct OtherOpening {
+    std::size_t idx;
+    Expansion figure;
+  };
+  std::vector<OtherOpening> better_on_main;
 
   for (std::size_t idx = 0; idx < result.notes.size(); ++idx) {
     const NoteEvent& note = result.notes[idx];
@@ -1358,19 +1415,9 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     // never refused for it. A figure that would clash with or cross another
     // voice stays plain.
     const auto refused = [&](const Expansion& cand_exp) {
-      for (const NoteEvent& ornament : cand_exp.notes) {
-        if (static_cast<int>(ornament.pitch) > ornament_pitch_ceiling)
-          return true;
-        const int ornament_floor = nextLowerVoiceFloor(written, note.voice, ornament.start_tick);
-        if (static_cast<int>(ornament.pitch) <= ornament_floor)
-          return true;
-      }
-      return clashes_committed_ornament(note) || expansion_adds_heard_fault(cand_exp, note) ||
-             expansion_sustains_dissonance(cand_exp, note) ||
-             expansion_crosses_voice(cand_exp, note) ||
+      return clashes_committed_ornament(note) || breaks_texture(cand_exp, note) ||
              (is_turn && turn_meets_tritone(cand_exp, note)) ||
-             (opened_on_main.notes.empty() && stays_unresolved(cand_exp, note)) ||
-             expansion_moves_suspension_read(cand_exp, note);
+             (opened_on_main.notes.empty() && stays_unresolved(cand_exp, note));
     };
     // The key's spelling stands where the other would add a fault.
     if (!exp.notes.empty() && onward_upper != key_upper) {
@@ -1382,10 +1429,15 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
         return figure;
       };
       Expansion respelled = agreeing(exp);
-      if (!refused(respelled) &&
-          (!opens_by_melodic_fault(respelled, idx) || opens_by_melodic_fault(exp, idx))) {
+      const bool agrees = !refused(respelled) && (!opens_by_melodic_fault(respelled, idx) ||
+                                                  opens_by_melodic_fault(exp, idx));
+      if (agrees)
         exp = std::move(respelled);
-        opened_on_main = agreeing(std::move(opened_on_main));
+      // Opened on the written tone, the trill comes to its auxiliary from there.
+      if (!opened_on_main.notes.empty()) {
+        Expansion main_respelled = agreeing(opened_on_main);
+        if (agrees || !refused(main_respelled))
+          opened_on_main = std::move(main_respelled);
       }
     }
     if (!exp.notes.empty() && refused(exp)) {
@@ -1402,21 +1454,49 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
         !refused(opened_on_main))
       exp = std::move(opened_on_main);
 
-    if (exp.notes.empty()) {
-      out_notes.push_back(note);
-      out_prov.push_back(prov);
+    if (exp.notes.empty())
       continue;
-    }
+    if (!opened_on_main.notes.empty() && written_tone_opens_better(exp, idx))
+      better_on_main.push_back({idx, std::move(opened_on_main)});
     committed_ornaments.push_back({note.voice, note.start_tick, note.start_tick + note.duration,
                                    static_cast<int>(note.pitch)});
     assert(exp.notes.back().pitch == note.pitch);
     sounding.replaceTone(note.voice, note.start_tick, exp.notes);
+    figures[idx] = std::move(exp);
+  }
+
+  // A line comes to those trills on the written tone once every figure stands, so that no other
+  // figure gives way to it, and where the written tone brings no fault the auxiliary covered.
+  for (OtherOpening& other : better_on_main) {
+    const NoteEvent& note = result.notes[other.idx];
+    if (arrives_on_perfect_fault(note) || strikes_unresolved(note) ||
+        breaks_texture(other.figure, note))
+      continue;
+    figures[other.idx] = std::move(other.figure);
+    sounding = written.tones;
+    for (std::size_t idx = 0; idx < figures.size(); ++idx)
+      sounding.replaceTone(result.notes[idx].voice, result.notes[idx].start_tick,
+                           figures[idx].notes);
+  }
+
+  std::vector<NoteEvent> out_notes;
+  std::vector<NoteProvenance> out_prov;
+  out_notes.reserve(result.notes.size() * 2);
+  out_prov.reserve(result.provenance.size() * 2);
+  for (std::size_t idx = 0; idx < result.notes.size(); ++idx) {
+    const NoteEvent& note = result.notes[idx];
+    const NoteProvenance& prov = result.provenance[idx];
+    if (figures[idx].notes.empty()) {
+      out_notes.push_back(note);
+      out_prov.push_back(prov);
+      continue;
+    }
 
     // Expand: each ornament sub-note inherits the original note's provenance
     // (span_id, voice_intent) but is re-sourced as Ornament so the post-pass
     // provenance is honest and the validator's Compose-only strong-beat rule
     // skips these mode-constrained decoration tones.
-    for (const auto& sub : exp.notes) {
+    for (const auto& sub : figures[idx].notes) {
       out_notes.push_back(sub);
       NoteProvenance sub_prov = prov;
       sub_prov.source = NoteSource::Ornament;
