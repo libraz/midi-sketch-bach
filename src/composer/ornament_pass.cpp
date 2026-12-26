@@ -128,6 +128,7 @@ enum class TrillOnset : std::uint8_t {
   UpperStart,  // plain short trill: upper/main alternation from the upper tone.
   Appuy,       // held upper appoggiatura (the 4-3 suspension over V), then alternation.
   VonUnten,    // doppelt-cadence: two-note prefix from below (lower -> main), then alternation.
+  MainStart,   // main/upper alternation from the main tone.
 };
 
 // Build a trill expansion over [base.start, base.start+base.duration). The
@@ -135,7 +136,9 @@ enum class TrillOnset : std::uint8_t {
 // the upper tone is the suspension over the dominant) and ends with a
 // lower-neighbour Nachschlag pair before the final main tone. Appuy opens with
 // a single held upper-neighbour note (max(span/4, eighth), capped at a half
-// note); VonUnten opens with a lower -> main two-note prefix. The sub-note
+// note); VonUnten opens with a lower -> main two-note prefix; MainStart takes
+// the main tone first and strikes it again where the appuy would end, so the
+// upper tone does not come in with a bass that moves there. The sub-note
 // durations sum exactly to base.duration (the final tone absorbs the
 // remainder), so total time is preserved.
 Expansion buildTrill(const NoteEvent& base, int upper, int lower, Tick sub, TrillOnset onset) {
@@ -156,10 +159,10 @@ Expansion buildTrill(const NoteEvent& base, int upper, int lower, Tick sub, Tril
 
   // Opening prefix.
   bool next_is_upper = true;  // the alternation proper starts on the upper tone.
-  if (onset == TrillOnset::Appuy) {
-    Tick appuy = std::max(base.duration / 4, kEighth);
-    if (appuy > kHalf)
-      appuy = kHalf;
+  const Tick appuy = std::min(std::max(base.duration / 4, kEighth), kHalf);
+  if (onset == TrillOnset::MainStart) {
+    push(base.pitch, appuy / sub % 2 == 0 ? sub : 2 * sub);
+  } else if (onset == TrillOnset::Appuy) {
     push(upper, appuy);
     next_is_upper = false;  // the held upper tone already sounded; continue on main.
   } else if (onset == TrillOnset::VonUnten) {
@@ -846,7 +849,94 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     return false;
   };
 
-  // Turn-against-the-bass guard: a turn's auxiliaries are too short for the sustained guard.
+  // Figures against the bass: their tones are too short for the sustained guard.
+  struct LowestTone {
+    int pitch = -1;
+    VoiceId voice = 0;
+  };
+  const auto lowest_at = [&](Tick tick) {
+    LowestTone lowest;
+    for (VoiceId voice = 0; voice < num_voices; ++voice) {
+      const int pitch = sounding.soundingPitchInVoice(voice, tick);
+      if (pitch >= 0 && (lowest.pitch < 0 || pitch < lowest.pitch))
+        lowest = {pitch, voice};
+    }
+    return lowest;
+  };
+  // The fourth over the bass included.
+  const auto dissonant_over = [](int bass, int pitch) {
+    return !isConsonantIc(pitch - bass) || (pitch - bass) % 12 == 5;
+  };
+  const auto is_step = [](int from, int onto) {
+    const int size = std::abs(onto - from);
+    return size == 1 || size == 2;
+  };
+
+  // The onset of a figure's written tone, where the figure opens on a dissonance with the bass that
+  // this tone does not resolve: another bass has come, and it is dissonant with that one too.
+  const auto unresolved_landing = [&](const Expansion& figure,
+                                      const NoteEvent& base) -> std::optional<Tick> {
+    const NoteEvent& opening = figure.notes.front();
+    const int bass = lowest_at(opening.start_tick).pitch;
+    if (opening.pitch == base.pitch || bass == base.pitch || !dissonant_over(bass, opening.pitch))
+      return std::nullopt;
+    const Tick landing =
+        std::find_if(figure.notes.begin(), figure.notes.end(), [&](const NoteEvent& tone) {
+          return tone.pitch == base.pitch;
+        })->start_tick;
+    const int bass_under = lowest_at(landing).pitch;
+    if (bass_under == bass || !dissonant_over(bass_under, base.pitch))
+      return std::nullopt;
+    return landing;
+  };
+
+  // Whether the lines, as written, go on from such a landing into a consonance: the lowest voice
+  // steps on under the written tone, or the figure's own voice steps on over it, or both move at
+  // once. A repeat of the written tone is the same tone.
+  const auto resolves_after = [&](const NoteEvent& base, Tick landing) {
+    const auto next_in_voice = [&](Tick from) {
+      const NoteEvent* next = nullptr;
+      for (const NoteEvent& note : result.notes) {
+        if (note.voice == base.voice && note.start_tick >= from &&
+            (next == nullptr || note.start_tick < next->start_tick))
+          next = &note;
+      }
+      return next != nullptr && next->start_tick - from <= duration::kThirtySecondNote ? next
+                                                                                       : nullptr;
+    };
+    Tick end = base.start_tick + base.duration;
+    const NoteEvent* next = next_in_voice(end);
+    while (next != nullptr && next->pitch == base.pitch) {
+      end = next->start_tick + next->duration;
+      next = next_in_voice(end);
+    }
+    const LowestTone under = lowest_at(landing);
+    Tick moved = end;
+    for (const NoteEvent& note : result.notes) {
+      for (const Tick tick : {note.start_tick, note.start_tick + note.duration}) {
+        if (tick > landing && tick < moved && lowest_at(tick).pitch != under.pitch)
+          moved = tick;
+      }
+    }
+    if (moved < end) {
+      const LowestTone onward = lowest_at(moved);
+      return onward.voice == under.voice && is_step(under.pitch, onward.pitch) &&
+             !dissonant_over(onward.pitch, base.pitch);
+    }
+    if (next == nullptr)
+      return false;
+    const LowestTone onward = lowest_at(next->start_tick);
+    return onward.voice != base.voice && !dissonant_over(onward.pitch, next->pitch) &&
+           (onward.pitch != under.pitch || is_step(base.pitch, next->pitch));
+  };
+
+  // Bach lands about one lean in five so over a moving bass, but the lines go on to resolve about
+  // four of every five: only a figure they leave open is refused.
+  const auto stays_unresolved = [&](const Expansion& figure, const NoteEvent& base) {
+    const std::optional<Tick> landing = unresolved_landing(figure, base);
+    return landing && !resolves_after(base, *landing);
+  };
+
   // Bach strikes no upper auxiliary a tritone from the bass, and his lower ones stand there
   // far less often a whole tone under the note than a semitone under, so only the last may.
   // Read at both ends of the auxiliary, as the bass may move under it.
@@ -857,10 +947,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
       if (step == 0 || step == -1)
         continue;
       for (const Tick tick : {tone.start_tick, tone.start_tick + tone.duration - 1}) {
-        int bass = -1;
-        int highest = -1;
-        sounding.pitchRangeAt(tick, 0, num_voices, bass, highest);
-        if ((pitch - bass) % 12 == 6)
+        if ((pitch - lowest_at(tick).pitch) % 12 == 6)
           return true;
       }
     }
@@ -913,6 +1000,8 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     // A mandatory cadence trill whose opening a guard refuses tries the other
     // long opening before the landing is left plain.
     Expansion cadence_fallback;
+    // The trill on its written tone, for one whose opening would stay unresolved.
+    Expansion opened_on_main;
 
     // Skeleton-exempt voices (cantus firmus) keep their bar-head onsets
     // immutable but may decorate within-bar tones.
@@ -1208,6 +1297,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
                                  ? std::max(trill_sub, duration::kSixteenthNote)
                                  : trill_sub;
             exp = buildTrill(note, upper, lower, sub, onset);
+            opened_on_main = buildTrill(note, upper, lower, sub, TrillOnset::MainStart);
             if (mandatory && onset != TrillOnset::UpperStart && !resolves_six_four) {
               cadence_fallback =
                   buildTrill(note, upper, lower, sub,
@@ -1236,6 +1326,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
              expansion_sustains_dissonance(cand_exp, note) ||
              expansion_crosses_voice(cand_exp, note) ||
              (is_turn && turn_meets_tritone(cand_exp, note)) ||
+             (opened_on_main.notes.empty() && stays_unresolved(cand_exp, note)) ||
              expansion_moves_suspension_read(cand_exp, note);
     };
     if (!exp.notes.empty() && refused(exp)) {
@@ -1246,6 +1337,11 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
           exp = std::move(cadence_fallback);
       }
     }
+    // A trill loses nothing by opening on its written tone, so it does wherever its own opening
+    // would not be resolved there.
+    if (!exp.notes.empty() && !opened_on_main.notes.empty() && unresolved_landing(exp, note) &&
+        !refused(opened_on_main))
+      exp = std::move(opened_on_main);
 
     if (exp.notes.empty()) {
       out_notes.push_back(note);

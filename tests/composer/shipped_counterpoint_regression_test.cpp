@@ -1481,7 +1481,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // A middle entry no octave fits takes the nearer one, and a line that stops moves off a
     // fourth over the bass where it can:
     // hidden 17 -> 16, fourths held 82 -> 68, successions 51142 -> 51157.
-    {FormType::Fugue, 0, 0, 16, 26, 0, 0, 2, 2, 0, 51157, {68, 14, 5, 5}},
+    // An ornament is not left on a dissonance a new bass brings:
+    // successions 51157 -> 51160.
+    {FormType::Fugue, 0, 0, 16, 26, 0, 0, 2, 2, 0, 51160, {68, 14, 5, 5}},
     // The fugue half is assembled by the same section builder as the bare fugue,
     // so every closure above holds here unchanged. The prelude half writes its
     // two voices through the same parallel-aware wave: its bass support tone is
@@ -3018,7 +3020,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // A middle entry no octave fits takes the nearer one, and a line that stops moves off a
     // fourth over the bass where it can:
     // hidden 103 -> 86, fourths held 705 -> 602, successions 502158 -> 502183.
-    {FormType::Fugue, 0, 0, 86, 158, 0, 0, 4, 3, 0, 502183, {602, 79, 75, 40}},
+    // An ornament is not left on a dissonance a new bass brings:
+    // successions 502183 -> 502295.
+    {FormType::Fugue, 0, 0, 86, 158, 0, 0, 4, 3, 0, 502295, {602, 79, 75, 40}},
     // The fugue half carries the same choices and the prelude half adds no true
     // parallel of its own at any length. Its hidden column is the one that rises
     // with the beat anchor's contrary tier reaching past the bar head, and the
@@ -3156,7 +3160,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // fourth over the bass where it can:
     // hidden 121 -> 111, fourths held 464 -> 428, successions 645732 -> 645746. One count rises,
     // battuta 111 -> 112: severe F sharp minor, 128 bars, seed 6, bar 54, a hidden octave before.
-    {FormType::PreludeAndFugue, 0, 0, 111, 112, 0, 0, 4, 3, 0, 645746, {428, 56, 87, 26}},
+    // An ornament is not left on a dissonance a new bass brings:
+    // successions 645746 -> 645794.
+    {FormType::PreludeAndFugue, 0, 0, 111, 112, 0, 0, 4, 3, 0, 645794, {428, 56, 87, 26}},
 }};
 
 // Sweeps `entry`'s form at every shipped length and compares it against the row's pins.

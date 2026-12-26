@@ -21,6 +21,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -2106,9 +2108,11 @@ struct OrnamentFigure {
 // context). Returns false when the form director refuses the character.
 bool decorateShippedForm(FormType form, SubjectCharacter character, std::uint32_t seed,
                          ComposeResult* plain, ComposeResult* decorated, Tick* ticks_per_bar,
-                         bool is_minor = false) {
+                         bool is_minor = false, Key tonic = Key::C, std::uint16_t target_bars = 0) {
   ComposeRequest req;
   req.form = form;
+  req.tonic = tonic;
+  req.target_bars = target_bars;
   req.is_minor = is_minor;
   req.character = character;
   req.seed = seed;
@@ -2120,6 +2124,7 @@ bool decorateShippedForm(FormType form, SubjectCharacter character, std::uint32_
   OrnamentParams params;
   params.character = character;
   params.instrument = defaultInstrumentForForm(form);
+  params.tonic = tonic;
   params.mode = is_minor ? detail::Mode::Minor : detail::Mode::Major;
   params.seed = seed;
   Tick end = 0;
@@ -2363,6 +2368,303 @@ TEST(OrnamentPassTest, ShippedTurnsMeetNoTritoneButTheSemitoneBelow) {
   }
   EXPECT_GT(turns_over_bass, 0u);
   EXPECT_GT(semitone_tritones, 0u) << "no site shows the allowed auxiliary";
+}
+
+namespace {
+
+struct LowestTone {
+  int pitch = 128;
+  VoiceId voice = 0;
+};
+
+LowestTone lowestAt(const std::vector<NoteEvent>& notes, Tick tick) {
+  LowestTone lowest;
+  for (const NoteEvent& note : notes) {
+    if (note.start_tick <= tick && tick < note.start_tick + note.duration &&
+        int{note.pitch} < lowest.pitch)
+      lowest = {note.pitch, note.voice};
+  }
+  return lowest;
+}
+
+// The fourth over the bass included.
+bool dissonantOver(int bass, int pitch) {
+  const int above = (pitch - bass) % 12;
+  return above != 0 && above != 3 && above != 4 && above != 7 && above != 8 && above != 9;
+}
+
+// The onset of the figure's written tone where the figure opens on a dissonance with the bass that
+// this tone does not resolve: another bass has come, and it is dissonant with that too. Counts the
+// dissonant openings another bass comes under into `moved`.
+std::optional<Tick> unresolvedLanding(const ComposeResult& result, const OrnamentFigure& figure,
+                                      std::size_t* moved) {
+  const NoteEvent& opening = figure.notes.front();
+  const int bass = lowestAt(result.notes, opening.start_tick).pitch;
+  if (opening.pitch == figure.authored_pitch ||
+      bass >= std::min(int{opening.pitch}, figure.authored_pitch) ||
+      !dissonantOver(bass, opening.pitch))
+    return std::nullopt;
+  const Tick landing =
+      std::find_if(figure.notes.begin(), figure.notes.end(), [&](const NoteEvent& tone) {
+        return tone.pitch == figure.authored_pitch;
+      })->start_tick;
+  const int bass_under = lowestAt(result.notes, landing).pitch;
+  if (bass_under == bass)
+    return std::nullopt;
+  ++*moved;
+  if (!dissonantOver(bass_under, figure.authored_pitch))
+    return std::nullopt;
+  return landing;
+}
+
+// Whether the lines before decoration go on from `landing` into a consonance. The first voice to
+// move decides: the lowest by a step under the written tone, or the figure's own voice by a step,
+// or both at once by any interval.
+bool resolvesAfter(const std::vector<NoteEvent>& plain, const OrnamentFigure& figure,
+                   Tick landing) {
+  std::vector<NoteEvent> line;
+  for (const NoteEvent& note : plain) {
+    if (note.voice == figure.voice && note.start_tick >= figure.authored_start)
+      line.push_back(note);
+  }
+  std::sort(line.begin(), line.end(), [](const NoteEvent& lhs, const NoteEvent& rhs) {
+    return lhs.start_tick < rhs.start_tick;
+  });
+  constexpr Tick kSeam = duration::kThirtySecondNote;
+  std::size_t next = 1;
+  Tick end = line.front().start_tick + line.front().duration;
+  while (next < line.size() && line[next].pitch == line.front().pitch &&
+         line[next].start_tick <= end + kSeam) {
+    end = line[next].start_tick + line[next].duration;
+    ++next;
+  }
+  const LowestTone under = lowestAt(plain, landing);
+  const auto steps = [](int from, int onto) { return from != onto && std::abs(onto - from) <= 2; };
+  for (Tick tick = landing + 1; tick < end; ++tick) {
+    const LowestTone onward = lowestAt(plain, tick);
+    if (onward.pitch == under.pitch)
+      continue;
+    return onward.voice == under.voice && steps(under.pitch, onward.pitch) &&
+           !dissonantOver(onward.pitch, figure.authored_pitch);
+  }
+  if (next == line.size() || line[next].start_tick > end + kSeam)
+    return false;
+  const LowestTone onward = lowestAt(plain, line[next].start_tick);
+  return onward.voice != figure.voice && !dissonantOver(onward.pitch, line[next].pitch) &&
+         (onward.pitch != under.pitch || steps(figure.authored_pitch, line[next].pitch));
+}
+
+// Figures of one kind by how they open.
+struct Openings {
+  int off_written = 0;  ///< On another tone than the written one.
+  int on_written = 0;
+};
+
+constexpr std::size_t kLeanTones = 2;
+constexpr std::size_t kSlideTones = 3;
+constexpr std::size_t kTurnTones = 4;
+constexpr std::size_t kTrillTones = 5;  // or more.
+
+// The figures of `tones` tones a note of `length` ticks at `pitch` takes on the downbeat, or after
+// a quarter at `lead` when that is not 0, over a bass that alternates `first` and `next`, a stroke
+// every `stroke` ticks, or stays on `next` once there where it does not come back. The cadence's
+// two bars are left out: their trill may open from below.
+Openings openingsOverBass(SubjectCharacter character, std::size_t tones, std::uint8_t lead,
+                          std::uint8_t pitch, std::uint8_t first, std::uint8_t next, Tick stroke,
+                          Tick length = duration::kHalfNote, bool comes_back = true) {
+  Openings openings;
+  for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+    ComposeResult r;
+    const auto add = [&](const NoteEvent& note) {
+      r.notes.push_back(note);
+      r.provenance.push_back(composeProv(note.voice));
+    };
+    for (int bar = 0; bar < 16; ++bar) {
+      const Tick start = barToTick(bar);
+      const Tick upbeat = lead == 0 ? 0 : kTicksPerBeat;
+      for (Tick at = 0; at < kTicksPerBar; at += stroke) {
+        // The bass counts from the written note, so its first stroke lies under it.
+        const Tick from_written = at + kTicksPerBar - upbeat;
+        const Tick strokes = from_written % kTicksPerBar / stroke;
+        const bool on_first = comes_back ? strokes % 2 == 0 : strokes == 0;
+        add(makeNote(start + at, std::min(stroke, kTicksPerBar - at), on_first ? first : next, 1));
+      }
+      if (lead != 0)
+        add(makeNote(start, upbeat, lead, 0));
+      add(makeNote(start + upbeat, length, pitch, 0));
+      add(makeNote(start + upbeat + length, kTicksPerBar - upbeat - length, pitch, 0));
+    }
+    r.tracks = Renderer{}.render(r.notes);
+    OrnamentParams p = baseParams();
+    p.character = character;
+    p.seed = seed;
+    applyOrnamentPass(r, p, kNoSuspensions);
+    for (const OrnamentFigure& figure : ornamentFigures(r)) {
+      if (figure.voice != 0 ||
+          figure.authored_start % kTicksPerBar != (lead == 0 ? 0 : kTicksPerBeat))
+        continue;
+      if (std::min(figure.notes.size(), kTrillTones) != tones ||
+          figure.authored_start >= barToTick(14))
+        continue;
+      const NoteEvent& opening = figure.notes.front();
+      if (opening.pitch != figure.authored_pitch)
+        ++openings.off_written;
+      else
+        ++openings.on_written;
+    }
+  }
+  return openings;
+}
+
+constexpr std::uint8_t kNoLead = 0;
+
+}  // namespace
+
+// A trill whose upper tone is dissonant with a bass that moves on in eighths opens on its written
+// tone where that would land in a dissonance too, though the bass runs with the upper tone.
+TEST(OrnamentPassTest, TrillOpensOnTheWrittenToneWhereTheBassLeavesItUnresolved) {
+  struct Row {
+    std::uint8_t first;
+    std::uint8_t next;
+    Tick stroke;
+    Tick length;
+    bool comes_back;
+    bool reopens;
+    const char* what;
+  };
+  constexpr Tick kEighths = duration::kEighthNote;
+  constexpr Tick kDottedEighths = kEighths + duration::kSixteenthNote;
+  constexpr Tick kHalf = duration::kHalfNote;
+  constexpr Tick kDottedHalf = kHalf + duration::kQuarterNote;
+  for (const Row& row : {
+           Row{47, 48, kEighths, kHalf, true, true, "fourth, then a second"},
+           Row{50, 57, kEighths, kHalf, true, true, "second, then a fourth"},
+           Row{53, 57, kEighths, kHalf, true, true, "seventh, then a fourth"},
+           Row{50, 52, kEighths, kHalf, false, true, "octaves if its upper tone ran with the bass"},
+           Row{50, 52, kDottedEighths, kDottedHalf, false, true, "the same under a dotted half"},
+           Row{47, 59, kEighths, kHalf, true, false, "fourth, then a third"},
+           Row{47, 47, kEighths, kHalf, true, false, "fourth over a repeated bass"},
+           Row{47, 48, duration::kQuarterNote, kHalf, true, false, "fourth over a held bass"},
+           Row{48, 57, kEighths, kHalf, true, false, "third"},
+       }) {
+    const Openings openings =
+        openingsOverBass(SubjectCharacter::Playful, kTrillTones, kNoLead,
+                         /*pitch=*/62, row.first, row.next, row.stroke, row.length, row.comes_back);
+    EXPECT_GT(row.reopens ? openings.on_written : openings.off_written, 0) << row.what;
+    EXPECT_EQ(row.reopens ? openings.off_written : openings.on_written, 0) << row.what;
+  }
+}
+
+// A lean, a turn and a slide have no other opening. Where the bass that comes under the written
+// tone steps back to a consonance, they stay; where it leaps on, they are not placed.
+TEST(OrnamentPassTest, ShortFigureIsNotPlacedWhereNothingResolvesItsLanding) {
+  struct Bass {
+    std::uint8_t first;
+    std::uint8_t next;
+  };
+  struct Row {
+    SubjectCharacter character;
+    std::size_t tones;
+    std::uint8_t lead;
+    std::uint8_t pitch;
+    Bass steps_back;
+    Bass leaps_back;
+    Tick written;  ///< From the opening to the written tone.
+    const char* what;
+  };
+  for (const Row& row : {
+           Row{SubjectCharacter::Severe,
+               kLeanTones,
+               kNoLead,
+               62,
+               {47, 48},
+               {47, 57},
+               duration::kQuarterNote,
+               "lean"},
+           Row{SubjectCharacter::Noble,
+               kTurnTones,
+               kNoLead,
+               72,
+               {48, 50},
+               {48, 55},
+               duration::kThirtySecondNote,
+               "turn"},
+           Row{SubjectCharacter::Playful,
+               kSlideTones,
+               57,
+               64,
+               {55, 53},
+               {55, 59},
+               duration::kSixteenthNote,
+               "slide"},
+       }) {
+    const auto placed = [&](const Bass& bass, Tick stroke) {
+      return openingsOverBass(row.character, row.tones, row.lead, row.pitch, bass.first, bass.next,
+                              stroke)
+          .off_written;
+    };
+    EXPECT_GT(placed(row.steps_back, row.written), 0) << row.what << " over a bass that steps on";
+    EXPECT_EQ(placed(row.leaps_back, row.written), 0) << row.what << " over a bass that leaps on";
+    EXPECT_GT(placed(row.leaps_back, 2 * row.written), 0) << row.what << " over a held bass";
+  }
+}
+
+// No trill that ships opens on a dissonance its written tone leaves unresolved, and no shorter
+// figure does where the lines do not go on to resolve it. The forms whose bass moves under such an
+// opening are named by kind, so that none of them passes unread.
+TEST(OrnamentPassTest, ShippedFiguresAreNotLeftOnADissonance) {
+  constexpr std::uint16_t kBars = 64;
+  constexpr std::array<FormType, 3> kTrilled = {{
+      FormType::Fugue,
+      FormType::PreludeAndFugue,
+      FormType::GoldbergVariations,
+  }};
+  constexpr std::array<FormType, 5> kShort = {{
+      FormType::Fugue,
+      FormType::PreludeAndFugue,
+      FormType::ToccataAndFugue,
+      FormType::TrioSonata,
+      FormType::GoldbergVariations,
+  }};
+  for (const FormType form : kAllForms) {
+    std::size_t trills = 0;
+    std::size_t short_figures = 0;
+    std::size_t resolved_after = 0;
+    for (const SubjectCharacter character : kAllCharacters) {
+      for (std::uint32_t seed = 9; seed <= 12; ++seed) {
+        for (const bool is_minor : {false, true}) {
+          ComposeResult plain;
+          ComposeResult decorated;
+          Tick tpb = 0;
+          if (!decorateShippedForm(form, character, seed, &plain, &decorated, &tpb, is_minor,
+                                   test::shippedTonic(seed), kBars))
+            continue;
+          for (const OrnamentFigure& figure : ornamentFigures(decorated)) {
+            const bool trill = figure.notes.size() >= kTrillTones;
+            const std::optional<Tick> landing =
+                unresolvedLanding(decorated, figure, trill ? &trills : &short_figures);
+            if (!landing)
+              continue;
+            const bool resolved = !trill && resolvesAfter(plain.notes, figure, *landing);
+            resolved_after += resolved ? 1 : 0;
+            EXPECT_TRUE(resolved) << formTypeToString(form) << " "
+                                  << subjectCharacterToString(character)
+                                  << (is_minor ? " minor" : " major") << " seed " << seed
+                                  << " voice " << int{figure.voice} << " tick "
+                                  << figure.authored_start << " tones " << figure.notes.size();
+          }
+        }
+      }
+    }
+    std::printf(
+        "[ornament-opening] %-20s dissonant openings the bass moves under: trills %zu, shorter "
+        "figures %zu, of them resolved after the landing %zu\n",
+        formTypeToString(form), trills, short_figures, resolved_after);
+    if (std::find(kTrilled.begin(), kTrilled.end(), form) != kTrilled.end())
+      EXPECT_GT(trills, 0u) << formTypeToString(form);
+    if (std::find(kShort.begin(), kShort.end(), form) != kShort.end())
+      EXPECT_GT(short_figures, 0u) << formTypeToString(form);
+  }
 }
 
 // --- Untouched core pipeline (opt-in guarantee) ----------------------------
