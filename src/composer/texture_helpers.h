@@ -408,6 +408,15 @@ bool installSuspensionCarrier(Material& material, VoicePlan& voice_plan,
 /// @brief Return the latest-onset material pitch sounding at a tick, or -1.
 int soundingMaterialPitch(const std::vector<MaterialNote>& notes, Tick tick);
 
+/// @brief The tones of the installed figures, which sound in place of the figuration they cover:
+///        read ahead of it, they make the top line as it sounds. `figures` are ones
+///        installSuspensionCarrier took, not declared holds, which carry no release.
+std::vector<MaterialNote> carriedTones(const std::vector<SuspensionPattern>& figures);
+
+/// @brief The top line's tone at `tick`: a carried tone where one sounds, else the figuration's.
+int soundingTopPitch(const std::vector<MaterialNote>& carried,
+                     const std::vector<MaterialNote>& figuration, Tick tick);
+
 /// @brief Design a bass-verified upper-voice suspension inside a register band.
 ///
 /// Supports 4-3, 7-6, and 9-8. The preparation pitch equals the suspended

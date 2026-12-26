@@ -147,6 +147,25 @@ int soundingMaterialPitch(const std::vector<MaterialNote>& notes, Tick tick) {
   return pitch;
 }
 
+std::vector<MaterialNote> carriedTones(const std::vector<SuspensionPattern>& figures) {
+  std::vector<MaterialNote> tones;
+  for (const SuspensionPattern& figure : figures) {
+    tones.push_back(materialNote(figure.preparation_tick,
+                                 figure.resolution_tick - figure.preparation_tick,
+                                 static_cast<int>(figure.suspension_pitch)));
+    tones.push_back(materialNote(figure.resolution_tick,
+                                 figure.release_tick - figure.resolution_tick,
+                                 static_cast<int>(figure.resolution_pitch)));
+  }
+  return tones;
+}
+
+int soundingTopPitch(const std::vector<MaterialNote>& carried,
+                     const std::vector<MaterialNote>& figuration, Tick tick) {
+  const int pitch = soundingMaterialPitch(carried, tick);
+  return pitch >= 0 ? pitch : soundingMaterialPitch(figuration, tick);
+}
+
 bool designUpperSuspension(SuspensionType type, Tick preparation_tick, Tick suspension_tick,
                            Tick resolution_tick, VoiceId voice, std::uint8_t bass_at_preparation,
                            std::uint8_t bass_at_suspension, std::uint8_t bass_at_resolution,

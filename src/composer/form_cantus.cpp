@@ -679,28 +679,6 @@ CadenceDraw drawCadences(int bars, std::uint32_t seed) {
   return draw;
 }
 
-/// @brief The tones of the installed figures, which sound in place of the figuration they cover:
-///        read ahead of it, they make the top line as it sounds.
-std::vector<MaterialNote> carriedTones(const std::vector<SuspensionPattern>& figures) {
-  std::vector<MaterialNote> tones;
-  for (const SuspensionPattern& figure : figures) {
-    tones.push_back(materialNote(figure.preparation_tick,
-                                 figure.resolution_tick - figure.preparation_tick,
-                                 static_cast<int>(figure.suspension_pitch)));
-    tones.push_back(materialNote(figure.resolution_tick,
-                                 figure.release_tick - figure.resolution_tick,
-                                 static_cast<int>(figure.resolution_pitch)));
-  }
-  return tones;
-}
-
-/// @brief The top line's tone at `tick`: a carried tone where one sounds, else the figuration's.
-int soundingTopPitch(const std::vector<MaterialNote>& carried,
-                     const std::vector<MaterialNote>& figuration, Tick tick) {
-  const int pitch = soundingMaterialPitch(carried, tick);
-  return pitch >= 0 ? pitch : soundingMaterialPitch(figuration, tick);
-}
-
 /// @brief Whether an installed carrier passes the clauses a delayed resolution does, with the
 ///        cantus as it moves inside the hold and the bass as the carrier pins it.
 bool readsAsSuspension(HarnessFixture& out, std::vector<MaterialNote>& pinned_bass,

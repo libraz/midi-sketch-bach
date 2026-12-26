@@ -4,16 +4,21 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <random>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "composer/bar_material.h"
 #include "composer/figuration.h"
 #include "composer/harmonic_plan.h"
+#include "composer/material.h"
 #include "composer/subject_catalog.h"
 #include "core/basic_types.h"
+#include "core/pitch_utils.h"
 
 namespace bach::composer {
 namespace {
@@ -1005,6 +1010,76 @@ TEST(TextureHelpersTest, RegistryLookupsMatchAWalkOverEveryTone) {
   }
   EXPECT_GT(sounding_cases, 0);
   EXPECT_GT(shared_onsets, 0);
+}
+
+/// A figure struck a beat before the bar at `bar_start`, resolving a beat after it.
+SuspensionPattern figureInto(Tick bar_start, Tick release, std::uint8_t held,
+                             std::uint8_t resolution) {
+  SuspensionPattern figure;
+  figure.preparation_tick = bar_start - kTicksPerBeat;
+  figure.suspension_tick = bar_start;
+  figure.resolution_tick = bar_start + kTicksPerBeat;
+  figure.release_tick = release;
+  figure.resume_tick = release;
+  figure.preparation_pitch = held;
+  figure.suspension_pitch = held;
+  figure.resolution_pitch = resolution;
+  return figure;
+}
+
+// Proves what the shared reader returns when figures stand on neighbouring bars. It does not
+// prove that the chorale prelude, which places such figures, asks this reader.
+TEST(SoundingTopPitchTest, AFigureOnTheNextBarIsReadAgainstTheToneItsNeighbourSounds) {
+  constexpr std::uint8_t kFigurationPitch = 67;
+  std::vector<MaterialNote> figuration;
+  for (Tick tick = 0; tick < 8 * kTicksPerBar; tick += kTicksPerBeat)
+    figuration.push_back(materialNote(tick, kTicksPerBeat, kFigurationPitch));
+  // The first resolution sounds up to the second figure's preparation; the third stands apart.
+  const std::vector<SuspensionPattern> figures = {
+      figureInto(2 * kTicksPerBar, 3 * kTicksPerBar - kTicksPerBeat, 67, 65),
+      figureInto(3 * kTicksPerBar, 3 * kTicksPerBar + 2 * kTicksPerBeat, 71, 69),
+      figureInto(6 * kTicksPerBar, 6 * kTicksPerBar + 2 * kTicksPerBeat, 71, 69)};
+  const auto isTritone = [](int from, int to) {
+    return std::abs(to - from) % interval::kOctave == interval::kTritone;
+  };
+
+  int neighbours = 0;
+  int apart = 0;
+  for (std::size_t idx = 1; idx < figures.size(); ++idx) {
+    const SuspensionPattern& earlier = figures[idx - 1];
+    const SuspensionPattern& figure = figures[idx];
+    const std::vector<MaterialNote> carried = carriedTones({earlier});
+    const Tick before = figure.preparation_tick - 1;
+    const int sounding = soundingTopPitch(carried, figuration, before);
+    const int preparation = static_cast<int>(figure.preparation_pitch);
+    if (before < earlier.release_tick) {
+      ++neighbours;
+      EXPECT_EQ(sounding, static_cast<int>(earlier.resolution_pitch));
+      EXPECT_TRUE(isTritone(sounding, preparation));
+      // The figuration covered there would have let the tritone pass.
+      EXPECT_FALSE(isTritone(soundingTopPitch({}, figuration, before), preparation));
+    } else {
+      ++apart;
+      EXPECT_EQ(sounding, static_cast<int>(kFigurationPitch));
+    }
+    EXPECT_EQ(soundingTopPitch(carried, figuration, figure.preparation_tick),
+              static_cast<int>(kFigurationPitch));
+  }
+  EXPECT_GT(neighbours, 0);
+  EXPECT_GT(apart, 0);
+}
+
+TEST(SoundingTopPitchTest, ACarriedToneSoundsFromPreparationToRelease) {
+  const std::vector<MaterialNote> figuration = {materialNote(0, 4 * kTicksPerBar, 60)};
+  const SuspensionPattern figure =
+      figureInto(2 * kTicksPerBar, 2 * kTicksPerBar + 2 * kTicksPerBeat, 67, 65);
+  const std::vector<MaterialNote> carried = carriedTones({figure});
+  EXPECT_EQ(soundingTopPitch(carried, figuration, figure.preparation_tick - 1), 60);
+  EXPECT_EQ(soundingTopPitch(carried, figuration, figure.preparation_tick), 67);
+  EXPECT_EQ(soundingTopPitch(carried, figuration, figure.resolution_tick - 1), 67);
+  EXPECT_EQ(soundingTopPitch(carried, figuration, figure.resolution_tick), 65);
+  EXPECT_EQ(soundingTopPitch(carried, figuration, figure.release_tick - 1), 65);
+  EXPECT_EQ(soundingTopPitch(carried, figuration, figure.release_tick), 60);
 }
 
 }  // namespace
