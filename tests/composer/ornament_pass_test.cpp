@@ -959,6 +959,138 @@ TEST(OrnamentPassTest, FigureWithNoAgreeingAuxiliaryIsNotPlaced) {
   EXPECT_GT(countPitch(tones, 75), 0);
 }
 
+// Tones at `auxiliary` in the turns on `main` of a C minor line that goes on from it to
+// `onward`, struck as `main` ends or `rest` ticks later, over a held `bass`. The line comes to
+// `main` from `before`, or from `onward` when that is 0; the first bar, come to from nothing, is
+// not read. A turn's tones are thirty-seconds; the trills of the cadence bars, slower, are left
+// out.
+int auxiliariesBefore(std::uint8_t main, std::uint8_t onward, Tick rest, std::uint8_t bass,
+                      int auxiliary, std::uint8_t before = 0) {
+  HarmonicPlan plan;
+  plan.is_minor = true;
+  int tones = 0;
+  for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+    ComposeResult r;
+    for (int bar = 0; bar < 16; ++bar) {
+      const Tick onward_tick = barToTick(bar) + kTicksPerBeat * 2 + rest;
+      const Tick last_beat = barToTick(bar + 1) - kTicksPerBeat;
+      std::vector<NoteEvent> notes = {
+          makeNote(barToTick(bar), kTicksPerBar, bass, 1),
+          makeNote(barToTick(bar), kTicksPerBeat * 2, main, 0),
+          makeNote(onward_tick, last_beat - onward_tick, onward, 0),
+          makeNote(last_beat, kTicksPerBeat, before != 0 ? before : onward, 0)};
+      for (const NoteEvent& note : notes) {
+        if (note.duration == 0)
+          continue;
+        r.notes.push_back(note);
+        r.provenance.push_back(composeProv(note.voice));
+      }
+    }
+    r.tracks = Renderer{}.render(r.notes);
+    OrnamentParams p = baseParams();
+    p.character = SubjectCharacter::Noble;  // turns on the half notes.
+    p.mode = detail::Mode::Minor;
+    p.harmonic_plan = &plan;
+    p.seed = seed;
+    applyOrnamentPass(r, p, kNoSuspensions);
+    tones += static_cast<int>(std::count_if(r.notes.begin(), r.notes.end(), [&](const auto& note) {
+      return note.voice == 0 && note.source == BachNoteSource::Ornament &&
+             note.start_tick >= kTicksPerBar &&
+             note.start_tick % kTicksPerBar < kTicksPerBeat * 2 &&
+             note.duration == duration::kThirtySecondNote &&
+             static_cast<int>(note.pitch) == auxiliary;
+    }));
+  }
+  return tones;
+}
+
+// E flat stands above 74 in C minor, and gives way to E natural where the line goes on to it.
+TEST(OrnamentPassTest, AuxiliaryTakesTheInflectionItsOwnVoiceGoesOnTo) {
+  EXPECT_GT(auxiliariesBefore(/*main=*/74, /*onward=*/76, /*rest=*/0, /*bass=*/43, 76), 0);
+  EXPECT_EQ(auxiliariesBefore(/*main=*/74, /*onward=*/76, /*rest=*/0, /*bass=*/43, 75), 0);
+}
+
+// A minor chorale prelude that ends on a major chord comes to the raised third from the second
+// degree, and the closing figure's upper tone is that third.
+TEST(OrnamentPassTest, ChoraleCloseTakesTheRaisedThirdOfItsLastChord) {
+  test::ShippedSurface slice;
+  slice.forms = {FormType::ChoralePrelude};
+  slice.characters = {SubjectCharacter::Severe, SubjectCharacter::Noble};
+  slice.modes = {true};
+  slice.lengths = test::LengthAxis::Natural;
+  std::size_t raised = 0;
+  test::sweepShippedCells(slice, [&](const test::ShippedCell& cell, const auto& gate) {
+    std::vector<NoteEvent> top;
+    for (const NoteEvent& note : gate.composed.notes) {
+      if (note.voice == 0)
+        top.push_back(note);
+    }
+    std::sort(top.begin(), top.end(), [](const NoteEvent& lhs, const NoteEvent& rhs) {
+      return lhs.start_tick < rhs.start_tick;
+    });
+    ASSERT_GE(top.size(), 2u);
+    const NoteEvent& close = top[top.size() - 2];
+    if (static_cast<int>(top.back().pitch) - static_cast<int>(close.pitch) != 2)
+      return;
+    for (const NoteEvent& note : gate.shipped.notes) {
+      if (note.voice != 0 || note.source != BachNoteSource::Ornament ||
+          note.start_tick < close.start_tick ||
+          note.start_tick >= close.start_tick + close.duration)
+        continue;
+      EXPECT_NE(note.pitch % 12, (close.pitch + 1) % 12) << test::cellName(cell);
+      raised += note.pitch % 12 == top.back().pitch % 12 ? 1 : 0;
+    }
+  });
+  EXPECT_GT(raised, 0u);
+}
+
+// Another letter, or a tone struck after a rest, leaves the auxiliary as the key spells it.
+TEST(OrnamentPassTest, AuxiliaryKeepsItsSpellingBeforeAnotherLetterOrARest) {
+  EXPECT_GT(auxiliariesBefore(/*main=*/74, /*onward=*/77, /*rest=*/0, /*bass=*/43, 75), 0);
+  EXPECT_GT(auxiliariesBefore(/*main=*/74, /*onward=*/76, /*rest=*/kTicksPerBeat, /*bass=*/43, 75),
+            0);
+  EXPECT_EQ(auxiliariesBefore(/*main=*/74, /*onward=*/76, /*rest=*/kTicksPerBeat, /*bass=*/43, 76),
+            0);
+}
+
+// B natural after B flat is the written tone's own letter raised, and no neighbour of it: C stands.
+TEST(OrnamentPassTest, AuxiliaryKeepsItsLetterBeforeTheWrittenToneRaised) {
+  EXPECT_GT(auxiliariesBefore(/*main=*/70, /*onward=*/71, /*rest=*/0, /*bass=*/43, 72, 67), 0);
+  EXPECT_EQ(auxiliariesBefore(/*main=*/70, /*onward=*/71, /*rest=*/0, /*bass=*/43, 71, 67), 0);
+}
+
+// Where another voice sounds E flat, the auxiliary stays with it.
+TEST(OrnamentPassTest, AuxiliaryStaysWithAnotherVoiceAgainstItsOwnNextTone) {
+  EXPECT_GT(auxiliariesBefore(/*main=*/74, /*onward=*/76, /*rest=*/0, /*bass=*/39, 75), 0);
+  EXPECT_EQ(auxiliariesBefore(/*main=*/74, /*onward=*/76, /*rest=*/0, /*bass=*/39, 76), 0);
+}
+
+// The key's spelling stands where the line would open on the other by a tritone (B flat to E) or
+// an augmented second (A flat to B), and gives way where it comes from elsewhere.
+TEST(OrnamentPassTest, AuxiliaryKeepsItsSpellingWhereTheOtherOpensByAMelodicFault) {
+  EXPECT_GT(auxiliariesBefore(/*main=*/74, /*onward=*/76, /*rest=*/0, /*bass=*/43, 75, 70), 0);
+  EXPECT_EQ(auxiliariesBefore(/*main=*/74, /*onward=*/76, /*rest=*/0, /*bass=*/43, 76, 70), 0);
+  EXPECT_GT(auxiliariesBefore(/*main=*/74, /*onward=*/76, /*rest=*/0, /*bass=*/43, 76, 72), 0);
+  EXPECT_GT(auxiliariesBefore(/*main=*/69, /*onward=*/71, /*rest=*/0, /*bass=*/43, 70, 68), 0);
+  EXPECT_EQ(auxiliariesBefore(/*main=*/69, /*onward=*/71, /*rest=*/0, /*bass=*/43, 71, 68), 0);
+  EXPECT_GT(auxiliariesBefore(/*main=*/69, /*onward=*/71, /*rest=*/0, /*bass=*/43, 71, 67), 0);
+}
+
+// E stands a tritone over B flat, which a turn may not sound: the figure stays, with E flat.
+TEST(OrnamentPassTest, FigureRefusedWithTheOtherInflectionKeepsItsSpelling) {
+  EXPECT_GT(auxiliariesBefore(/*main=*/74, /*onward=*/76, /*rest=*/0, /*bass=*/46, 75), 0);
+  EXPECT_EQ(auxiliariesBefore(/*main=*/74, /*onward=*/76, /*rest=*/0, /*bass=*/46, 76), 0);
+}
+
+// In C minor B flat stands below 72 and D below 75, and neither gives way where the line goes on
+// to the letter's other inflection.
+TEST(OrnamentPassTest, LowerAuxiliaryKeepsItsSpellingBeforeEitherInflection) {
+  EXPECT_GT(auxiliariesBefore(/*main=*/72, /*onward=*/71, /*rest=*/0, /*bass=*/48, 70), 0);
+  EXPECT_EQ(auxiliariesBefore(/*main=*/72, /*onward=*/71, /*rest=*/0, /*bass=*/48, 71), 0);
+  EXPECT_GT(auxiliariesBefore(/*main=*/75, /*onward=*/73, /*rest=*/0, /*bass=*/48, 74), 0);
+  EXPECT_EQ(auxiliariesBefore(/*main=*/75, /*onward=*/73, /*rest=*/0, /*bass=*/48, 73), 0);
+}
+
 // Tones at `auxiliary` in the turns a middle line in half notes 76 and 72 takes on its
 // downbeats over a held bass: 77, 76 and 74 a thirty-second each, then 76. `other` sounds
 // `before` (nothing when 0) from each downbeat, then `after` from `move` ticks later.

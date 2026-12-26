@@ -114,6 +114,16 @@ int lowerNeighbour(int pitch, Mode mode, bool cadence_context, const HarmonicPla
   return auxiliaryStep(pitch, -1, auxiliarySpellingAt(mode, cadence_context, plan, tick));
 }
 
+// Whether `auxiliary` and `onward` are the letter above `pitch` in two inflections, one a semitone
+// off it and the other a whole tone. A semitone above can also be the letter of `pitch` itself,
+// raised, so the letter is read in `key`.
+bool isOtherUpperInflection(int auxiliary, int onward, int pitch, const KeyContext& key) {
+  return onward >= 0 && auxiliary > pitch && (auxiliary - pitch) * (onward - pitch) == 2 &&
+         rule_helpers::isCrossRelationPc(static_cast<std::uint8_t>(auxiliary % 12),
+                                         static_cast<std::uint8_t>(onward % 12), key.tonic_pc,
+                                         key.is_minor);
+}
+
 // A ready-to-emit ornament expansion: the sub-notes that replace one candidate
 // over its original [start, start+dur) span. Empty when the note could not be
 // ornamented (caller then keeps the original note untouched).
@@ -567,6 +577,8 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
   // arrival, and a tone longer than its predecessor stands isolated (turn).
   std::vector<int> prev_pitch_in_voice(result.notes.size(), -1);
   std::vector<Tick> prev_dur_in_voice(result.notes.size(), 0);
+  // The written tone the same voice strikes as this one ends, or -1.
+  std::vector<int> onward_in_voice(result.notes.size(), -1);
   {
     std::vector<std::size_t> order(result.notes.size());
     for (std::size_t i = 0; i < order.size(); ++i)
@@ -582,6 +594,9 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
         const NoteEvent& prev = result.notes[static_cast<std::size_t>(last_in_voice[v])];
         prev_pitch_in_voice[k] = static_cast<int>(prev.pitch);
         prev_dur_in_voice[k] = prev.duration;
+        if (result.notes[k].start_tick <= prev.start_tick + prev.duration)
+          onward_in_voice[static_cast<std::size_t>(last_in_voice[v])] =
+              static_cast<int>(result.notes[k].pitch);
       }
       last_in_voice[v] = static_cast<int>(k);
     }
@@ -735,6 +750,29 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
       from = pitch;
     }
     return false;
+  };
+
+  // An upper auxiliary takes the inflection its own voice goes on to, unless another voice
+  // sounds against it there.
+  const auto agreeing_with_onward = [&](int upper, std::size_t idx) {
+    NoteEvent tone = result.notes[idx];
+    const int onward = onward_in_voice[idx];
+    if (params.harmonic_plan == nullptr ||
+        !isOtherUpperInflection(upper, onward, tone.pitch,
+                                localKeyAt(*params.harmonic_plan, tone.start_tick)))
+      return upper;
+    tone.pitch = static_cast<std::uint8_t>(onward);
+    return forms_cross_relation(tone) ? upper : onward;
+  };
+
+  // Whether the voice comes to the first tone of `figure` by an augmented or diminished step.
+  const auto opens_by_melodic_fault = [&](const Expansion& figure, std::size_t idx) {
+    const int from = prev_pitch_in_voice[idx];
+    const Tick onset = result.notes[idx].start_tick;
+    return from >= 0 && params.harmonic_plan != nullptr &&
+           rule_helpers::isForbiddenMelodicLeap(static_cast<std::uint8_t>(from),
+                                                figure.notes.front().pitch, *params.harmonic_plan,
+                                                onset - prev_dur_in_voice[idx], onset);
   };
 
   // The figure with each auxiliary that forms a cross relation taking the inflection
@@ -1002,6 +1040,9 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     Expansion cadence_fallback;
     // The trill on its written tone, for one whose opening would stay unresolved.
     Expansion opened_on_main;
+    // The upper auxiliary as the key spells it, and as it agrees with the tone after the note.
+    int key_upper = -1;
+    int onward_upper = -1;
 
     // Skeleton-exempt voices (cantus firmus) keep their bar-head onsets
     // immutable but may decorate within-bar tones.
@@ -1266,6 +1307,8 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
                                (in_climax && ((roll >> 6) & 1ull) == 0ull);
 
         if (gate_open) {
+          key_upper = upper;
+          onward_upper = agreeing_with_onward(upper, idx);
           if (want_appoggiatura) {
             exp = buildAppoggiatura(note, upper);
           } else if (want_turn) {
@@ -1329,6 +1372,22 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
              (opened_on_main.notes.empty() && stays_unresolved(cand_exp, note)) ||
              expansion_moves_suspension_read(cand_exp, note);
     };
+    // The key's spelling stands where the other would add a fault.
+    if (!exp.notes.empty() && onward_upper != key_upper) {
+      const auto agreeing = [&](Expansion figure) {
+        for (NoteEvent& tone : figure.notes) {
+          if (static_cast<int>(tone.pitch) == key_upper)
+            tone.pitch = static_cast<std::uint8_t>(onward_upper);
+        }
+        return figure;
+      };
+      Expansion respelled = agreeing(exp);
+      if (!refused(respelled) &&
+          (!opens_by_melodic_fault(respelled, idx) || opens_by_melodic_fault(exp, idx))) {
+        exp = std::move(respelled);
+        opened_on_main = agreeing(std::move(opened_on_main));
+      }
+    }
     if (!exp.notes.empty() && refused(exp)) {
       exp = respelled_as_heard(exp, note);
       if (exp.notes.empty() || refused(exp)) {
