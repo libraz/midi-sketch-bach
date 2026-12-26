@@ -2,7 +2,12 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdlib>
+#include <random>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "composer/figuration.h"
@@ -796,6 +801,153 @@ TEST(TextureHelpersTest, CrossRelationIsReadInTheKeyOfTheLaterOnset) {
   const int re_tone = 62;
   EXPECT_FALSE(formsCrossRelation(re_tone, {{mi_flat, /*judged_at=*/1919}}, plan));
   EXPECT_TRUE(formsCrossRelation(re_tone, {{mi_flat, /*judged_at=*/1920}}, plan));
+}
+
+// On a shared onset a voice answers with the tone recorded first among those that qualify, and the
+// tones sounding together come in the order they were recorded, whatever their onsets.
+TEST(TextureHelpersTest, RegistryKeepsRecordingOrderOnASharedOnset) {
+  struct Tone {
+    Tick duration;
+    int pitch;
+  };
+  int cases = 0;
+  std::array<Tone, 3> tones = {{{240, 60}, {960, 64}, {480, 67}}};
+  std::sort(tones.begin(), tones.end(),
+            [](const Tone& left, const Tone& right) { return left.pitch < right.pitch; });
+  do {
+    ThemeToneRegistry registry;
+    registry.record(/*tick=*/960, /*voice=*/1, 55, 240);
+    for (const Tone& tone : tones)
+      registry.record(/*tick=*/480, /*voice=*/1, tone.pitch, tone.duration);
+    registry.record(/*tick=*/0, /*voice=*/0, 72, 1920);
+    for (Tick tick : {Tick{480}, Tick{720}, Tick{959}}) {
+      std::vector<int> sounding;
+      for (const Tone& tone : tones) {
+        if (tick < 480 + tone.duration)
+          sounding.push_back(tone.pitch);
+      }
+      EXPECT_EQ(registry.soundingPitchInVoice(1, tick), sounding.front()) << "tick " << tick;
+      sounding.push_back(72);
+      std::vector<int> read;
+      registry.concurrentThemePitches(tick, /*voice=*/2, read);
+      EXPECT_EQ(read, sounding) << "tick " << tick;
+      EXPECT_EQ(registry.onsetPitchBefore(1, tick + 1), tones.front().pitch) << "tick " << tick;
+      ++cases;
+    }
+    registry.replaceTone(/*voice=*/1, /*tick=*/480, {{480, 960, 50, 80, 1}});
+    EXPECT_EQ(registry.onsetPitchBefore(1, 960), 50) << "the first recorded is the one replaced";
+  } while (std::next_permutation(
+      tones.begin(), tones.end(),
+      [](const Tone& left, const Tone& right) { return left.pitch < right.pitch; }));
+  EXPECT_EQ(cases, 18);
+}
+
+// Every lookup reads the tones as a walk over all of them in recording order would, for lines
+// recorded out of order, with shared onsets, overlaps, rests and replaced tones.
+TEST(TextureHelpersTest, RegistryLookupsMatchAWalkOverEveryTone) {
+  struct Tone {
+    Tick tick;
+    Tick duration;
+    VoiceId voice;
+    int pitch;
+  };
+  constexpr VoiceId kVoices = 3;
+  constexpr Tick kSpan = 40 * 120;
+  std::mt19937 rng(7);
+  const auto draw = [&](unsigned bound) { return static_cast<unsigned>(rng() % bound); };
+  int sounding_cases = 0;
+  int shared_onsets = 0;
+  for (int round = 0; round < 20; ++round) {
+    ThemeToneRegistry registry;
+    std::vector<Tone> tones;
+    const auto add = [&](const Tone& tone) {
+      shared_onsets += std::any_of(tones.begin(), tones.end(), [&](const Tone& other) {
+        return other.voice == tone.voice && other.tick == tone.tick;
+      });
+      tones.push_back(tone);
+      registry.record(tone.tick, tone.voice, tone.pitch, tone.duration);
+    };
+    for (int idx = 0; idx < 60; ++idx) {
+      add({120 * draw(40), 120 * (1 + draw(idx % 10 == 0 ? 16 : 4)),
+           static_cast<VoiceId>(draw(kVoices)), 40 + static_cast<int>(draw(40))});
+    }
+    for (int idx = 0; idx < 5; ++idx) {
+      const Tone picked = tones[draw(60)];
+      const auto struck = std::find_if(tones.begin(), tones.end(), [&](const Tone& tone) {
+        return tone.voice == picked.voice && tone.tick == picked.tick;
+      });
+      const Tick moved = picked.tick + 60;
+      registry.replaceTone(picked.voice, picked.tick,
+                           {{moved, 120, 90, 80, picked.voice}, {moved + 120, 60, 91, 80, 0}});
+      *struck = {moved, 120, picked.voice, 90};
+      tones.push_back({moved + 120, 60, picked.voice, 91});
+    }
+    for (Tick tick = 0; tick <= kSpan; tick += 60) {
+      for (VoiceId voice = 0; voice < kVoices; ++voice) {
+        const Tone* sounding = nullptr;
+        const Tone* before = nullptr;
+        int lowest = -1;
+        int highest = -1;
+        std::vector<int> others;
+        for (const Tone& tone : tones) {
+          const bool sounds = tick >= tone.tick && tick < tone.tick + tone.duration;
+          if (tone.voice != voice) {
+            if (sounds)
+              others.push_back(tone.pitch);
+            continue;
+          }
+          if (sounds && (sounding == nullptr || tone.tick > sounding->tick))
+            sounding = &tone;
+          if (tone.tick < tick && (before == nullptr || tone.tick > before->tick))
+            before = &tone;
+          if (tone.tick < tick + 480 && tone.tick + tone.duration > tick) {
+            lowest = lowest < 0 ? tone.pitch : std::min(lowest, tone.pitch);
+            highest = std::max(highest, tone.pitch);
+          }
+        }
+        std::vector<std::pair<int, Tick>> against;
+        for (VoiceId other = 0; other < kVoices; ++other) {
+          if (other == voice)
+            continue;
+          const Tone* last = nullptr;
+          for (const Tone& tone : tones) {
+            if (tone.voice == other && tone.tick < tick &&
+                (last == nullptr || tone.tick > last->tick))
+              last = &tone;
+          }
+          for (const Tone& tone : tones) {
+            if (tone.voice != other || tone.tick > tick + 480)
+              continue;
+            const bool released = tone.tick < tick && tone.tick + tone.duration <= tick;
+            if (!released || (&tone == last && (before == nullptr || before->tick <= tone.tick)))
+              against.emplace_back(tone.pitch, std::max(tone.tick, tick));
+          }
+        }
+        const std::string where = "round " + std::to_string(round) + " tick " +
+                                  std::to_string(tick) + " voice " + std::to_string(voice);
+        sounding_cases += sounding != nullptr ? 1 : 0;
+        EXPECT_EQ(registry.soundingPitchInVoice(voice, tick), sounding ? sounding->pitch : -1)
+            << where;
+        EXPECT_EQ(registry.onsetPitchBefore(voice, tick), before ? before->pitch : -1) << where;
+        int read_lowest = 0;
+        int read_highest = 0;
+        registry.pitchRangeDuring(voice, tick, tick + 480, read_lowest, read_highest);
+        EXPECT_EQ(std::make_pair(read_lowest, read_highest), std::make_pair(lowest, highest))
+            << where;
+        std::vector<int> read;
+        registry.concurrentThemePitches(tick, voice, read);
+        EXPECT_EQ(read, others) << where;
+        std::vector<HeardTone> heard;
+        registry.tonesHeardAgainst(tick, /*duration=*/480, voice, kVoices, heard);
+        std::vector<std::pair<int, Tick>> heard_pairs;
+        for (const HeardTone& tone : heard)
+          heard_pairs.emplace_back(tone.pitch, tone.judged_at);
+        EXPECT_EQ(heard_pairs, against) << where;
+      }
+    }
+  }
+  EXPECT_GT(sounding_cases, 0);
+  EXPECT_GT(shared_onsets, 0);
 }
 
 }  // namespace

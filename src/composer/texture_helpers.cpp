@@ -217,59 +217,97 @@ bool designUpperSuspension(SuspensionType type, Tick preparation_tick, Tick susp
   return false;
 }
 
+void ThemeToneRegistry::index(std::size_t idx) {
+  const ThemeTone& tone = tones_[idx];
+  if (tone.voice >= voices_.size())
+    voices_.resize(static_cast<std::size_t>(tone.voice) + 1);
+  VoiceTones& line = voices_[tone.voice];
+  line.longest = std::max(line.longest, tone.duration);
+  const auto place = std::upper_bound(
+      line.by_onset.begin(), line.by_onset.end(), idx, [&](std::size_t added, std::size_t placed) {
+        return tones_[added].tick < tones_[placed].tick ||
+               (tones_[added].tick == tones_[placed].tick && added < placed);
+      });
+  line.by_onset.insert(place, idx);
+}
+
+const ThemeToneRegistry::VoiceTones* ThemeToneRegistry::tonesOf(VoiceId voice) const {
+  return voice < voices_.size() ? &voices_[voice] : nullptr;
+}
+
+std::size_t ThemeToneRegistry::firstFrom(const VoiceTones& line, Tick tick) const {
+  const auto place =
+      std::lower_bound(line.by_onset.begin(), line.by_onset.end(), tick,
+                       [&](std::size_t idx, Tick from) { return tones_[idx].tick < from; });
+  return static_cast<std::size_t>(place - line.by_onset.begin());
+}
+
+const ThemeToneRegistry::ThemeTone* ThemeToneRegistry::lastBefore(const VoiceTones& line,
+                                                                  Tick tick) const {
+  const std::size_t end = firstFrom(line, tick);
+  if (end == 0)
+    return nullptr;
+  return &tones_[line.by_onset[firstFrom(line, tones_[line.by_onset[end - 1]].tick)]];
+}
+
 void ThemeToneRegistry::record(Tick tick, VoiceId voice, int pitch, Tick duration) {
   tones_.push_back(ThemeTone{tick, duration, voice, pitch});
+  index(tones_.size() - 1);
 }
 
 void ThemeToneRegistry::replaceTone(VoiceId voice, Tick tick, const std::vector<NoteEvent>& tones) {
-  const auto struck = std::find_if(tones_.begin(), tones_.end(), [&](const ThemeTone& tone) {
-    return tone.voice == voice && tone.tick == tick;
-  });
-  if (struck == tones_.end() || tones.empty())
+  const VoiceTones* line = tonesOf(voice);
+  if (line == nullptr || tones.empty())
     return;
-  *struck = ThemeTone{tones.front().start_tick, tones.front().duration, voice,
-                      static_cast<int>(tones.front().pitch)};
+  const std::size_t place = firstFrom(*line, tick);
+  if (place == line->by_onset.size() || tones_[line->by_onset[place]].tick != tick)
+    return;
+  const std::size_t struck = line->by_onset[place];
+  std::vector<std::size_t>& by_onset = voices_[voice].by_onset;
+  by_onset.erase(by_onset.begin() + static_cast<std::ptrdiff_t>(place));
+  tones_[struck] = ThemeTone{tones.front().start_tick, tones.front().duration, voice,
+                             static_cast<int>(tones.front().pitch)};
+  index(struck);
   for (std::size_t idx = 1; idx < tones.size(); ++idx)
     record(tones[idx].start_tick, voice, static_cast<int>(tones[idx].pitch), tones[idx].duration);
 }
 
 int ThemeToneRegistry::soundingPitchInVoice(VoiceId voice, Tick tick) const {
-  int pitch = -1;
-  // Signed sentinel: Tick is unsigned, so a Tick(-1) start would wrap to the
-  // maximum value and never lose the "latest onset wins" comparison.
-  long long best_start = -1;
-  for (const ThemeTone& tone : tones_) {
-    if (tone.voice != voice) {
-      continue;
-    }
-    if (tick >= tone.tick &&
-        tick<tone.tick + tone.duration&& static_cast<long long>(tone.tick)> best_start) {
-      best_start = static_cast<long long>(tone.tick);
-      pitch = tone.pitch;
-    }
+  const VoiceTones* line = tonesOf(voice);
+  if (line == nullptr)
+    return -1;
+  const ThemeTone* latest = nullptr;
+  std::size_t pos = firstFrom(*line, tick);
+  while (pos < line->by_onset.size() && tones_[line->by_onset[pos]].tick == tick)
+    ++pos;
+  while (pos-- > 0) {
+    const ThemeTone& tone = tones_[line->by_onset[pos]];
+    if (tick - tone.tick >= line->longest || (latest != nullptr && tone.tick != latest->tick))
+      break;
+    if (tick - tone.tick < tone.duration)
+      latest = &tone;  // on a shared onset the first recorded is met last.
   }
-  return pitch;
+  return latest == nullptr ? -1 : latest->pitch;
 }
 
 int ThemeToneRegistry::onsetPitchBefore(VoiceId voice, Tick tick) const {
-  int pitch = -1;
-  long long best_start = -1;
-  for (const ThemeTone& tone : tones_) {
-    const long long start = static_cast<long long>(tone.tick);
-    if (tone.voice == voice && tone.tick < tick && start > best_start) {
-      best_start = start;
-      pitch = tone.pitch;
-    }
-  }
-  return pitch;
+  const VoiceTones* line = tonesOf(voice);
+  const ThemeTone* last = line == nullptr ? nullptr : lastBefore(*line, tick);
+  return last == nullptr ? -1 : last->pitch;
 }
 
 void ThemeToneRegistry::pitchRangeDuring(VoiceId voice, Tick start, Tick end, int& out_lowest,
                                          int& out_highest) const {
   out_lowest = -1;
   out_highest = -1;
-  for (const ThemeTone& tone : tones_) {
-    if (tone.voice != voice || tone.tick >= end || tone.tick + tone.duration <= start)
+  const VoiceTones* line = tonesOf(voice);
+  if (line == nullptr)
+    return;
+  for (std::size_t pos = firstFrom(*line, end); pos-- > 0;) {
+    const ThemeTone& tone = tones_[line->by_onset[pos]];
+    if (tone.tick + line->longest <= start)
+      break;
+    if (tone.tick + tone.duration <= start)
       continue;
     out_lowest = out_lowest < 0 ? tone.pitch : std::min(out_lowest, tone.pitch);
     out_highest = std::max(out_highest, tone.pitch);
@@ -278,15 +316,26 @@ void ThemeToneRegistry::pitchRangeDuring(VoiceId voice, Tick start, Tick end, in
 
 void ThemeToneRegistry::concurrentThemePitches(Tick tick, VoiceId voice,
                                                std::vector<int>& out_pitches) const {
+  // Collected as indices first: the pitches are handed out in the order they were recorded.
   out_pitches.clear();
-  for (const ThemeTone& tone : tones_) {
-    if (tone.voice == voice) {
+  for (std::size_t other = 0; other < voices_.size(); ++other) {
+    if (other == voice)
       continue;
-    }
-    if (tick >= tone.tick && tick < tone.tick + tone.duration) {
-      out_pitches.push_back(tone.pitch);
+    const VoiceTones& line = voices_[other];
+    std::size_t pos = firstFrom(line, tick);
+    while (pos < line.by_onset.size() && tones_[line.by_onset[pos]].tick == tick)
+      ++pos;
+    while (pos-- > 0) {
+      const ThemeTone& tone = tones_[line.by_onset[pos]];
+      if (tick - tone.tick >= line.longest)
+        break;
+      if (tick - tone.tick < tone.duration)
+        out_pitches.push_back(static_cast<int>(line.by_onset[pos]));
     }
   }
+  std::sort(out_pitches.begin(), out_pitches.end());
+  for (int& entry : out_pitches)
+    entry = tones_[static_cast<std::size_t>(entry)].pitch;
 }
 
 void ThemeToneRegistry::concurrentMotions(Tick prev_tick, Tick tick, VoiceId voice,
@@ -335,26 +384,40 @@ void ThemeToneRegistry::tonesHeardAgainst(Tick onset, Tick duration, VoiceId voi
                                           VoiceId num_voices,
                                           std::vector<HeardTone>& out_heard) const {
   out_heard.clear();
-  const auto last_before = [&](VoiceId line) {
-    const ThemeTone* last = nullptr;
-    for (const ThemeTone& tone : tones_) {
-      if (tone.voice == line && tone.tick < onset && (last == nullptr || tone.tick > last->tick))
-        last = &tone;
-    }
-    return last;
-  };
-  const ThemeTone* own = last_before(voice);
+  const VoiceTones* own_line = tonesOf(voice);
+  const ThemeTone* own = own_line == nullptr ? nullptr : lastBefore(*own_line, onset);
   for (VoiceId other = 0; other < num_voices; ++other) {
-    if (other == voice)
+    const VoiceTones* line = other == voice ? nullptr : tonesOf(other);
+    if (line == nullptr)
       continue;
-    const ThemeTone* last = last_before(other);
-    for (const ThemeTone& tone : tones_) {
-      if (tone.voice != other || tone.tick > onset + duration)
-        continue;
-      const bool released = tone.tick < onset && tone.tick + tone.duration <= onset;
-      if (released && (&tone != last || (own != nullptr && own->tick > tone.tick)))
-        continue;
-      out_heard.push_back(HeardTone{tone.pitch, std::max(tone.tick, onset)});
+    // Collected as indices first: the tones are handed out in the order they were recorded.
+    const std::size_t begin = out_heard.size();
+    const auto hear = [&](std::size_t idx) {
+      out_heard.push_back(HeardTone{static_cast<int>(idx), /*judged_at=*/0});
+    };
+    const std::size_t first = firstFrom(*line, onset);
+    for (std::size_t pos = first; pos < line->by_onset.size(); ++pos) {
+      if (tones_[line->by_onset[pos]].tick > onset + duration)
+        break;
+      hear(line->by_onset[pos]);
+    }
+    const ThemeTone* last = lastBefore(*line, onset);
+    const bool last_released = last != nullptr && last->tick + last->duration <= onset;
+    if (last_released && (own == nullptr || own->tick <= last->tick))
+      hear(static_cast<std::size_t>(last - tones_.data()));
+    for (std::size_t pos = first; pos-- > 0;) {
+      const ThemeTone& tone = tones_[line->by_onset[pos]];
+      if (tone.tick + line->longest <= onset)
+        break;
+      if (tone.tick + tone.duration > onset)
+        hear(line->by_onset[pos]);
+    }
+    std::sort(
+        out_heard.begin() + static_cast<std::ptrdiff_t>(begin), out_heard.end(),
+        [](const HeardTone& left, const HeardTone& right) { return left.pitch < right.pitch; });
+    for (std::size_t slot = begin; slot < out_heard.size(); ++slot) {
+      const ThemeTone& tone = tones_[static_cast<std::size_t>(out_heard[slot].pitch)];
+      out_heard[slot] = HeardTone{tone.pitch, std::max(tone.tick, onset)};
     }
   }
 }

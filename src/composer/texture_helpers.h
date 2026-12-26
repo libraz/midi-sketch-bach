@@ -2,6 +2,7 @@
 #define BACH_COMPOSER_TEXTURE_HELPERS_H
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -235,6 +236,8 @@ bool formsCrossRelation(int pitch, const std::vector<HeardTone>& heard, const Ha
 /// consonant with the concurrent theme tone, and (2) the parallel-aware anchor
 /// avoids same-direction arrivals on interval class 0/7 against any earlier
 /// voice.
+///
+/// A lookup costs O(log n) in the tones recorded plus the tones in its reach.
 class ThemeToneRegistry {
  public:
   /// @brief One placed note for the inter-voice lookup.
@@ -287,7 +290,7 @@ class ThemeToneRegistry {
   /// The figuration on `voice` must not clash with any statement sounding at the
   /// same beat. An onset match against each registered note's [start, start+dur)
   /// window captures the concurrent tone (theme tones span a quarter; figuration
-  /// tones span their own sub-beat duration).
+  /// tones span their own sub-beat duration). They come in the order they were recorded.
   void concurrentThemePitches(Tick tick, VoiceId voice, std::vector<int>& out_pitches) const;
 
   /// @brief Gather each earlier voice's (prev, curr) motion around a beat onset.
@@ -335,12 +338,27 @@ class ThemeToneRegistry {
   ///        [onset, onset + duration], as the validator pairs them.
   ///
   /// Of each other voice: every tone sounding or struck in that span, its end included, and the
-  /// last tone it released before `onset` unless `voice` has struck since.
+  /// last tone it released before `onset` unless `voice` has struck since. Voice by voice, each in
+  /// the order it was recorded.
   void tonesHeardAgainst(Tick onset, Tick duration, VoiceId voice, VoiceId num_voices,
                          std::vector<HeardTone>& out_heard) const;
 
  private:
+  /// One voice's tones as indices into `tones_`, by onset and, on a shared onset, as recorded.
+  struct VoiceTones {
+    std::vector<std::size_t> by_onset;
+    Tick longest = 0;  ///< Longest duration among them, bounding how far back one can still sound.
+  };
+
+  void index(std::size_t idx);
+  const VoiceTones* tonesOf(VoiceId voice) const;
+  /// Position in `line.by_onset` of its first tone struck at or after `tick`.
+  std::size_t firstFrom(const VoiceTones& line, Tick tick) const;
+  /// The tone of `line` struck last before `tick`, the first recorded on a shared onset, or null.
+  const ThemeTone* lastBefore(const VoiceTones& line, Tick tick) const;
+
   std::vector<ThemeTone> tones_;
+  std::vector<VoiceTones> voices_;
 };
 
 /// @brief Derive and realize a shared two-pass countersubject.
