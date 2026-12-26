@@ -959,10 +959,12 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     return landing;
   };
 
-  // Whether the lines, as written, go on from such a landing into a consonance: the lowest voice
-  // steps on under the written tone, or the figure's own voice steps on over it, or both move at
-  // once. A repeat of the written tone is the same tone.
-  const auto resolves_after = [&](const NoteEvent& base, Tick landing) {
+  // How the lines, as written, go on from such a landing. Into a consonance: the lowest voice steps
+  // on under the written tone, or the figure's own voice steps on over it, or both move at once.
+  // Apart from these, both at once where one of them leaps. A repeat of the written tone is the
+  // same tone.
+  enum class Onward { kOpen, kTogetherByLeap, kResolved };
+  const auto goes_on_from = [&](const NoteEvent& base, Tick landing) {
     const auto next_in_voice = [&](Tick from) {
       const NoteEvent* next = nullptr;
       for (const NoteEvent& note : result.notes) {
@@ -990,27 +992,43 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     if (moved < end) {
       const LowestTone onward = lowest_at(moved);
       return onward.voice == under.voice && is_step(under.pitch, onward.pitch) &&
-             !dissonant_over(onward.pitch, base.pitch);
+                     !dissonant_over(onward.pitch, base.pitch)
+                 ? Onward::kResolved
+                 : Onward::kOpen;
     }
     if (next == nullptr)
-      return false;
+      return Onward::kOpen;
     const LowestTone onward = lowest_at(next->start_tick);
-    return onward.voice != base.voice && !dissonant_over(onward.pitch, next->pitch) &&
-           (onward.pitch != under.pitch || is_step(base.pitch, next->pitch));
+    if (onward.voice == base.voice || dissonant_over(onward.pitch, next->pitch))
+      return Onward::kOpen;
+    const bool line_steps = is_step(base.pitch, next->pitch);
+    if (onward.pitch == under.pitch)
+      return line_steps ? Onward::kResolved : Onward::kOpen;
+    const bool bass_steps = onward.voice == under.voice && is_step(under.pitch, onward.pitch);
+    // The seventh of a chord, which steps on whatever the bass does.
+    const bool seventh = (static_cast<int>(base.pitch) - under.pitch) % 12 == 10;
+    return line_steps && (bass_steps || seventh) ? Onward::kResolved : Onward::kTogetherByLeap;
   };
 
   // Bach lands about one lean in five so over a moving bass, but the lines go on to resolve about
   // four of every five: only a figure they leave open is refused.
   const auto stays_unresolved = [&](const Expansion& figure, const NoteEvent& base) {
     const std::optional<Tick> landing = unresolved_landing(figure, base);
-    return landing && !resolves_after(base, *landing);
+    return landing && goes_on_from(base, *landing) == Onward::kOpen;
+  };
+
+  // Whether the lines leave a lean's dissonant landing together, one of them by a leap, other than
+  // by the step from a minor seventh. Bach does so in about one lean in a hundred.
+  const auto left_by_leap = [&](const Expansion& lean, const NoteEvent& base) {
+    const std::optional<Tick> landing = unresolved_landing(lean, base);
+    return landing && goes_on_from(base, *landing) == Onward::kTogetherByLeap;
   };
 
   // Whether the written tone itself strikes a dissonance over the bass that the lines leave open.
   const auto strikes_unresolved = [&](const NoteEvent& base) {
     const int bass = lowest_at(base.start_tick).pitch;
     return bass < base.pitch && dissonant_over(bass, base.pitch) &&
-           !resolves_after(base, base.start_tick);
+           goes_on_from(base, base.start_tick) == Onward::kOpen;
   };
 
   // Bach strikes no upper auxiliary a tritone from the bass, and his lower ones stand there
@@ -1099,6 +1117,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
   };
   std::vector<OtherOpening> better_on_main;
   std::vector<std::size_t> slides;
+  std::vector<std::size_t> leans;
 
   for (std::size_t idx = 0; idx < result.notes.size(); ++idx) {
     const NoteEvent& note = result.notes[idx];
@@ -1106,6 +1125,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     Expansion exp;
     bool is_turn = false;
     bool is_slide = false;
+    bool is_lean = false;
     // A mandatory cadence trill whose opening a guard refuses tries the other
     // long opening before the landing is left plain.
     Expansion cadence_fallback;
@@ -1382,6 +1402,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
           onward_upper = agreeing_with_onward(upper, idx);
           if (want_appoggiatura) {
             exp = buildAppoggiatura(note, upper);
+            is_lean = true;
           } else if (want_turn) {
             exp = buildTurn(note, upper, lower);
             is_turn = true;
@@ -1480,6 +1501,8 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     figures[idx] = std::move(exp);
     if (is_slide)
       slides.push_back(idx);
+    if (is_lean)
+      leans.push_back(idx);
   }
 
   const auto sound_figures = [&] {
@@ -1489,12 +1512,14 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
                            figures[idx].notes);
   };
 
-  // Those slides go back to the written tone once every figure stands, so that no other figure is
-  // gained by it. The figures struck with one are then read again under the guard that let them in
-  // beside the slide, until a round takes none.
+  // Those slides and leans go back to the written tone once every figure stands, so that no other
+  // is gained by it. The figures struck with one are then read again under the guard that let them
+  // in beside it, until a round takes none.
   std::vector<std::size_t> plain_again;
   std::copy_if(slides.begin(), slides.end(), std::back_inserter(plain_again),
                [&](std::size_t idx) { return opens_on_struck_fourth(figures[idx]); });
+  std::copy_if(leans.begin(), leans.end(), std::back_inserter(plain_again),
+               [&](std::size_t idx) { return left_by_leap(figures[idx], result.notes[idx]); });
   while (!plain_again.empty()) {
     for (const std::size_t idx : plain_again)
       figures[idx].notes.clear();

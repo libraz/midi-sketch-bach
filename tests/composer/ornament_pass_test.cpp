@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "composer/composer.h"
@@ -2551,7 +2552,8 @@ std::optional<Tick> unresolvedLanding(const ComposeResult& result, const Ornamen
 
 // Whether the lines before decoration go on from `landing` into a consonance. The first voice to
 // move decides: the lowest by a step under the written tone, or the figure's own voice by a step,
-// or both at once by any interval.
+// or both at once by a step. Where they go together and the lowest leaps, the figure's voice steps
+// on from the minor seventh over it.
 bool resolvesAfter(const std::vector<NoteEvent>& plain, const OrnamentFigure& figure,
                    Tick landing) {
   std::vector<NoteEvent> line;
@@ -2582,8 +2584,11 @@ bool resolvesAfter(const std::vector<NoteEvent>& plain, const OrnamentFigure& fi
   if (next == line.size() || line[next].start_tick > end + kSeam)
     return false;
   const LowestTone onward = lowestAt(plain, line[next].start_tick);
+  const bool bass_leaps = onward.pitch != under.pitch &&
+                          !(onward.voice == under.voice && steps(under.pitch, onward.pitch));
   return onward.voice != figure.voice && !dissonantOver(onward.pitch, line[next].pitch) &&
-         (onward.pitch != under.pitch || steps(figure.authored_pitch, line[next].pitch));
+         steps(figure.authored_pitch, line[next].pitch) &&
+         (!bass_leaps || (figure.authored_pitch - under.pitch) % 12 == 10);
 }
 
 // Figures of one kind by how they open.
@@ -2996,6 +3001,60 @@ TEST(OrnamentPassTest, ShortFigureIsNotPlacedWhereNothingResolvesItsLanding) {
   }
 }
 
+namespace {
+
+// The leans on a half note `written` that a bass `under` comes under, where both lines go on
+// together at the half bar, to `onward` over `bass_onward`.
+int leansLeftTogether(std::uint8_t written, std::uint8_t onward, std::uint8_t under,
+                      std::uint8_t bass_onward) {
+  int leans = 0;
+  for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+    ComposeResult r;
+    for (int bar = 0; bar < 16; ++bar) {
+      const Tick start = barToTick(bar);
+      for (const NoteEvent& note :
+           {makeNote(start, kTicksPerBeat, 48, 1),
+            makeNote(start + kTicksPerBeat, kTicksPerBeat, under, 1),
+            makeNote(start + kTicksPerBeat * 2, kTicksPerBeat * 2, bass_onward, 1),
+            makeNote(start, kTicksPerBeat * 2, written, 0),
+            makeNote(start + kTicksPerBeat * 2, kTicksPerBeat * 2, onward, 0)}) {
+        r.notes.push_back(note);
+        r.provenance.push_back(composeProv(note.voice));
+      }
+    }
+    r.tracks = Renderer{}.render(r.notes);
+    OrnamentParams p = baseParams();
+    p.character = SubjectCharacter::Severe;
+    p.seed = seed;
+    applyOrnamentPass(r, p, kNoSuspensions);
+    for (const OrnamentFigure& figure : ornamentFigures(r)) {
+      leans += figure.voice == 0 && figure.notes.size() == kLeanTones &&
+                       figure.authored_start % kTicksPerBar == 0
+                   ? 1
+                   : 0;
+    }
+  }
+  return leans;
+}
+
+}  // namespace
+
+// Over a bass that comes under it, a lean may stand on a dissonance both lines leave together: by
+// a step each, or from a minor seventh the line steps on from while the bass leaps.
+TEST(OrnamentPassTest, LeanLeftWithTheBassStepsOnFromItsDissonance) {
+  // C over B, a minor second, to D over G, and C over G, a fourth, to D over B: the line steps, the
+  // bass leaps.
+  EXPECT_EQ(leansLeftTogether(/*written=*/72, /*onward=*/74, /*under=*/47, /*bass_onward=*/43), 0);
+  EXPECT_EQ(leansLeftTogether(72, 74, 43, 47), 0);
+  // C over D, a minor seventh: to B over G the line steps; to G over B it leaps over a bass that
+  // leaps, and to G over C over one that steps.
+  EXPECT_GT(leansLeftTogether(72, 71, 50, 43), 0);
+  EXPECT_EQ(leansLeftTogether(72, 67, 50, 47), 0);
+  EXPECT_EQ(leansLeftTogether(72, 67, 50, 48), 0);
+  // The same seventh, both by a step.
+  EXPECT_GT(leansLeftTogether(72, 71, 50, 52), 0);
+}
+
 // No trill that ships opens on a dissonance its written tone leaves unresolved, and no shorter
 // figure does where the lines do not go on to resolve it. The forms whose bass moves under such an
 // opening are named by kind, so that none of them passes unread.
@@ -3012,6 +3071,14 @@ TEST(OrnamentPassTest, ShippedFiguresAreNotLeftOnADissonance) {
       FormType::ToccataAndFugue,
       FormType::TrioSonata,
       FormType::GoldbergVariations,
+  }};
+  // The short figures of this grid left on a dissonance the lines go on to resolve; no other form
+  // has one.
+  constexpr std::array<std::pair<FormType, std::size_t>, 4> kResolvedAfterPins = {{
+      {FormType::Fugue, 9},
+      {FormType::PreludeAndFugue, 4},
+      {FormType::TrioSonata, 2},
+      {FormType::ToccataAndFugue, 2},
   }};
   for (const FormType form : kAllForms) {
     std::size_t trills = 0;
@@ -3047,6 +3114,10 @@ TEST(OrnamentPassTest, ShippedFiguresAreNotLeftOnADissonance) {
         "[ornament-opening] %-20s dissonant openings the bass moves under: trills %zu, shorter "
         "figures %zu, of them resolved after the landing %zu\n",
         formTypeToString(form), trills, short_figures, resolved_after);
+    const auto pin = std::find_if(kResolvedAfterPins.begin(), kResolvedAfterPins.end(),
+                                  [&](const auto& entry) { return entry.first == form; });
+    EXPECT_EQ(resolved_after, pin == kResolvedAfterPins.end() ? 0u : pin->second)
+        << formTypeToString(form);
     if (std::find(kTrilled.begin(), kTrilled.end(), form) != kTrilled.end())
       EXPECT_GT(trills, 0u) << formTypeToString(form);
     if (std::find(kShort.begin(), kShort.end(), form) != kShort.end())
