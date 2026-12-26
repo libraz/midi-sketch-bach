@@ -30,7 +30,9 @@ namespace bach::composer {
 // it, so the intervals inside the moved group and the register order against
 // the rest of the texture are kept. Notes a declaration pins to an absolute
 // pitch -- a sequence step, a suspension, a cadence formula -- are moved only
-// when nothing else places the score. A moved note's authored pitch moves with
+// when nothing else places the score. Within that plan a moved stretch of a line
+// may begin and end up to a bar from the bar line, where the line and its pairs
+// with the other voices read best. A moved note's authored pitch moves with
 // it: the displacement is part of what the piece declares.
 
 /// Result of placing a composed score in its output compass.
@@ -53,7 +55,7 @@ struct CompassPlacement {
 /// @param harmony The harmonic plan, read for its cadences.
 /// @param key The output key the MIDI writer transposes to.
 /// @param instrument The instrument whose compass applies.
-/// @param ticks_per_bar Bar length; a bar of one voice is the smallest unit moved.
+/// @param ticks_per_bar Bar length: plans are made in bars, and their seams set within one.
 /// @param accept Judges a score with moved notes; called on the placed result.
 /// @return The placement taken, or nullopt when no displacement keeps the score inside MIDI.
 std::optional<CompassPlacement> placeInOutputCompass(

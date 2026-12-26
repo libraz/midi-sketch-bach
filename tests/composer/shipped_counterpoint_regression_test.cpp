@@ -1491,7 +1491,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // under a held tone and is then suspended.
     // A slide opens no fourth over a bass struck with it:
     // successions 51112 -> 51100.
-    {FormType::Fugue, 0, 0, 16, 26, 0, 0, 2, 2, 0, 51100, {70, 12, 5, 5}},
+    // A bar outside the compass is placed by the lines beside it, not by the bar alone:
+    // hidden 16 -> 13.
+    {FormType::Fugue, 0, 0, 13, 26, 0, 0, 2, 2, 0, 51100, {70, 12, 5, 5}},
     // The fugue half is assembled by the same section builder as the bare fugue,
     // so every closure above holds here unchanged. The prelude half writes its
     // two voices through the same parallel-aware wave: its bass support tone is
@@ -1607,7 +1609,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // tone: successions 31968 -> 31942.
     // Figuration takes delayed resolutions, one tone held over a strong beat:
     // successions 31942 -> 32032.
-    {FormType::PreludeAndFugue, 0, 0, 16, 13, 0, 0, 3, 2, 0, 32032, {29, 4, 4, 0}},
+    // A bar outside the compass is placed by the lines beside it, not by the bar alone:
+    // hidden 16 -> 11, at most 1 in a cell where it was 3.
+    {FormType::PreludeAndFugue, 0, 0, 11, 13, 0, 0, 1, 2, 0, 32032, {29, 4, 4, 0}},
     // Its hidden column is the one with room, and with a denominator in the row
     // that can be said as a rate rather than as a ratio to some other form. Both
     // operands are the columns below rather than figures restated here: a
@@ -2205,7 +2209,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // successions 30666 -> 30660.
     // A slide opens no fourth over a bass struck with it:
     // successions 30660 -> 30636.
-    {FormType::FantasiaAndFugue, 0, 0, 15, 1, 16, 0, 2, 1, 1, 30636, {12, 6, 0, 0}},
+    // A bar outside the compass is placed by the lines beside it, not by the bar alone:
+    // hidden 15 -> 14.
+    {FormType::FantasiaAndFugue, 0, 0, 14, 1, 16, 0, 2, 1, 1, 30636, {12, 6, 0, 0}},
     {FormType::CelloPrelude, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0, 0, 0, 0}},
     // Two voices only, so an arrival on a perfect interval meets a fixed bass
     // with no third part to hide behind. No true parallel of either class
@@ -3046,7 +3052,10 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // 128 bars, seed 7, bar 16.
     // A slide opens no fourth over a bass struck with it:
     // successions 501849 -> 501730.
-    {FormType::Fugue, 0, 0, 87, 156, 0, 0, 4, 3, 0, 501730, {600, 75, 75, 39}},
+    // A bar outside the compass is placed by the lines beside it, not by the bar alone:
+    // hidden 87 -> 67, at most 2 in a cell where it was 4. One count rises, battuta 156 -> 158:
+    // C# minor, playful and restless, in the 124-bar piece of seed 7, bar 102.
+    {FormType::Fugue, 0, 0, 67, 158, 0, 0, 2, 3, 0, 501730, {600, 75, 75, 39}},
     // The fugue half carries the same choices and the prelude half adds no true
     // parallel of its own at any length. Its hidden column is the one that rises
     // with the beat anchor's contrary tier reaching past the bar head, and the
@@ -3194,7 +3203,10 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // successions 645753 -> 645669.
     // A slide opens no fourth over a bass struck with it:
     // successions 645669 -> 645637.
-    {FormType::PreludeAndFugue, 0, 0, 112, 112, 0, 0, 4, 3, 0, 645637, {421, 50, 83, 26}},
+    // A bar outside the compass is placed by the lines beside it, not by the bar alone:
+    // hidden 112 -> 66, at most 2 in a cell where it was 4. One count rises, battuta 112 -> 115:
+    // D major, noble, restless and severe, in the 48-bar piece of seed 2, bar 42.
+    {FormType::PreludeAndFugue, 0, 0, 66, 115, 0, 0, 2, 3, 0, 645637, {421, 50, 83, 26}},
 }};
 
 // Sweeps `entry`'s form at every shipped length and compares it against the row's pins.
@@ -3326,7 +3338,9 @@ constexpr std::array<LengthCeiling, 2> kSectionalLengthCeilings = {{
     // successions 330085 -> 330103.
     // A slide opens no fourth over a bass struck with it:
     // successions 330103 -> 329833.
-    {FormType::FantasiaAndFugue, 0, 0, 59, 1, 40, 0, 2, 1, 1, 329833, {71, 26, 0, 0}},
+    // A bar outside the compass is placed by the lines beside it, not by the bar alone:
+    // hidden 59 -> 55.
+    {FormType::FantasiaAndFugue, 0, 0, 55, 1, 40, 0, 2, 1, 1, 329833, {71, 26, 0, 0}},
 }};
 
 TEST(ShippedCounterpointRatchet, SectionalFormsMatchPinnedCountsAtEveryLength) {

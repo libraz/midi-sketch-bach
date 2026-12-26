@@ -1,12 +1,14 @@
 #include "composer/compass_placement.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "composer/texture_helpers.h"
 #include "core/instrument_program.h"
 #include "core/pitch_utils.h"
 
@@ -27,11 +29,52 @@ bool soundsAt(const NoteEvent& note, Tick tick) {
   return note.start_tick <= tick && tick < note.start_tick + note.duration;
 }
 
+// One written tone of a line with the notes that sound it: itself, or an ornament's.
+struct Tone {
+  Tick start = 0;
+  Tick end = 0;
+  int pitch = 0;
+  int delta = 0;
+  VoiceIntent intent = VoiceIntent::FigurationCarrier;
+  bool pinned = false;
+  std::vector<std::size_t> notes;  // In time order.
+};
+
+struct Line {
+  VoiceId voice = 0;
+  std::vector<Tone> tones;  // In time order.
+};
+
+// How a line reads where its octave changes, best first: each term only orders the seams
+// that the terms before it tie on.
+struct SeamRank {
+  std::array<int, 7> faults{};
+  int sixths = 0;  // Decides only between seams with the same faults.
+
+  SeamRank operator+(const SeamRank& other) const {
+    SeamRank sum = *this;
+    for (std::size_t idx = 0; idx < faults.size(); ++idx)
+      sum.faults[idx] += other.faults[idx];
+    sum.sixths += other.sixths;
+    return sum;
+  }
+};
+
+enum SeamFault : std::size_t {
+  kSeamParallel,
+  kSeamHidden,
+  kSeamContrary,  // An anti-parallel perfect or a battuta.
+  kSeamInStatement,
+  kSeamPastOctave,
+  kSeamSeventh,
+  kSeamTritone,
+};
+
 class Planner {
  public:
   Planner(const ComposeResult& result, const Material& material, const HarmonicPlan& harmony,
           InstrumentPitchRange range, Tick ticks_per_bar)
-      : notes_(result.notes), material_(material), range_(range) {
+      : notes_(result.notes), provenance_(result.provenance), material_(material), range_(range) {
     const Tick bar_ticks = ticks_per_bar > 0 ? ticks_per_bar : kTicksPerBar;
     bar_.resize(notes_.size());
     for (std::size_t idx = 0; idx < notes_.size(); ++idx) {
@@ -68,7 +111,273 @@ class Planner {
     return out;
   }
 
+  // Lets each moved stretch of a line begin and end where it reads best, up to a bar away from
+  // the bar lines the plan moved it at. The tones that stand outside the compass stay moved; of a
+  // stretch moved to make room for another line, those that would cross it, once that is settled.
+  void settleSeams(int offset, Plan* out) const {
+    if (out->moved == 0)
+      return;
+    std::vector<Line> lines = readLines(out->delta);
+    for (const bool for_room : {false, true})
+      settleLines(offset, for_room, &lines);
+    std::vector<int> settled(notes_.size(), 0);
+    for (const Line& line : lines) {
+      for (const Tone& tone : line.tones) {
+        for (std::size_t idx : tone.notes)
+          settled[idx] = tone.delta;
+      }
+    }
+    out->delta = std::move(settled);
+    out->moved = static_cast<std::size_t>(
+        std::count_if(out->delta.begin(), out->delta.end(), [](int delta) { return delta != 0; }));
+    out->crossing = std::min(out->crossing, out->moved);
+    out->pinned = 0;
+    for (std::size_t idx = 0; idx < notes_.size(); ++idx)
+      out->pinned += pinned_[idx] && out->delta[idx] != 0 ? 1 : 0;
+  }
+
  private:
+  // Settles the stretches moved for the compass, or those moved `for_room`.
+  void settleLines(int offset, bool for_room, std::vector<Line>* lines) const {
+    for (std::size_t which = 0; which < lines->size(); ++which) {
+      const std::vector<Tone>& tones = (*lines)[which].tones;
+      std::size_t first = 0;
+      while (first < tones.size()) {
+        std::size_t end = first + 1;
+        if (tones[first].delta != 0) {
+          while (end < tones.size() && tones[end].delta == tones[first].delta)
+            ++end;
+          const auto from = tones.begin() + static_cast<std::ptrdiff_t>(first);
+          const bool inside =
+              std::all_of(from, from + static_cast<std::ptrdiff_t>(end - first),
+                          [&](const Tone& tone) { return insideCompass(tone, 0, offset); });
+          if (inside == for_room)
+            end = settleStretch(which, first, end, offset, for_room, lines);
+        }
+        first = end;
+      }
+    }
+  }
+
+  std::vector<Line> readLines(const std::vector<int>& delta) const {
+    std::vector<std::size_t> order(notes_.size());
+    for (std::size_t idx = 0; idx < order.size(); ++idx)
+      order[idx] = idx;
+    std::stable_sort(order.begin(), order.end(), [this](std::size_t lhs, std::size_t rhs) {
+      return std::make_tuple(notes_[lhs].voice, notes_[lhs].start_tick) <
+             std::make_tuple(notes_[rhs].voice, notes_[rhs].start_tick);
+    });
+    std::vector<Line> lines;
+    for (std::size_t idx : order) {
+      const NoteEvent& note = notes_[idx];
+      const NoteProvenance prov = idx < provenance_.size() ? provenance_[idx] : NoteProvenance{};
+      const bool authored = prov.has_authored_note;
+      Tone tone;
+      tone.start = authored ? prov.authored_start_tick : note.start_tick;
+      tone.end = tone.start + (authored ? prov.authored_duration : note.duration);
+      tone.pitch = authored ? prov.authored_pitch : note.pitch;
+      tone.delta = delta[idx];
+      tone.intent = prov.voice_intent;
+      if (lines.empty() || lines.back().voice != note.voice) {
+        lines.emplace_back();
+        lines.back().voice = note.voice;
+      }
+      std::vector<Tone>& tones = lines.back().tones;
+      if (tones.empty() || tones.back().start != tone.start || tones.back().pitch != tone.pitch)
+        tones.push_back(tone);
+      tones.back().notes.push_back(idx);
+      tones.back().pinned = tones.back().pinned || pinned_[idx];
+    }
+    return lines;
+  }
+
+  bool insideCompass(const Tone& tone, int delta, int offset) const {
+    return std::all_of(tone.notes.begin(), tone.notes.end(), [&](std::size_t idx) {
+      const int moved = static_cast<int>(notes_[idx].pitch) + delta;
+      return moved >= 0 && moved <= 127 && moved + offset >= static_cast<int>(range_.low) &&
+             moved + offset <= static_cast<int>(range_.high);
+    });
+  }
+
+  // Whether `tone` at `delta` keeps its side of every overlapping tone of the other lines and
+  // stands in no declared doubling, whose lines move as one.
+  bool keepsPlace(const std::vector<Line>& lines, std::size_t which, const Tone& tone,
+                  int delta) const {
+    const VoiceId voice = lines[which].voice;
+    for (const DoublingWindow& window : material_.declared_doublings) {
+      if ((window.lead_voice == voice || window.doubled_voice == voice) &&
+          window.start_tick < tone.end && tone.start < window.end_tick)
+        return false;
+    }
+    for (std::size_t other = 0; other < lines.size(); ++other) {
+      if (other == which)
+        continue;
+      for (const Tone& against : lines[other].tones) {
+        if (against.start >= tone.end)
+          break;
+        if (against.end <= tone.start)
+          continue;
+        const int composed = tone.pitch - against.pitch;
+        const int placed = composed + delta - against.delta;
+        if (placed != composed && (placed == 0 || composed == 0 || (placed > 0) != (composed > 0)))
+          return false;
+      }
+    }
+    return true;
+  }
+
+  // The tone of `line` that sounds at `tick` as written, or as its ornament sounds it; -1 for none.
+  int pitchAt(const Line& line, Tick tick, bool as_written) const {
+    int sounding = -1;
+    for (const Tone& tone : line.tones) {
+      if (tone.start > tick)
+        break;
+      if (as_written) {
+        if (tick < tone.end)
+          sounding = tone.pitch + tone.delta;
+        continue;
+      }
+      for (std::size_t idx : tone.notes) {
+        if (soundsAt(notes_[idx], tick))
+          sounding = static_cast<int>(notes_[idx].pitch) + tone.delta;
+      }
+    }
+    return sounding;
+  }
+
+  // The seam between the tones at `cut` - 1 and `cut`, the two sounding `before` and `after` off.
+  SeamRank rankSeam(const std::vector<Line>& lines, std::size_t which, std::size_t cut, int before,
+                    int after) const {
+    SeamRank rank;
+    const std::vector<Tone>& tones = lines[which].tones;
+    if (cut == 0 || cut == tones.size() || tones[cut].start > tones[cut - 1].end + kTicksPerBeat)
+      return rank;
+    const Tone& left = tones[cut - 1];
+    const Tone& right = tones[cut];
+    if (right.start <= left.end) {
+      for (const bool as_written : {true, false}) {
+        const int from = (as_written ? left.pitch : notes_[left.notes.back()].pitch) + before;
+        const int into = (as_written ? right.pitch : notes_[right.notes.front()].pitch) + after;
+        for (std::size_t other = 0; other < lines.size(); ++other) {
+          if (other == which || right.start == 0)
+            continue;
+          const int other_prev = pitchAt(lines[other], right.start - 1, as_written);
+          const int other_curr = pitchAt(lines[other], right.start, as_written);
+          const int motion = perfectMotionRank(from, into, other_prev, other_curr);
+          rank.faults[kSeamParallel] += motion == kMotionRankParallel ? 1 : 0;
+          rank.faults[kSeamHidden] += motion == kMotionRankHidden ? 1 : 0;
+          rank.faults[kSeamContrary] +=
+              motion == kMotionRankAntiParallel || motion == kMotionRankBattuta ? 1 : 0;
+        }
+      }
+    }
+    const int size = std::abs(right.pitch + after - left.pitch - before);
+    rank.faults[kSeamInStatement] =
+        left.intent == right.intent && left.intent != VoiceIntent::FigurationCarrier ? 1 : 0;
+    rank.faults[kSeamPastOctave] = size > interval::kOctave ? 1 : 0;
+    rank.faults[kSeamSeventh] = size < interval::kOctave && size >= interval::kMinor7th ? 1 : 0;
+    rank.faults[kSeamTritone] = size == interval::kTritone ? 1 : 0;
+    rank.sixths = isSixth(size) ? 1 : 0;
+    return rank;
+  }
+
+  static bool isSixth(int size) {
+    return size == interval::kMinor6th || size == interval::kMajor6th;
+  }
+
+  // Whether the tone at `idx`, moved alone by `delta`, stands a sixth from a tone it touches.
+  static bool isLoneSixth(const std::vector<Tone>& tones, std::size_t idx, int delta) {
+    const auto sixthFrom = [&](const Tone& neighbour) {
+      return isSixth(std::abs(tones[idx].pitch + delta - neighbour.pitch));
+    };
+    return (idx > 0 && tones[idx].start <= tones[idx - 1].end && sixthFrom(tones[idx - 1])) ||
+           (idx + 1 < tones.size() && tones[idx + 1].start <= tones[idx].end &&
+            sixthFrom(tones[idx + 1]));
+  }
+
+  // Sets the bounds of the stretch of tones [begin, end) the plan moved, for the compass or
+  // `for_room`; returns the index after the last tone it now holds or `end`, whichever is later.
+  std::size_t settleStretch(std::size_t which, std::size_t begin, std::size_t end, int offset,
+                            bool for_room, std::vector<Line>* lines) const {
+    std::vector<Tone>& tones = (*lines)[which].tones;
+    const int delta = tones[begin].delta;
+    const auto mayStay = [&](std::size_t idx) {
+      return for_room ? keepsPlace(*lines, which, tones[idx], 0)
+                      : insideCompass(tones[idx], 0, offset);
+    };
+    std::size_t first = begin;
+    while (first < end && mayStay(first))
+      ++first;
+    if (first == end) {
+      for (std::size_t idx = begin; idx < end; ++idx)
+        tones[idx].delta = 0;
+      return end;
+    }
+    std::size_t last = end;
+    while (mayStay(last - 1))
+      --last;
+
+    const Tick earliest =
+        tones[begin].start > bar_ticks_ ? tones[begin].start - bar_ticks_ : static_cast<Tick>(0);
+    const Tick latest = (tones[end - 1].start / bar_ticks_ + 2) * bar_ticks_;
+    const auto joins = [&](std::size_t idx) {
+      const Tone& tone = tones[idx];
+      if (idx >= begin && idx < end)
+        return keepsPlace(*lines, which, tone, delta);
+      return (tone.delta == 0 || tone.delta == delta) && !tone.pinned &&
+             insideCompass(tone, delta, offset) && keepsPlace(*lines, which, tone, delta);
+    };
+    const auto staysBack = [&](std::size_t from, std::size_t until) {
+      for (std::size_t idx = from; idx < until; ++idx) {
+        if (!keepsPlace(*lines, which, tones[idx], 0))
+          return false;
+      }
+      return true;
+    };
+    std::vector<std::pair<std::size_t, SeamRank>> starts;
+    for (std::size_t cut = first;; --cut) {
+      if (cut < first && (tones[cut].start < earliest || !joins(cut)))
+        break;
+      if (staysBack(begin, cut))
+        starts.emplace_back(cut, rankSeam(*lines, which, cut, 0, delta));
+      if (cut == 0)
+        break;
+    }
+    std::vector<std::pair<std::size_t, SeamRank>> stops;
+    for (std::size_t cut = last;; ++cut) {
+      if (cut > last && (tones[cut - 1].start >= latest || !joins(cut - 1)))
+        break;
+      if (staysBack(cut, end))
+        stops.emplace_back(cut, rankSeam(*lines, which, cut, delta, 0));
+      if (cut == tones.size())
+        break;
+    }
+    if (starts.empty() || stops.empty())
+      return end;
+
+    std::tuple<std::array<int, 7>, bool, int, std::size_t, std::size_t> best;
+    bool found = false;
+    for (const auto& start : starts) {
+      for (const auto& stop : stops) {
+        const std::size_t size = stop.first - start.first;
+        const SeamRank seams = start.second + stop.second;
+        const auto candidate =
+            std::make_tuple(seams.faults, size == 1 && isLoneSixth(tones, start.first, delta),
+                            seams.sixths, size, start.first);
+        if (!found || candidate < best)
+          best = candidate;
+        found = true;
+      }
+    }
+    for (std::size_t idx = begin; idx < end; ++idx)
+      tones[idx].delta = 0;
+    const std::size_t from = std::get<4>(best);
+    const std::size_t until = from + std::get<3>(best);
+    for (std::size_t idx = from; idx < until; ++idx)
+      tones[idx].delta = delta;
+    return std::max(end, until);
+  }
+
   // Notes a declaration pins to an absolute pitch, which the validator reads
   // back against that declaration rather than against the authored note.
   void markPinned(const HarmonicPlan& harmony) {
@@ -272,6 +581,7 @@ class Planner {
   }
 
   const std::vector<NoteEvent>& notes_;
+  const std::vector<NoteProvenance>& provenance_;
   const Material& material_;
   InstrumentPitchRange range_;
   Tick bar_ticks_ = kTicksPerBar;
@@ -323,7 +633,8 @@ std::optional<CompassPlacement> placeInOutputCompass(
   std::sort(plans.begin(), plans.end(),
             [&rank](const Plan& lhs, const Plan& rhs) { return rank(lhs) < rank(rhs); });
 
-  for (const Plan& plan : plans) {
+  for (Plan& plan : plans) {
+    planner.settleSeams(key_shift + plan.octave_shift, &plan);
     if (plan.moved == 0) {
       placement.octave_shift = plan.octave_shift;
       return placement;

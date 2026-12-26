@@ -5,7 +5,12 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <iterator>
+#include <set>
+#include <tuple>
 #include <vector>
 
 #include "application/composition_service.h"
@@ -16,6 +21,7 @@
 #include "composer/harness_fixture.h"
 #include "composer/material.h"
 #include "composer/ornament_pass.h"
+#include "composer/product_gate_test_util.h"
 #include "composer/provenance.h"
 #include "composer/validator.h"
 #include "core/basic_types.h"
@@ -38,13 +44,14 @@ void addNote(ComposeResult* result, Tick start, Tick duration, std::uint8_t pitc
   prov.authored_start_tick = start;
   prov.authored_duration = duration;
   prov.authored_pitch = pitch;
+  prov.voice_intent = VoiceIntent::FigurationCarrier;
   result->provenance.push_back(prov);
 }
 
 // Two bars, two voices. The upper voice climbs to C6 in bar 1 while the lower
 // voice drops to A1 under it, so the score spans 51 semitones: in D no whole
 // octave fits it, by two semitones above or one below.
-ComposeResult wideScore() {
+ComposeResult wideScore(std::uint8_t first_bass = 36) {
   ComposeResult result;
   const std::uint8_t upper[2][4] = {{72, 74, 76, 77}, {79, 81, 83, 84}};
   for (int bar = 0; bar < 2; ++bar) {
@@ -53,7 +60,7 @@ ComposeResult wideScore() {
               upper[bar][beat], 0);
     }
   }
-  addNote(&result, 0, kTicksPerBar, 36, 1);
+  addNote(&result, 0, kTicksPerBar, first_bass, 1);
   addNote(&result, kTicksPerBar, kTicksPerBar, 33, 1);
   return result;
 }
@@ -88,7 +95,7 @@ TEST(CompassPlacementTest, ScoreThatFitsByWholeOctaveMovesNothing) {
 }
 
 TEST(CompassPlacementTest, BarOutsideTheCompassMovesAnOctaveInward) {
-  ComposeResult result = wideScore();
+  ComposeResult result = wideScore(/*first_bass=*/38);
   const auto placement = placeInOutputCompass(&result, Material{}, HarmonicPlan{}, Key::D,
                                               InstrumentType::Organ, kTicksPerBar, kAcceptAll);
   ASSERT_TRUE(placement.has_value());
@@ -100,7 +107,21 @@ TEST(CompassPlacementTest, BarOutsideTheCompassMovesAnOctaveInward) {
   EXPECT_EQ(placement->crossing_notes, 0u);
   EXPECT_EQ(result.notes.back().pitch, 45);
   EXPECT_EQ(result.provenance.back().authored_pitch, 45);
-  EXPECT_EQ(result.notes[8].pitch, 36);
+  EXPECT_EQ(result.notes[8].pitch, 38);
+}
+
+// Over a C2 the A of bar 1, raised alone, would end the line a sixth above it: both come up.
+TEST(CompassPlacementTest, BarOutsideTheCompassTakesTheToneASixthBelowIt) {
+  ComposeResult result = wideScore();
+  const auto placement = placeInOutputCompass(&result, Material{}, HarmonicPlan{}, Key::D,
+                                              InstrumentType::Organ, kTicksPerBar, kAcceptAll);
+  ASSERT_TRUE(placement.has_value());
+  expectInsideOrganCompass(result, Key::D, placement->octave_shift);
+  EXPECT_EQ(placement->octave_shift, -12);
+  EXPECT_EQ(placement->displaced_notes, 2u);
+  EXPECT_EQ(placement->crossing_notes, 0u);
+  EXPECT_EQ(result.notes[8].pitch, 48);
+  EXPECT_EQ(result.notes.back().pitch, 45);
 }
 
 TEST(CompassPlacementTest, PinnedNotesStayWhileAnotherPlacementExists) {
@@ -135,6 +156,168 @@ TEST(CompassPlacementTest, RejectedPlacementLeavesTheScoreAsComposed) {
             selectOutputOctaveShift(before.notes, Key::D, InstrumentType::Organ).value());
   for (std::size_t idx = 0; idx < result.notes.size(); ++idx)
     EXPECT_EQ(result.notes[idx].pitch, before.notes[idx].pitch);
+}
+
+// Four bars in D under a line that stands on C6 throughout its last bar: the piece goes an octave
+// down and the bass's A1 on the second beat of the second bar, a semitone under the pedal, comes
+// up. The upper line leaps from C5 to E5 at `upper_leaps_at` and holds otherwise.
+struct SeamCase {
+  std::array<std::uint8_t, 4> before{45, 47, 45, 43};
+  std::array<std::uint8_t, 4> around{38, 33, 35, 36};  // 0 for a rest.
+  Tick upper_leaps_at = 2 * kTicksPerBar + 2 * kTicksPerBeat;
+  VoiceIntent around_intent = VoiceIntent::FigurationCarrier;
+  bool middle_voice = false;                    // A C3 on the last beat of the first bar.
+  std::array<std::uint8_t, 4> middle_around{};  // The middle voice's second bar; 0 for a rest.
+};
+
+ComposeResult seamScore(const SeamCase& scene) {
+  ComposeResult result;
+  addNote(&result, 0, scene.upper_leaps_at, 72, 0);
+  addNote(&result, scene.upper_leaps_at, 3 * kTicksPerBar - scene.upper_leaps_at, 76, 0);
+  for (int half = 0; half < 8; ++half)
+    addNote(&result, 3 * kTicksPerBar + half * kTicksPerBeat / 2, kTicksPerBeat / 2, 84, 0);
+  if (scene.middle_voice)
+    addNote(&result, 3 * kTicksPerBeat, kTicksPerBeat, 48, 1);
+  for (int beat = 0; beat < 4; ++beat) {
+    if (scene.middle_around[beat] != 0)
+      addNote(&result, kTicksPerBar + beat * kTicksPerBeat, kTicksPerBeat,
+              scene.middle_around[beat], 1);
+  }
+  for (int beat = 0; beat < 4; ++beat)
+    addNote(&result, beat * kTicksPerBeat, kTicksPerBeat, scene.before[beat], 2);
+  for (int beat = 0; beat < 4; ++beat) {
+    if (scene.around[beat] == 0)
+      continue;
+    addNote(&result, kTicksPerBar + beat * kTicksPerBeat, kTicksPerBeat, scene.around[beat], 2);
+    result.provenance.back().voice_intent = scene.around_intent;
+  }
+  addNote(&result, 2 * kTicksPerBar, 2 * kTicksPerBar, 43, 2);
+  return result;
+}
+
+// The octave each tone of `voice` in the first two bars is raised by; the last two bars stay.
+std::vector<int> raisedTones(const SeamCase& scene, VoiceId voice, const Material& material) {
+  ComposeResult result = seamScore(scene);
+  const ComposeResult before = result;
+  const auto placement = placeInOutputCompass(&result, material, HarmonicPlan{}, Key::D,
+                                              InstrumentType::Organ, kTicksPerBar, kAcceptAll);
+  EXPECT_TRUE(placement.has_value());
+  EXPECT_EQ(placement->octave_shift, -12);
+  expectInsideOrganCompass(result, Key::D, placement->octave_shift);
+  std::vector<int> raised;
+  std::size_t moved = 0;
+  for (std::size_t idx = 0; idx < result.notes.size(); ++idx) {
+    const int delta = static_cast<int>(result.notes[idx].pitch) - before.notes[idx].pitch;
+    moved += delta != 0 ? 1 : 0;
+    EXPECT_EQ(result.provenance[idx].authored_pitch, result.notes[idx].pitch);
+    if (result.notes[idx].start_tick >= 2 * kTicksPerBar)
+      EXPECT_EQ(delta, 0);
+    else if (result.notes[idx].voice == voice)
+      raised.push_back(delta / 12);
+  }
+  EXPECT_EQ(placement->displaced_notes, moved);
+  return raised;
+}
+
+// The octave each beat of the bass's first two bars is raised by, the upper line staying.
+std::vector<int> raisedBeats(const SeamCase& scene, const Material& material = Material{}) {
+  for (int octaves : raisedTones(scene, 0, material))
+    EXPECT_EQ(octaves, 0);
+  return raisedTones(scene, 2, material);
+}
+
+using Raised = std::vector<int>;
+
+TEST(CompassPlacementTest, RaisedStretchBeginsInsideTheBarWhereTheLineLeapsLeast) {
+  EXPECT_EQ(raisedBeats(SeamCase{}), (Raised{0, 0, 0, 0, 0, 1, 1, 1}));
+}
+
+TEST(CompassPlacementTest, RaisedStretchDoesNotBeginOnAHiddenPerfect) {
+  SeamCase scene;
+  scene.upper_leaps_at = kTicksPerBar + kTicksPerBeat;
+  EXPECT_EQ(raisedBeats(scene), (Raised{0, 0, 0, 0, 1, 1, 1, 1}));
+}
+
+TEST(CompassPlacementTest, RaisedStretchTakesAWholeStatement) {
+  SeamCase scene;
+  scene.around_intent = VoiceIntent::SubjectCarrier;
+  EXPECT_EQ(raisedBeats(scene), (Raised{0, 0, 0, 0, 1, 1, 1, 1}));
+}
+
+// The bar line would cost a seventh and the beat after it a hidden fifth, so the stretch begins a
+// beat before the bar unless that beat has to stay where it is.
+SeamCase sceneRaisedFromTheBarBefore() {
+  SeamCase scene;
+  scene.before = {45, 45, 47, 40};
+  scene.upper_leaps_at = kTicksPerBar + kTicksPerBeat;
+  return scene;
+}
+
+TEST(CompassPlacementTest, RaisedStretchMayBeginInTheBarBefore) {
+  EXPECT_EQ(raisedBeats(sceneRaisedFromTheBarBefore()), (Raised{0, 0, 0, 1, 1, 1, 1, 1}));
+}
+
+TEST(CompassPlacementTest, RaisedStretchDoesNotCrossAnotherVoice) {
+  SeamCase scene = sceneRaisedFromTheBarBefore();
+  scene.middle_voice = true;
+  EXPECT_EQ(raisedBeats(scene), (Raised{0, 0, 0, 0, 1, 1, 1, 1}));
+}
+
+TEST(CompassPlacementTest, RaisedStretchLeavesPinnedNotesOutOfIt) {
+  Material material;
+  SuspensionPattern held;
+  held.voice = 2;
+  held.preparation_tick = 3 * kTicksPerBeat;
+  held.suspension_tick = 3 * kTicksPerBeat;
+  held.resolution_tick = 3 * kTicksPerBeat;
+  material.suspension_patterns.push_back(held);
+  EXPECT_EQ(raisedBeats(sceneRaisedFromTheBarBefore(), material), (Raised{0, 0, 0, 0, 1, 1, 1, 1}));
+}
+
+TEST(CompassPlacementTest, RaisedStretchLeavesDoubledLinesTogether) {
+  Material material;
+  DoublingWindow window;
+  window.lead_voice = 0;
+  window.doubled_voice = 2;
+  window.start_tick = 3 * kTicksPerBeat;
+  window.end_tick = kTicksPerBar;
+  material.declared_doublings.push_back(window);
+  EXPECT_EQ(raisedBeats(sceneRaisedFromTheBarBefore(), material), (Raised{0, 0, 0, 0, 1, 1, 1, 1}));
+}
+
+TEST(CompassPlacementTest, OneToneIsRaisedAloneOnlyWithoutASixthBesideIt) {
+  SeamCase fourths;
+  fourths.around = {38, 33, 38, 38};
+  EXPECT_EQ(raisedBeats(fourths), (Raised{0, 0, 0, 0, 0, 1, 0, 0}));
+  // The C3 above the last beat of the first bar keeps the stretch out of it, and either start in
+  // the second bar is a sixth.
+  SeamCase sixth_either_way;
+  sixth_either_way.before = {45, 45, 47, 40};
+  sixth_either_way.around = {36, 33, 0, 38};
+  sixth_either_way.middle_voice = true;
+  EXPECT_EQ(raisedBeats(sixth_either_way), (Raised{0, 0, 0, 0, 1, 1, 0}));
+}
+
+// Raised from the A alone, the stretch would begin a sixth above the C before it.
+TEST(CompassPlacementTest, RaisedStretchTakesAnotherToneRatherThanBeginOnASixth) {
+  SeamCase scene;
+  scene.around = {36, 33, 35, 36};
+  EXPECT_EQ(raisedBeats(scene), (Raised{0, 0, 0, 0, 1, 1, 1, 1}));
+}
+
+// The bass's whole bar, raised, would stand over the middle voice's first tone of it.
+TEST(CompassPlacementTest, LineGoesBackWhereTheSettledBassLeavesItRoom) {
+  SeamCase scene;
+  scene.middle_around = {48, 53, 52, 0};
+  EXPECT_EQ(raisedBeats(scene), (Raised{0, 0, 0, 0, 0, 1, 1, 1}));
+  EXPECT_EQ(raisedTones(scene, 1, Material{}), (Raised{0, 0, 0}));
+}
+
+TEST(CompassPlacementTest, LineMakesRoomOnlyWithTheTonesTheRaisedBassWouldCross) {
+  SeamCase scene;
+  scene.middle_around = {48, 43, 52, 0};
+  EXPECT_EQ(raisedBeats(scene), (Raised{0, 0, 0, 0, 0, 1, 1, 1}));
+  EXPECT_EQ(raisedTones(scene, 1, Material{}), (Raised{0, 1, 0}));
 }
 
 // A three-voice chaconne-shaped score spanning 36-92 (56 semitones): it fits the
@@ -236,6 +419,86 @@ TEST(CompassPlacementTest, ChaconneSoundsInsideTheViolinCompassInEveryKey) {
             << "key " << tonic << " minor " << minor << " seed " << seed;
       }
     }
+  }
+}
+
+// The leaps between touching tones of a line: a rest of up to a quarter keeps the line going.
+struct LineLeaps {
+  std::size_t successions = 0;
+  std::size_t wide = 0;  // A fourth or wider.
+  std::size_t sixths = 0;
+};
+
+void countLeaps(const std::vector<NoteEvent>& notes, VoiceId voice, LineLeaps* leaps) {
+  std::vector<NoteEvent> line;
+  std::copy_if(notes.begin(), notes.end(), std::back_inserter(line),
+               [voice](const NoteEvent& note) { return note.voice == voice; });
+  std::sort(line.begin(), line.end(), [](const NoteEvent& lhs, const NoteEvent& rhs) {
+    return lhs.start_tick < rhs.start_tick;
+  });
+  for (std::size_t idx = 1; idx < line.size(); ++idx) {
+    const Tick end = line[idx - 1].start_tick + line[idx - 1].duration;
+    if (line[idx].start_tick < end || line[idx].start_tick > end + kTicksPerBeat)
+      continue;
+    const int size =
+        std::abs(static_cast<int>(line[idx].pitch) - static_cast<int>(line[idx - 1].pitch));
+    ++leaps->successions;
+    leaps->wide += size >= interval::kPerfect4th ? 1 : 0;
+    leaps->sixths += size == interval::kMinor6th || size == interval::kMajor6th ? 1 : 0;
+  }
+}
+
+// Every shipped fugue-form request. No note a declaration pins and none inside a declared doubling
+// changes its octave, and the bass of the placed pieces leaps by the pinned number of sixths.
+TEST(CompassPlacementTest, ShippedPiecesMoveNoDeclaredToneAndKeepTheBassLeapCounts) {
+  struct Pin {
+    FormType form;
+    std::size_t placed;
+    LineLeaps bass;
+  };
+  const Pin pins[] = {
+      {FormType::Fugue, 67, {31654, 2960, 324}},
+      {FormType::PreludeAndFugue, 75, {22953, 3965, 343}},
+      {FormType::FantasiaAndFugue, 34, {3961, 1428, 179}},
+      {FormType::ToccataAndFugue, 25, {2049, 601, 39}},
+  };
+  constexpr VoiceId kBass = 2;
+  for (const Pin& pin : pins) {
+    SCOPED_TRACE(formTypeToString(pin.form));
+    std::size_t placed = 0;
+    LineLeaps bass;
+    test::ShippedSurface slice;
+    slice.forms = {pin.form};
+    test::sweepShippedCells(slice, [&](const test::ShippedCell& cell,
+                                       const test::ProductGateResult& gate) {
+      if (gate.placement.displaced_notes == 0)
+        return;
+      ++placed;
+      EXPECT_EQ(gate.placement.pinned_notes, 0u) << test::cellName(cell);
+      countLeaps(gate.shipped.notes, kBass, &bass);
+      std::set<std::tuple<VoiceId, Tick, int>> composed;
+      for (const NoteEvent& note : gate.composed.notes)
+        composed.emplace(note.voice, note.start_tick, note.pitch);
+      for (std::size_t idx = 0; idx < gate.shipped.notes.size(); ++idx) {
+        const VoiceId voice = gate.shipped.notes[idx].voice;
+        const NoteProvenance& prov = gate.shipped.provenance[idx];
+        const Tick start =
+            prov.has_authored_note ? prov.authored_start_tick : gate.shipped.notes[idx].start_tick;
+        const int pitch =
+            prov.has_authored_note ? prov.authored_pitch : gate.shipped.notes[idx].pitch;
+        for (const DoublingWindow& window : gate.fixture.material.declared_doublings) {
+          if ((window.lead_voice == voice || window.doubled_voice == voice) &&
+              window.start_tick <= start && start < window.end_tick) {
+            EXPECT_EQ(composed.count({voice, start, pitch}), 1u)
+                << test::cellName(cell) << " voice " << static_cast<int>(voice) << " at " << start;
+          }
+        }
+      }
+    });
+    EXPECT_EQ(placed, pin.placed);
+    EXPECT_EQ(bass.successions, pin.bass.successions);
+    EXPECT_EQ(bass.wide, pin.bass.wide);
+    EXPECT_EQ(bass.sixths, pin.bass.sixths);
   }
 }
 
