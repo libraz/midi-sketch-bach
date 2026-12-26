@@ -159,6 +159,19 @@ inline application::CompositionRequest compositionRequestFor(const ShippedCell& 
   return request;
 }
 
+/// @brief The pitch of the voice's latest onset strictly before `tick`; -1 when it has none.
+inline int latestPitchBefore(const std::vector<NoteEvent>& notes, VoiceId voice, Tick tick) {
+  int pitch = -1;
+  Tick latest = 0;
+  for (const NoteEvent& note : notes) {
+    if (note.voice == voice && note.start_tick < tick && (pitch < 0 || note.start_tick >= latest)) {
+      latest = note.start_tick;
+      pitch = static_cast<int>(note.pitch);
+    }
+  }
+  return pitch;
+}
+
 /// @brief One request judged the way the product judges it before shipping.
 struct ProductGateResult {
   bool built = false;      ///< The form director accepted the request.

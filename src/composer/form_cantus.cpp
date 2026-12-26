@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <tuple>
 #include <utility>
@@ -59,6 +60,8 @@ using detail::Mode;
 // so the whole tune sits in the C3-region (well below the C4+ figuration above
 // it -- no voice crossing).
 
+constexpr int kPhraseBars = 4;
+
 // Four phrase shapes, each four 1-based scale degrees. Every shape is
 // predominantly stepwise (adjacent degrees differ by <= 2) and resolves toward
 // its cadence; the cadence degree itself is overwritten per phrase below, so the
@@ -90,7 +93,8 @@ int cfDegreePitch(int degree, Mode mode) {
 std::vector<MaterialNote> buildCfSkeleton(int bars, std::uint32_t seed, Mode mode) {
   std::vector<MaterialNote> skeleton;
   skeleton.reserve(static_cast<std::size_t>(bars));
-  const int num_phrases = (bars + 3) / 4;  // ceil: the last phrase may be short.
+  const int num_phrases =
+      (bars + kPhraseBars - 1) / kPhraseBars;  // ceil: the last phrase may be short.
   for (int phrase = 0; phrase < num_phrases; ++phrase) {
     const std::size_t shape_idx =
         (static_cast<std::size_t>(seed) + static_cast<std::size_t>(phrase)) % kPhraseShapes.size();
@@ -99,13 +103,13 @@ std::vector<MaterialNote> buildCfSkeleton(int bars, std::uint32_t seed, Mode mod
     // Cadence degree: authentic (1) on even phrases, half (5) on odd phrases;
     // the final phrase always resolves to the tonic.
     const int cadence_degree = is_final ? 1 : ((phrase % 2 == 0) ? 1 : 5);
-    for (int local = 0; local < 4; ++local) {
-      const int bar = phrase * 4 + local;
+    for (int local = 0; local < kPhraseBars; ++local) {
+      const int bar = phrase * kPhraseBars + local;
       if (bar >= bars)
         break;
       // The cadence bar (last bar of the phrase, or the final bar of the piece)
       // takes the cadence degree; other bars take the shape contour.
-      const bool is_cadence_bar = (local == 3) || (bar == bars - 1);
+      const bool is_cadence_bar = (local == kPhraseBars - 1) || (bar == bars - 1);
       const int degree = is_cadence_bar ? cadence_degree : shape[static_cast<std::size_t>(local)];
       skeleton.push_back(materialNote(barTick(bar), kTicksPerBar, cfDegreePitch(degree, mode)));
     }
@@ -627,6 +631,463 @@ void appendWalkingBass(std::vector<MaterialNote>& out_notes, ThemeToneRegistry& 
     if (worstPairFault(fill, after, out_of_beat) > worstPairFault(standing, after, out_of_beat))
       continue;
     out_notes[idx].pitch = static_cast<std::uint8_t>(fill);
+  }
+}
+
+/// Whether `bar` is the bar before a phrase's last one, where a cadential suspension stands.
+bool approachesPhraseEnd(int bar, int bars) {
+  return bar == bars - 2 || (bar < bars - 2 && bar % kPhraseBars == kPhraseBars - 2);
+}
+
+/// @brief Which phrase ends of the piece are approached through a suspension.
+///
+/// Bach suspends into about one inner phrase end in five and only slightly more often into the
+/// last, so both are drawn, per seed and phrase count. Most inner ends admit no legal figure, so
+/// more are asked for than will carry one.
+struct CadenceDraw {
+  bool final_end = false;       ///< The last phrase end tries for a suspension.
+  int inner_count = 0;          ///< Most inner phrase ends that may carry one.
+  std::vector<int> inner_bars;  ///< Approach bars of all inner ends, in the order to try them.
+};
+
+CadenceDraw drawCadences(int bars, std::uint32_t seed) {
+  // One inner end in six admits the figure at all; two asked for in five leave 17% carrying it.
+  constexpr int kInnerDraws = 5;
+  constexpr int kInnerDrawsTaken = 2;
+  // About half the closes admit the figure, so three draws in seven leave it at under a quarter.
+  constexpr int kFinalDraws = 7;
+  constexpr int kFinalDrawsTaken = 3;
+  const int phrases = (bars + kPhraseBars - 1) / kPhraseBars;
+  const int inner_ends = phrases - 1;
+  const auto choose = [&](int modulus, int slot) {
+    return static_cast<int>(rng::seedChoice(seed, rng::SeedDecision::kChoraleCadenceSuspension,
+                                            static_cast<std::uint32_t>(modulus),
+                                            static_cast<std::uint32_t>(3 * phrases + slot)));
+  };
+  CadenceDraw draw;
+  draw.final_end = choose(kFinalDraws, 2) < kFinalDrawsTaken;
+  if (inner_ends < 1)
+    return draw;
+  draw.inner_count = (kInnerDrawsTaken * inner_ends + choose(kInnerDraws, 0)) / kInnerDraws;
+  // Evenly spaced ends first, then the ends after each of them.
+  const int first = choose(inner_ends, 1);
+  const int spacing = inner_ends / std::max(draw.inner_count, 1);
+  for (int step = 0; step < spacing; ++step) {
+    for (int phrase = step; phrase < inner_ends; phrase += spacing)
+      draw.inner_bars.push_back(((first + phrase) % inner_ends) * kPhraseBars + kPhraseBars - 2);
+  }
+  return draw;
+}
+
+/// @brief The tones of the installed figures, which sound in place of the figuration they cover:
+///        read ahead of it, they make the top line as it sounds.
+std::vector<MaterialNote> carriedTones(const std::vector<SuspensionPattern>& figures) {
+  std::vector<MaterialNote> tones;
+  for (const SuspensionPattern& figure : figures) {
+    tones.push_back(materialNote(figure.preparation_tick,
+                                 figure.resolution_tick - figure.preparation_tick,
+                                 static_cast<int>(figure.suspension_pitch)));
+    tones.push_back(materialNote(figure.resolution_tick,
+                                 figure.release_tick - figure.resolution_tick,
+                                 static_cast<int>(figure.resolution_pitch)));
+  }
+  return tones;
+}
+
+/// @brief The top line's tone at `tick`: a carried tone where one sounds, else the figuration's.
+int soundingTopPitch(const std::vector<MaterialNote>& carried,
+                     const std::vector<MaterialNote>& figuration, Tick tick) {
+  const int pitch = soundingMaterialPitch(carried, tick);
+  return pitch >= 0 ? pitch : soundingMaterialPitch(figuration, tick);
+}
+
+/// @brief Whether an installed carrier passes the clauses a delayed resolution does, with the
+///        cantus as it moves inside the hold and the bass as the carrier pins it.
+bool readsAsSuspension(HarnessFixture& out, std::vector<MaterialNote>& pinned_bass,
+                       const SuspensionPattern& pattern) {
+  // The carrier replaces the top line; its way on after the resolution is planned apart.
+  const std::vector<TextureVoice> texture = {
+      {0, {}}, {1, {&out.material.cf_embellished}}, {2, {&pinned_bass}}};
+  HeldToneFigure figure;
+  figure.preparation_tick = pattern.preparation_tick;
+  figure.suspension_tick = pattern.suspension_tick;
+  figure.resolution_tick = pattern.resolution_tick;
+  figure.end_tick = pattern.resolution_tick + kTicksPerBeat;
+  figure.held_pitch = pattern.suspension_pitch;
+  figure.resolution_pitch = pattern.resolution_pitch;
+  return readHeldTone(out.harmony, texture, 0, figure, nullptr) == HeldToneReading::kSuspension;
+}
+
+/// @brief Whether `upper` sounds a perfect fourth, octaves aside, above `bass`; -1 is silence.
+bool standsFourthAbove(int bass, int upper) {
+  return bass >= 0 && upper > bass && (upper - bass) % interval::kOctave == interval::kPerfect4th;
+}
+
+/// @brief Whether `upper` stands a fourth above a bass that stays, and does not fall a step off it.
+bool leavesFourthStanding(int bass, int bass_next, int upper, int upper_next) {
+  const int fall = upper - upper_next;
+  return standsFourthAbove(bass, upper) && bass_next == bass && fall != 1 && fall != 2;
+}
+
+/// @brief The three finished lines around one arrival, with trial tones in place of written ones.
+struct ClosingWindow {
+  static constexpr std::size_t kVoices = 3;
+  std::array<std::vector<MaterialNote>, kVoices> lines;  ///< Figuration, cantus, bass; in order.
+
+  int at(std::size_t voice, Tick tick) const { return soundingMaterialPitch(lines[voice], tick); }
+
+  /// @brief Whether the tone struck at `tick` is reached and left by a step.
+  bool passes(std::size_t voice, Tick tick) const {
+    const std::vector<MaterialNote>& line = lines[voice];
+    for (std::size_t index = 1; index + 1 < line.size(); ++index) {
+      if (line[index].start_tick != tick)
+        continue;
+      const auto steps = [&](const MaterialNote& from, const MaterialNote& to) {
+        const int size = std::abs(static_cast<int>(to.pitch) - static_cast<int>(from.pitch));
+        return from.start_tick + from.duration == to.start_tick && size > 0 &&
+               size <= interval::kMajor2nd;
+      };
+      return steps(line[index - 1], line[index]) && steps(line[index], line[index + 1]);
+    }
+    return false;
+  }
+
+  bool struck(std::size_t voice, Tick tick) const {
+    return std::any_of(lines[voice].begin(), lines[voice].end(),
+                       [&](const MaterialNote& note) { return note.start_tick == tick; });
+  }
+
+  static constexpr std::size_t kRanksPerBeat = 4;
+
+  /// @brief The perfect-motion rank of every pair at every sixteenth of [from, to); then, for each
+  ///        beat of it and each upper line, whether a fourth stands unresolved over a staying bass
+  ///        and whether a dissonance is struck with the bass and neither tone passes.
+  std::vector<int> faults(Tick from, Tick to) const {
+    std::vector<int> ranks;
+    for (Tick tick = from; tick < to; tick += kSixteenth) {
+      for (std::size_t upper = 0; upper < kVoices; ++upper) {
+        for (std::size_t lower = upper + 1; lower < kVoices; ++lower) {
+          ranks.push_back(perfectMotionRank(at(upper, tick - kSixteenth), at(upper, tick),
+                                            at(lower, tick - kSixteenth), at(lower, tick)));
+        }
+      }
+    }
+    for (Tick tick = from; tick < to; tick += kTicksPerBeat) {
+      const int bass = at(2, tick);
+      const bool bass_free = struck(2, tick) && !passes(2, tick);
+      for (std::size_t upper = 0; upper < 2; ++upper) {
+        const int tone = at(upper, tick);
+        const bool stands = leavesFourthStanding(bass, at(2, tick + kTicksPerBeat), tone,
+                                                 at(upper, tick + kTicksPerBeat));
+        const bool clashes = bass_free && tone >= 0 && struck(upper, tick) &&
+                             !passes(upper, tick) &&
+                             !rule_helpers::isConsonantAboveBass(static_cast<std::uint8_t>(tone),
+                                                                 static_cast<std::uint8_t>(bass));
+        ranks.push_back(stands ? 1 : 0);
+        ranks.push_back(clashes ? 1 : 0);
+      }
+    }
+    return ranks;
+  }
+};
+
+constexpr int kClosingBars = 7;  // The bars from the end that the close is made ready in.
+
+/// @brief Where the last phrase end carries no figure, re-aim figuration and walking-bass tones of
+///        the bars leading to it at beats reached by a perfect-motion fault, leaving a fourth over
+///        a staying bass or striking a dissonance with it that neither tone passes through.
+///
+/// The tones free to move are those of the two motions the beat takes part in: the figuration's and
+/// the bass's tone before it, on it and after it. The cantus, the bass of a bar head and every tone
+/// of an installed figure stand. A trial makes the beat clean, leaves every other fault round it
+/// as it was or gone, and widens no leap into or out of a moved tone; of those the one moving the
+/// fewest tones is taken, then the one moving them least. The last two bars belong to the cadence.
+/// @return Whether the figuration strikes no dissonance with the bass on the beat before the last
+///         phrase end, or that end carries its figure.
+bool clearClosingArrivals(HarnessFixture& out, int bars) {
+  constexpr int kV0Floor = 60;
+  std::vector<MaterialNote>& top = out.material.figuration_sections.front().notes;
+  std::vector<MaterialNote>& bass = out.material.trio_voices.front().notes;
+  const std::vector<SuspensionPattern>& figures = out.material.suspension_patterns;
+  if (std::any_of(figures.begin(), figures.end(), [&](const SuspensionPattern& figure) {
+        return figure.suspension_tick == barTick(bars - 2);
+      }))
+    return true;
+  int top_highest = 0;
+  for (const MaterialNote& note : top)
+    top_highest = std::max(top_highest, static_cast<int>(note.pitch));
+  // The figure sounds in place of the figuration up to its resumption. It pins the bass up to the
+  // beat after its resolution, and as long as the resolution is held.
+  const auto in_figure = [&](Tick tick, bool upper) {
+    return std::any_of(figures.begin(), figures.end(), [&](const SuspensionPattern& figure) {
+      return figure.preparation_tick <= tick &&
+             tick < (upper ? figure.resume_tick
+                           : std::max(figure.resolution_tick + kTicksPerBeat, figure.release_tick));
+    });
+  };
+
+  // The lines as they stood, which every leap is measured against.
+  const std::vector<MaterialNote> written_top = top;
+  const std::vector<MaterialNote> written_bass = bass;
+
+  const auto settle = [&](Tick beat, bool with_dissonance) {
+    const auto near = [&](const MaterialNote& note) {
+      return note.start_tick < beat + 2 * kTicksPerBar &&
+             beat < note.start_tick + note.duration + 2 * kTicksPerBar;
+    };
+    ClosingWindow window;
+    std::array<std::vector<MaterialNote*>, ClosingWindow::kVoices> sources;
+    const auto read = [&](std::size_t voice, std::vector<MaterialNote>& notes) {
+      for (MaterialNote& note : notes) {
+        if (near(note) && (voice != 0 || !in_figure(note.start_tick, true))) {
+          window.lines[voice].push_back(note);
+          sources[voice].push_back(&note);
+        }
+      }
+    };
+    read(0, top);
+    for (const MaterialNote& tone : carriedTones(figures)) {
+      if (!near(tone))
+        continue;
+      std::vector<MaterialNote>& line = window.lines[0];
+      const auto place = std::find_if(line.begin(), line.end(), [&](const MaterialNote& note) {
+        return note.start_tick > tone.start_tick;
+      });
+      sources[0].insert(sources[0].begin() + (place - line.begin()), nullptr);
+      line.insert(place, tone);
+    }
+    read(1, out.material.cf_embellished);
+    read(2, bass);
+
+    struct Free {
+      std::size_t voice;
+      std::size_t index;
+      int written;
+      std::vector<int> trials;  ///< Tones of the local scale the note may take instead.
+    };
+    std::vector<Free> free;
+    Tick from = beat;
+    Tick to = beat + kTicksPerBeat;
+    for (const std::size_t voice : {std::size_t{0}, std::size_t{2}}) {
+      const std::vector<MaterialNote>& line = window.lines[voice];
+      for (std::size_t index = 0; index < line.size(); ++index) {
+        const Tick start = line[index].start_tick;
+        const Tick end = start + line[index].duration;
+        const bool in_motion = (start < beat && end > beat - kSixteenth) ||
+                               (start <= beat && end > beat) ||
+                               (index > 0 && start > beat && line[index - 1].start_tick <= beat);
+        const bool fixed = !in_motion || sources[voice][index] == nullptr || start < barTick(1) ||
+                           start >= barTick(bars - 2) ||
+                           (voice == 2 && (start % kTicksPerBar == 0 || in_figure(start, false)));
+        if (fixed)
+          continue;
+        const int written = static_cast<int>(line[index].pitch);
+        Free tone{voice, index, written, {}};
+        const rule_helpers::KeyContext key = rule_helpers::keyAt(out.harmony, start);
+        const Mode key_mode = key.is_minor ? Mode::Minor : Mode::Major;
+        const detail::PcMask chord = rule_helpers::chordPcsAt(out.harmony, start);
+        const int low = voice == 2 ? kBassBandLo : kV0Floor;
+        const int high = voice == 2 ? kBassBandHi : top_highest;
+        for (int pitch = low; pitch <= high; ++pitch) {
+          const bool in_chord = ((chord >> (pitch % interval::kOctave)) & 1u) != 0u;
+          const int cantus = window.at(1, start);
+          const bool with_cantus =
+              voice == 2 ? pitch < cantus &&
+                               rule_helpers::isConsonantAboveBass(static_cast<std::uint8_t>(cantus),
+                                                                  static_cast<std::uint8_t>(pitch))
+                         : pitch > cantus && isConsonantPair(pitch, cantus);
+          if (pitch != written && with_cantus &&
+              detail::inSpelledScale(pitch, key.tonic_pc, key_mode, chord) &&
+              (in_chord || start % kTicksPerBar != 0))
+            tone.trials.push_back(pitch);
+        }
+        free.push_back(std::move(tone));
+        from = std::min(from, start);
+        to = std::max(to, end);
+      }
+    }
+    // Every motion of those tones, and every beat one of them can leave a fourth on.
+    from = from / kTicksPerBeat * kTicksPerBeat - kTicksPerBeat;
+    to = (to + kTicksPerBeat - 1) / kTicksPerBeat * kTicksPerBeat + kTicksPerBeat;
+    const std::vector<int> standing = window.faults(from, to);
+    const std::size_t pairs = ClosingWindow::kVoices;
+    const std::size_t motions = static_cast<std::size_t>((to - from) / kSixteenth) * pairs;
+    const std::size_t site = static_cast<std::size_t>((beat - from) / kSixteenth) * pairs;
+    const std::size_t beat_site =
+        motions +
+        static_cast<std::size_t>((beat - from) / kTicksPerBeat) * ClosingWindow::kRanksPerBeat;
+    const auto clean = [&](const std::vector<int>& ranks) {
+      const auto settled = [&](std::size_t first, std::size_t count) {
+        return std::all_of(ranks.begin() + static_cast<std::ptrdiff_t>(first),
+                           ranks.begin() + static_cast<std::ptrdiff_t>(first + count),
+                           [](int rank) { return rank == 0; });
+      };
+      // Per upper line a standing fourth, then a struck dissonance.
+      const bool resolved = ranks[beat_site] == 0 && ranks[beat_site + 2] == 0;
+      const bool consonant = ranks[beat_site + 1] == 0 && ranks[beat_site + 3] == 0;
+      return settled(site, pairs) && resolved && (consonant || !with_dissonance);
+    };
+    if (clean(standing))
+      return true;
+
+    // A trial tone is carried by the cantus and the bass at every beat it sounds on.
+    const auto sits = [&](const Free& tone) {
+      const std::vector<MaterialNote>& line = window.lines[tone.voice];
+      const MaterialNote& note = line[tone.index];
+      const int pitch = static_cast<int>(note.pitch);
+      const int cantus = window.at(1, note.start_tick);
+      const int low = window.at(2, note.start_tick);
+      if (tone.voice == 2)
+        return bassCarriesUnder(pitch, {window.at(0, note.start_tick), cantus});
+      const auto carried = [&](Tick tick) {
+        const int below = window.at(2, tick);
+        return isConsonantPair(pitch, window.at(1, tick)) &&
+               rule_helpers::isConsonantAboveBass(static_cast<std::uint8_t>(pitch),
+                                                  static_cast<std::uint8_t>(below));
+      };
+      if (pitch <= std::max(cantus, low) || !carried(note.start_tick))
+        return false;
+      for (Tick tick = note.start_tick + kTicksPerBeat; tick < note.start_tick + note.duration;
+           tick += kTicksPerBeat) {
+        if (!carried(tick))
+          return false;
+      }
+      return true;
+    };
+    // No step into or out of a moved tone is a forbidden one or wider than it was written; a second
+    // is no leap.
+    const auto sings = [&](const std::vector<Free>& moved) {
+      const auto written = [&](std::size_t voice, std::size_t index) {
+        const MaterialNote* source = sources[voice][index];
+        if (source == nullptr)
+          return static_cast<int>(window.lines[voice][index].pitch);
+        return static_cast<int>(
+            voice == 0 ? written_top[static_cast<std::size_t>(source - top.data())].pitch
+                       : written_bass[static_cast<std::size_t>(source - bass.data())].pitch);
+      };
+      for (const Free& tone : moved) {
+        const std::vector<MaterialNote>& line = window.lines[tone.voice];
+        for (std::size_t next = std::max<std::size_t>(tone.index, 1);
+             next <= tone.index + 1 && next < line.size(); ++next) {
+          const MaterialNote& before = line[next - 1];
+          const MaterialNote& after = line[next];
+          const int size = std::abs(static_cast<int>(after.pitch) - static_cast<int>(before.pitch));
+          const int size_written =
+              std::abs(written(tone.voice, next) - written(tone.voice, next - 1));
+          if (rule_helpers::isForbiddenMelodicLeap(before.pitch, after.pitch, out.harmony,
+                                                   before.start_tick, after.start_tick) ||
+              size > std::max(size_written, static_cast<int>(interval::kMajor2nd)))
+            return false;
+        }
+      }
+      return true;
+    };
+    const auto distance = [&](const std::vector<Free>& moved) {
+      int total = 0;
+      for (const Free& tone : moved)
+        total +=
+            std::abs(static_cast<int>(window.lines[tone.voice][tone.index].pitch) - tone.written);
+      return total;
+    };
+
+    std::vector<Free> moved;
+    std::vector<Free> best;
+    int best_cost = -1;
+    const auto search = [&](const auto& self, std::size_t next, std::size_t wanted) -> void {
+      if (moved.size() == wanted) {
+        const int cost = distance(moved);
+        if ((best_cost >= 0 && cost >= best_cost) || !sings(moved) ||
+            !std::all_of(moved.begin(), moved.end(), sits))
+          return;
+        const std::vector<int> ranks = window.faults(from, to);
+        for (std::size_t index = 0; index < ranks.size(); ++index) {
+          if (ranks[index] != 0 && ranks[index] != standing[index])
+            return;
+        }
+        if (!clean(ranks))
+          return;
+        best_cost = cost;
+        best = moved;
+        for (Free& tone : best)
+          tone.written = static_cast<int>(window.lines[tone.voice][tone.index].pitch);
+        return;
+      }
+      for (std::size_t index = next; index < free.size(); ++index) {
+        const Free& tone = free[index];
+        moved.push_back(tone);
+        for (const int pitch : tone.trials) {
+          window.lines[tone.voice][tone.index].pitch = static_cast<std::uint8_t>(pitch);
+          self(self, index + 1, wanted);
+        }
+        window.lines[tone.voice][tone.index].pitch = static_cast<std::uint8_t>(tone.written);
+        moved.pop_back();
+      }
+    };
+    for (std::size_t wanted = 1; wanted <= free.size() && best.empty(); ++wanted)
+      search(search, 0, wanted);
+    for (const Free& tone : best)
+      sources[tone.voice][tone.index]->pitch = static_cast<std::uint8_t>(tone.written);
+    return !best.empty() || standing[beat_site + 1] == 0;
+  };
+
+  // From the beat before the one that would prepare a figure in the first of these bars.
+  const Tick first = barTick(std::max(2, bars - kClosingBars)) - 2 * kTicksPerBeat;
+  // The motions and the standing fourths first: a struck dissonance yields its tones to them.
+  bool last_beat_consonant = true;
+  for (const bool with_dissonance : {false, true}) {
+    for (Tick beat = first; beat < barTick(bars - 2); beat += kTicksPerBeat)
+      last_beat_consonant = settle(beat, with_dissonance);
+  }
+  return last_beat_consonant;
+}
+
+/// @brief Hold steps of the figuration and the walking bass over strong beats as declared
+///        suspensions.
+///
+/// Runs on the finished texture, one hold per beat. The cantus never moves, the bass is held
+/// over the half bar only, and the first and last bars offer no site. A bar approaching a
+/// phrase end offers none either, so the cadence draw alone decides which ends carry one.
+void declareChoraleDelays(HarnessFixture& out, int bars, std::uint32_t seed) {
+  std::vector<SuspensionPattern>& declared = out.material.suspension_patterns;
+  std::vector<MaterialNote> carried = carriedTones(declared);
+  const std::vector<TextureVoice> texture = {
+      {0, {&carried, &out.material.figuration_sections.front().notes}},
+      {1, {&out.material.cf_embellished}},
+      {2, {&out.material.trio_voices.front().notes}}};
+  constexpr std::size_t kFigurationLine = 0;
+  constexpr std::size_t kBassLine = 2;
+  const std::vector<MaterialNote>& top_line = out.material.figuration_sections.front().notes;
+  for (int bar = 1; bar + 1 < bars; ++bar) {
+    if (approachesPhraseEnd(bar, bars))
+      continue;
+    for (const Tick offset : {Tick{0}, static_cast<Tick>(kHalf)}) {
+      const Tick beat = barTick(bar) + offset;
+      std::vector<DelayedResolutionSite> members;
+      for (const std::size_t held : {kFigurationLine, kBassLine}) {
+        DelayedResolutionSite site;
+        if ((held == kBassLine && offset == 0) ||
+            !admitDelayedResolution(out.voice_plan, out.harmony, texture, held, beat, &site) ||
+            overlapsDeclaredSuspension(declared, site.pattern))
+          continue;
+        // A bass held under a fourth would leave it standing.
+        const int held_tone = static_cast<int>(site.pattern.suspension_pitch);
+        if (held == kBassLine &&
+            (standsFourthAbove(held_tone,
+                               soundingMaterialPitch(out.material.cf_embellished, beat)) ||
+             standsFourthAbove(held_tone, soundingTopPitch(carried, top_line, beat))))
+          continue;
+        members.push_back(site);
+      }
+      if (members.empty())
+        continue;
+      const auto count = static_cast<std::uint32_t>(members.size());
+      const std::uint32_t taken =
+          (rng::seedChoice(seed, rng::SeedDecision::kChoraleDelayedResolution, count) +
+           static_cast<std::uint32_t>(bar)) %
+          count;
+      holdOverStrongBeat(members[taken]);
+      declared.push_back(members[taken].pattern);
+    }
   }
 }
 
@@ -1404,11 +1865,11 @@ HarnessFixture buildChoralePreludeForm(const ResolvedRequest& req) {
   bass_span.subdivision = Subdivision::Quarter;
   out.voice_plan.spans.push_back(bass_span);
 
-  // Cadential suspension in the ornamenting top voice. Search the closing
-  // cadence region from the penultimate bar backward; the preceding final beat
-  // prepares the held pitch, which resolves on beat two.
-  // The cantus remains immutable while its actual pitches constrain the
-  // inserted top line above V1 and keep every non-bass vertical pair consonant.
+  // Cadential suspensions in the ornamenting top voice, each in the bar before a drawn phrase
+  // end. The preceding final beat prepares the held pitch, which resolves on beat two. The
+  // cantus remains immutable while its actual pitches constrain the inserted top line above V1
+  // and keep every non-bass vertical pair consonant.
+  const CadenceDraw cadences = drawCadences(bars, req.seed);
   {
     auto& bass = out.material.trio_voices.front().notes;
     const auto& cantus = out.material.cf_embellished;
@@ -1418,179 +1879,239 @@ HarnessFixture buildChoralePreludeForm(const ResolvedRequest& req) {
       return lhs.pitch < rhs.pitch;
     };
     const int top_highest = std::max_element(top.begin(), top.end(), lower)->pitch;
-    const int bass_lowest = std::min_element(bass.begin(), bass.end(), lower)->pitch;
-    bool installed = false;
-    // A design whose arrivals form no perfect interval by parallel or contrary
-    // motion is taken at any bar of the region before the contrary repeat is
-    // conceded at one; the true parallel is never conceded.
-    for (int rung = 0; rung < 2 && !installed; ++rung) {
-      // A rest after the resolution is taken only where no bar of the region avoids it,
-      // and one re-entered by a battuta only where none has a clean one.
-      constexpr int kRegionBars = 6;
-      for (int slot = 0; slot < 3 * kRegionBars; ++slot) {
-        const RestOffer rest = static_cast<RestOffer>(slot / kRegionBars);
-        const int bar_offset = 2 + slot % kRegionBars;
-        if (installed)
-          break;
-        if (bars <= bar_offset)
-          continue;
-        const Tick suspension_tick = barTick(bars - bar_offset);
-        const Tick preparation_tick = suspension_tick - kTicksPerBeat;
-        const Tick resolution_tick = suspension_tick + kTicksPerBeat;
-        const BarChord& resolution_chord = bar_chords[static_cast<std::size_t>(bars - bar_offset)];
-        const detail::ChordSpec resolution_spec = spellingOf(resolution_chord);
-        const detail::ChordSpec preparation_spec =
-            spellingOf(bar_chords[static_cast<std::size_t>(bars - bar_offset - 1)]);
-        const int original_bass_prep = soundingMaterialPitch(bass, preparation_tick);
-        const int held_bass = soundingMaterialPitch(bass, suspension_tick);
-        const int cantus_prep = soundingMaterialPitch(cantus, preparation_tick);
-        const int cantus_sus = soundingMaterialPitch(cantus, suspension_tick);
-        const int cantus_res = soundingMaterialPitch(cantus, resolution_tick);
-        const int top_prep = soundingMaterialPitch(top, preparation_tick);
-        const int top_sus = soundingMaterialPitch(top, suspension_tick);
-        const int top_res = soundingMaterialPitch(top, resolution_tick);
-        const int band_hi = std::min(static_cast<int>(organ_range::kManualHigh),
-                                     std::max({top_prep, top_sus, top_res}) + 5);
-        // The tone the three lines were last read against, one sixteenth before
-        // each arrival -- the grain a union-onset reading pairs the voices at.
-        const int bass_before = soundingMaterialPitch(bass, preparation_tick - kSixteenth);
-        const int cantus_before = soundingMaterialPitch(cantus, preparation_tick - kSixteenth);
-        const int top_before = soundingMaterialPitch(top, preparation_tick - kSixteenth);
-        // The cantus may move again inside the preparation beat; the union-onset
-        // reading pairs that tone, not the beat's, with the bass arriving under
-        // the suspension -- and the bass there is the displaced preparation if its
-        // note still sounds.
-        const int cantus_late = soundingMaterialPitch(cantus, suspension_tick - kSixteenth);
-        const auto bass_late = [&](int displaced) {
-          for (const MaterialNote& note : bass) {
-            if (note.start_tick <= preparation_tick &&
-                preparation_tick < note.start_tick + note.duration &&
-                suspension_tick - kSixteenth < note.start_tick + note.duration)
-              return displaced;
-          }
-          return soundingMaterialPitch(bass, suspension_tick - kSixteenth);
-        };
-        // The figure also pins the bass under its resolution, which changes what
-        // the bass LEAVES that beat with. The top line's own way on is planned
-        // with the figure, so the pair read here is the cantus over the bass -- and it
-        // does not depend on which preparation tone is picked below, so a bar
-        // whose exit cannot be answered is abandoned for the next candidate bar
-        // rather than searched.
-        const Tick departure_tick = resolution_tick + kTicksPerBeat;
-        if (formsStrictPerfectParallel(held_bass, soundingMaterialPitch(bass, departure_tick),
-                                       soundingMaterialPitch(cantus, departure_tick - kSixteenth),
-                                       soundingMaterialPitch(cantus, departure_tick)))
-          continue;
-        struct Design {
-          SuspensionPattern pattern;
-          std::vector<MaterialNote> bass;
-          bool clean;
-        };
-        // The first design of the bar is taken, unless a line arrives in it by a perfect-motion
-        // fault and a later one of the same bar arrives without over a singable bass, inside the
-        // span the piece already has.
-        std::optional<Design> chosen;
-        const auto singable_bass = [&](int bass_prep) {
-          const auto step = [&](int from, int to, Tick onset) {
-            return from < 0 || (std::abs(to - from) <= interval::kOctave &&
-                                !rule_helpers::isForbiddenMelodicLeap(
-                                    static_cast<std::uint8_t>(from), static_cast<std::uint8_t>(to),
-                                    out.harmony, onset, onset));
-          };
-          return step(bass_before, bass_prep, preparation_tick) &&
-                 step(bass_prep, held_bass, suspension_tick);
-        };
-        const auto settled = [&]() { return chosen && chosen->clean; };
-        for (int distance = 0; distance <= 7 && !settled(); ++distance) {
-          for (int direction : {1, -1}) {
-            if (distance == 0 && direction < 0)
-              continue;
-            const int bass_prep = original_bass_prep + direction * distance;
-            if (bass_prep < 30 || bass_prep >= cantus_prep ||
-                !detail::inScale(bass_prep, mode, &preparation_spec) ||
-                !isConsonantPair(cantus_prep, bass_prep) || (chosen && !singable_bass(bass_prep)))
-              continue;
-            for (SuspensionType type :
-                 {SuspensionType::Sus7_6, SuspensionType::Sus4_3, SuspensionType::Sus9_8}) {
-              SuspensionPattern suspension;
-              if (!designUpperSuspension(
-                      type, preparation_tick, suspension_tick, resolution_tick,
-                      /*voice=*/0, static_cast<std::uint8_t>(bass_prep),
-                      static_cast<std::uint8_t>(held_bass), static_cast<std::uint8_t>(held_bass),
-                      static_cast<std::uint8_t>(cantus_prep), static_cast<std::uint8_t>(cantus_sus),
-                      static_cast<std::uint8_t>(cantus_res),
-                      /*band_lo=*/
-                      std::max({bass_prep, held_bass, cantus_prep, cantus_sus, cantus_res}) + 1,
-                      band_hi, mode, &suspension, &resolution_spec, &preparation_spec))
-                continue;
-              // Displacing the bass and installing the carrier are one choice: the
-              // carrier overwrites the top line across the whole figure, so what
-              // ships here is the designed suspension over the displaced bass, not
-              // the figuration either of them was read against. This is the last
-              // point at which the form touches any voice, so every arrival the
-              // figure creates is read against every other line sounding into it,
-              // once, before either end is committed: for a true parallel, and on
-              // the first rung for the contrary repeat of a perfect interval too.
-              const int prep_pitch = static_cast<int>(suspension.preparation_pitch);
-              const int sus_pitch = static_cast<int>(suspension.suspension_pitch);
-              const int res_pitch = static_cast<int>(suspension.resolution_pitch);
-              if (chosen && (bass_prep < bass_lowest || sus_pitch > top_highest))
-                continue;
-              const auto faulty = [&](int line_prev, int line_curr, int other_prev,
-                                      int other_curr) {
-                return formsStrictPerfectParallel(line_prev, line_curr, other_prev, other_curr) ||
-                       (rung == 0 &&
-                        formsAntiParallelPerfect(line_prev, line_curr, other_prev, other_curr));
-              };
-              if (faulty(top_before, prep_pitch, cantus_before, cantus_prep) ||
-                  faulty(top_before, prep_pitch, bass_before, bass_prep) ||
-                  faulty(cantus_before, cantus_prep, bass_before, bass_prep) ||
-                  faulty(cantus_prep, cantus_sus, bass_prep, held_bass) ||
-                  faulty(cantus_late, cantus_sus, bass_late(bass_prep), held_bass) ||
-                  faulty(sus_pitch, res_pitch, cantus_sus, cantus_res))
-                continue;
-              std::vector<MaterialNote> pinned_bass = bass;
-              for (MaterialNote& note : pinned_bass) {
-                if (note.start_tick <= preparation_tick &&
-                    preparation_tick < note.start_tick + note.duration)
-                  note.pitch = static_cast<std::uint8_t>(bass_prep);
-                if (note.start_tick == resolution_tick)
-                  note.pitch = static_cast<std::uint8_t>(held_bass);
-              }
-              const std::vector<TextureVoice> texture = {
-                  {0, {&out.material.figuration_sections.front().notes}},
-                  {1, {&out.material.cf_embellished}},
-                  {2, {&pinned_bass}}};
-              if (!planResumption(out.harmony, texture, 0, rest, &suspension))
-                continue;
-              const auto clean_motion = [](int line_prev, int line_curr, int other_prev,
-                                           int other_curr) {
-                return perfectMotionRank(line_prev, line_curr, other_prev, other_curr) ==
-                       kMotionRankClean;
-              };
-              const bool clean =
-                  clean_motion(top_before, prep_pitch, cantus_before, cantus_prep) &&
-                  clean_motion(top_before, prep_pitch, bass_before, bass_prep) &&
-                  clean_motion(cantus_before, cantus_prep, bass_before, bass_prep) &&
-                  clean_motion(cantus_prep, cantus_sus, bass_prep, held_bass) &&
-                  clean_motion(cantus_late, cantus_sus, bass_late(bass_prep), held_bass) &&
-                  clean_motion(sus_pitch, res_pitch, cantus_sus, cantus_res);
-              if (!chosen || clean)
-                chosen = Design{suspension, std::move(pinned_bass), clean};
-              if (clean)
-                break;
-            }
-            if (settled())
-              break;
-          }
+    // No figure arrives by a perfect-motion fault or takes the bass below its lowest tone
+    // elsewhere: a bar without such a figure keeps its figuration. Refusing rough lines too
+    // rules out a bass leap the walk did not have, a tone above the top line's own, and a figure
+    // that does not read as a delayed resolution would.
+    enum class Refusals { kFaults, kFaultsAndRoughLines };
+    const auto install_at_bar = [&](int suspension_bar, Refusals refusals, RestOffer rest) {
+      // A figure next to this bar sounds in place of the figuration it covers.
+      std::vector<MaterialNote> carried = carriedTones(out.material.suspension_patterns);
+      const auto top_at = [&](Tick tick) { return soundingTopPitch(carried, top, tick); };
+      const Tick suspension_tick = barTick(suspension_bar);
+      const Tick preparation_tick = suspension_tick - kTicksPerBeat;
+      const Tick resolution_tick = suspension_tick + kTicksPerBeat;
+      const BarChord& resolution_chord = bar_chords[static_cast<std::size_t>(suspension_bar)];
+      const detail::ChordSpec resolution_spec = spellingOf(resolution_chord);
+      const detail::ChordSpec preparation_spec =
+          spellingOf(bar_chords[static_cast<std::size_t>(suspension_bar - 1)]);
+      const int original_bass_prep = soundingMaterialPitch(bass, preparation_tick);
+      const int held_bass = soundingMaterialPitch(bass, suspension_tick);
+      const int cantus_prep = soundingMaterialPitch(cantus, preparation_tick);
+      const int cantus_sus = soundingMaterialPitch(cantus, suspension_tick);
+      const int cantus_res = soundingMaterialPitch(cantus, resolution_tick);
+      const int top_prep = top_at(preparation_tick);
+      const int top_sus = top_at(suspension_tick);
+      const int top_res = top_at(resolution_tick);
+      const int band_hi = std::min(static_cast<int>(organ_range::kManualHigh),
+                                   std::max({top_prep, top_sus, top_res}) + 5);
+      // The tone the three lines were last read against, one sixteenth before
+      // each arrival -- the grain a union-onset reading pairs the voices at.
+      const int bass_before = soundingMaterialPitch(bass, preparation_tick - kSixteenth);
+      const int cantus_before = soundingMaterialPitch(cantus, preparation_tick - kSixteenth);
+      const int top_before = top_at(preparation_tick - kSixteenth);
+      // The cantus may move again inside the preparation beat; the union-onset
+      // reading pairs that tone, not the beat's, with the bass arriving under
+      // the suspension -- and the bass there is the displaced preparation if its
+      // note still sounds.
+      const int cantus_late = soundingMaterialPitch(cantus, suspension_tick - kSixteenth);
+      const auto bass_late = [&](int displaced) {
+        for (const MaterialNote& note : bass) {
+          if (note.start_tick <= preparation_tick &&
+              preparation_tick < note.start_tick + note.duration &&
+              suspension_tick - kSixteenth < note.start_tick + note.duration)
+            return displaced;
         }
-        if (chosen && installSuspensionCarrier(out.material, out.voice_plan, chosen->pattern)) {
-          bass = std::move(chosen->bass);
-          installed = true;
+        return soundingMaterialPitch(bass, suspension_tick - kSixteenth);
+      };
+      // The figure also pins the bass under its resolution, which changes what
+      // the bass LEAVES that beat with. The top line's own way on is planned
+      // with the figure, so the pair read here is the cantus over the bass -- and it
+      // does not depend on which preparation tone is picked below, so a bar
+      // whose exit cannot be answered is abandoned for the next candidate bar
+      // rather than searched.
+      const Tick departure_tick = resolution_tick + kTicksPerBeat;
+      const int departure_rank =
+          perfectMotionRank(held_bass, soundingMaterialPitch(bass, departure_tick),
+                            soundingMaterialPitch(cantus, departure_tick - kSixteenth),
+                            soundingMaterialPitch(cantus, departure_tick));
+      if (departure_rank != kMotionRankClean)
+        return false;
+      // A fourth standing over the bass before the figure is resolved by the bass moving on, so a
+      // displaced preparation may not keep that tone.
+      const bool fourth_before = standsFourthAbove(bass_before, cantus_before) ||
+                                 standsFourthAbove(bass_before, top_before);
+      const auto roughensBassStep = [&](int from_before, int to_before, int from, int to,
+                                        Tick onset) {
+        const int leap = std::abs(to - from);
+        return (leap > 2 && leap > std::abs(to_before - from_before)) ||
+               isAugmentedStep(from, to, out.harmony, onset);
+      };
+      struct Design {
+        SuspensionPattern pattern;
+        std::vector<MaterialNote> bass;
+      };
+      int bass_lowest = std::numeric_limits<int>::max();
+      for (const MaterialNote& note : bass) {
+        if (note.start_tick + note.duration <= preparation_tick ||
+            note.start_tick >= resolution_tick)
+          bass_lowest = std::min(bass_lowest, static_cast<int>(note.pitch));
+      }
+      // The first design every line of which arrives without a perfect-motion fault is taken. One
+      // that follows a design refused for a hidden interval or a battuta must also have a singable
+      // bass and stay inside the span the piece already has.
+      std::optional<Design> chosen;
+      bool refused_earlier = false;
+      const auto singable_bass = [&](int bass_prep) {
+        const auto step = [&](int from, int to, Tick onset) {
+          return from < 0 || (std::abs(to - from) <= interval::kOctave &&
+                              !rule_helpers::isForbiddenMelodicLeap(static_cast<std::uint8_t>(from),
+                                                                    static_cast<std::uint8_t>(to),
+                                                                    out.harmony, onset, onset));
+        };
+        return step(bass_before, bass_prep, preparation_tick) &&
+               step(bass_prep, held_bass, suspension_tick);
+      };
+      for (int distance = 0; distance <= 7 && !chosen; ++distance) {
+        for (int direction : {1, -1}) {
+          if (distance == 0 && direction < 0)
+            continue;
+          const int bass_prep = original_bass_prep + direction * distance;
+          if (bass_prep < bass_lowest || bass_prep >= cantus_prep ||
+              !detail::inScale(bass_prep, mode, &preparation_spec) ||
+              !rule_helpers::isConsonantAboveBass(static_cast<std::uint8_t>(cantus_prep),
+                                                  static_cast<std::uint8_t>(bass_prep)) ||
+              (refused_earlier && !singable_bass(bass_prep)) ||
+              (fourth_before && bass_prep == bass_before && bass_prep != original_bass_prep))
+            continue;
+          if (refusals == Refusals::kFaultsAndRoughLines &&
+              (roughensBassStep(bass_before, original_bass_prep, bass_before, bass_prep,
+                                preparation_tick) ||
+               roughensBassStep(original_bass_prep, held_bass, bass_prep, held_bass,
+                                suspension_tick)))
+            continue;
+          for (SuspensionType type :
+               {SuspensionType::Sus7_6, SuspensionType::Sus4_3, SuspensionType::Sus9_8}) {
+            SuspensionPattern suspension;
+            if (!designUpperSuspension(
+                    type, preparation_tick, suspension_tick, resolution_tick,
+                    /*voice=*/0, static_cast<std::uint8_t>(bass_prep),
+                    static_cast<std::uint8_t>(held_bass), static_cast<std::uint8_t>(held_bass),
+                    static_cast<std::uint8_t>(cantus_prep), static_cast<std::uint8_t>(cantus_sus),
+                    static_cast<std::uint8_t>(cantus_res),
+                    /*band_lo=*/
+                    std::max({bass_prep, held_bass, cantus_prep, cantus_sus, cantus_res}) + 1,
+                    band_hi, mode, &suspension, &resolution_spec, &preparation_spec))
+              continue;
+            if (overlapsDeclaredSuspension(out.material.suspension_patterns, suspension))
+              continue;
+            // Displacing the bass and installing the carrier are one choice: the
+            // carrier overwrites the top line across the whole figure, so what
+            // ships here is the designed suspension over the displaced bass, not
+            // the figuration either of them was read against. Nothing later moves a
+            // tone of the figure or the bass under it, so every arrival it creates is
+            // read against every other line sounding into it, once, before either end
+            // is committed.
+            const int prep_pitch = static_cast<int>(suspension.preparation_pitch);
+            const int sus_pitch = static_cast<int>(suspension.suspension_pitch);
+            const int res_pitch = static_cast<int>(suspension.resolution_pitch);
+            if ((refused_earlier || refusals == Refusals::kFaultsAndRoughLines) &&
+                sus_pitch > top_highest)
+              continue;
+            // Bach reaches a preparation by a tritone once in some six hundred suspensions.
+            if (top_before >= 0 &&
+                std::abs(prep_pitch - top_before) % interval::kOctave == interval::kTritone)
+              continue;
+            const int worst_arrival = std::max(
+                {perfectMotionRank(top_before, prep_pitch, cantus_before, cantus_prep),
+                 perfectMotionRank(top_before, prep_pitch, bass_before, bass_prep),
+                 perfectMotionRank(cantus_before, cantus_prep, bass_before, bass_prep),
+                 perfectMotionRank(cantus_prep, cantus_sus, bass_prep, held_bass),
+                 perfectMotionRank(cantus_late, cantus_sus, bass_late(bass_prep), held_bass),
+                 perfectMotionRank(sus_pitch, res_pitch, cantus_sus, cantus_res)});
+            if (worst_arrival >= kMotionRankAntiParallel ||
+                (refusals == Refusals::kFaultsAndRoughLines && worst_arrival != kMotionRankClean))
+              continue;
+            std::vector<MaterialNote> pinned_bass = bass;
+            for (MaterialNote& note : pinned_bass) {
+              if (note.start_tick <= preparation_tick &&
+                  preparation_tick < note.start_tick + note.duration)
+                note.pitch = static_cast<std::uint8_t>(bass_prep);
+              if (note.start_tick == resolution_tick)
+                note.pitch = static_cast<std::uint8_t>(held_bass);
+            }
+            if (refusals == Refusals::kFaultsAndRoughLines &&
+                !readsAsSuspension(out, pinned_bass, suspension))
+              continue;
+            const std::vector<TextureVoice> texture = {
+                {0, {&carried, &out.material.figuration_sections.front().notes}},
+                {1, {&out.material.cf_embellished}},
+                {2, {&pinned_bass}}};
+            if (!planResumption(out.harmony, texture, 0, rest, &suspension))
+              continue;
+            if (worst_arrival != kMotionRankClean) {
+              refused_earlier = true;
+              continue;
+            }
+            chosen = Design{suspension, std::move(pinned_bass)};
+            break;
+          }
+          if (chosen)
+            break;
         }
       }
+      if (!chosen || !installSuspensionCarrier(out.material, out.voice_plan, chosen->pattern))
+        return false;
+      bass = std::move(chosen->bass);
+      return true;
+    };
+    // Only the close, which has no other end to go to, may rest after its resolution.
+    const auto install_at_close = [&]() {
+      for (const RestOffer rest : {RestOffer::kNone, RestOffer::kClean, RestOffer::kBattuta}) {
+        if (install_at_bar(bars - 2, Refusals::kFaults, rest))
+          return true;
+      }
+      return false;
+    };
+    bool close_carried = cadences.final_end && bars > 2 && install_at_close();
+    int remaining = cadences.inner_count;
+    for (const int bar : cadences.inner_bars) {
+      if (remaining == 0)
+        break;
+      if (install_at_bar(bar, Refusals::kFaultsAndRoughLines, RestOffer::kNone))
+        --remaining;
+    }
+    // Where the figuration still strikes a dissonance on the beat before a last end the draw passed
+    // over, that end takes its figure after all, over the lines as they were written.
+    std::vector<MaterialNote>& figuration = out.material.figuration_sections.front().notes;
+    std::vector<MaterialNote> written_top = figuration;
+    std::vector<MaterialNote> written_bass = bass;
+    if (!clearClosingArrivals(out, bars) && !close_carried && bars > 2) {
+      figuration.swap(written_top);
+      bass.swap(written_bass);
+      close_carried = install_at_close();
+      if (!close_carried) {
+        figuration.swap(written_top);
+        bass.swap(written_bass);
+      }
+    }
+    // A fourth still standing over the bass into another bar of the close is covered by a figure
+    // on that bar.
+    for (int bar = std::max(2, bars - kClosingBars); !close_carried && bar < bars - 2; ++bar) {
+      const Tick beat = barTick(bar) - kTicksPerBeat;
+      const std::vector<MaterialNote> carried = carriedTones(out.material.suspension_patterns);
+      const auto stands = [&](int upper, int upper_next) {
+        return leavesFourthStanding(soundingMaterialPitch(bass, beat),
+                                    soundingMaterialPitch(bass, barTick(bar)), upper, upper_next);
+      };
+      if (stands(soundingMaterialPitch(cantus, beat),
+                 soundingMaterialPitch(cantus, barTick(bar))) ||
+          stands(soundingTopPitch(carried, figuration, beat),
+                 soundingTopPitch(carried, figuration, barTick(bar))))
+        install_at_bar(bar, Refusals::kFaults, RestOffer::kNone);
     }
   }
+  declareChoraleDelays(out, bars, req.seed);
 
   return out;
 }

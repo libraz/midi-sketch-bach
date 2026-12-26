@@ -60,6 +60,8 @@ enum class SeedDecision : std::uint32_t {
   kGoldbergBassLayout = 44,
   kTrioShapePhase = 46,
   kTrioBassRoute = 47,
+  kChoraleCadenceSuspension = 48,
+  kChoraleDelayedResolution = 49,
   kLinearKindMix = 60,
   kLinearReturnShare = 61,
   kLinearBarFigure = 62,

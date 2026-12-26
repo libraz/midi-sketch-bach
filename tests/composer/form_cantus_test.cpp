@@ -34,9 +34,11 @@
 #include "composer/form_director.h"
 #include "composer/minor_material.h"
 #include "composer/rule_helpers.h"
+#include "composer/suspension_declaration.h"
 #include "core/basic_types.h"
 #include "core/pitch_utils.h"
 #include "core/seed_decision.h"
+#include "declared_suspension_test_util.h"
 #include "product_gate_test_util.h"
 
 namespace bach::composer {
@@ -604,9 +606,9 @@ void expectNoParallelPerfect(const ComposeResult& result, const std::string& whe
 // The last of them were not in the counterpoint at all but in the figure written
 // over it: the cadential suspension pins the bass under its own preparation and
 // again under its own resolution, after every voice has been settled against the
-// bass those pins replace. It is the last thing this form moves, so it is now
-// chosen against the three-line surface it produces -- a fault it would install
-// is one nothing downstream can see.
+// bass those pins replace. Nothing later moves a tone of the figure or the bass
+// under it, so it is chosen against the three-line surface it produces -- a
+// fault it would install is one nothing downstream takes out.
 //
 // Several bar counts, because the phrase boundaries that make the figuration
 // leap into a bar head fall at different bars as the piece lengthens, and it is
@@ -1559,6 +1561,131 @@ TEST(FormCantusRegister, ChoraleFigurationWritesContraryResolvedAscendingSixths)
     }
     EXPECT_GT(ascending_sixths, 0) << "seed " << seed;
     EXPECT_EQ(unresolved, 0) << "seed " << seed;
+  }
+}
+
+// Bars approaching a phrase end in which a suspension is declared, the piece's last end apart.
+std::vector<int> suspendedApproaches(const HarnessFixture& fx, int bars, bool* final_end) {
+  std::vector<int> approaches;
+  *final_end = false;
+  for (const SuspensionPattern& pattern : fx.material.suspension_patterns) {
+    const int bar = static_cast<int>(pattern.suspension_tick / kTicksPerBar);
+    if (bar == bars - 2)
+      *final_end = true;
+    else if (bar % 4 == 2)
+      approaches.push_back(bar);
+  }
+  std::sort(approaches.begin(), approaches.end());
+  return approaches;
+}
+
+// Every declared suspension passes its rules as composed; the cantus is never held and the
+// bass never over a bar line, so the skeleton and the chord roots keep their bar heads.
+TEST(FormCantusChorale, DeclaredSuspensionsHoldAndLeaveTheFixedTonesInPlace) {
+  std::size_t delays = 0;
+  std::size_t held_basses = 0;
+  for (bool minor : {false, true}) {
+    for (int bars : {16, 32, 64}) {
+      for (std::uint32_t seed : kSeeds) {
+        const HarnessFixture fx =
+            build(FormType::ChoralePrelude, minor, choraleCharacter(minor), bars, seed);
+        const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+        const std::string where = "minor=" + std::to_string(minor) +
+                                  " bars=" + std::to_string(bars) + " seed=" + std::to_string(seed);
+        EXPECT_TRUE(result.validation.failures.empty()) << where;
+        const std::vector<SuspensionPattern>& patterns = fx.material.suspension_patterns;
+        EXPECT_EQ(test::holdingSuspensions(fx.harmony, result.notes, patterns).size(),
+                  patterns.size())
+            << where;
+        for (const SuspensionPattern& pattern : patterns) {
+          EXPECT_NE(pattern.voice, 1) << where << " tick " << pattern.suspension_tick;
+          // Only the piece's last phrase end may rest after its resolution.
+          if (pattern.suspension_tick != static_cast<Tick>(bars - 2) * kTicksPerBar) {
+            EXPECT_EQ(pattern.release_tick, pattern.resume_tick)
+                << where << " tick " << pattern.suspension_tick;
+          }
+          EXPECT_FALSE(pattern.voice == 2 && pattern.suspension_tick % kTicksPerBar == 0)
+              << where << " tick " << pattern.suspension_tick;
+          if (pattern.voice == 2) {
+            ++held_basses;
+            for (VoiceId upper = 0; upper < 2; ++upper) {
+              const int tone =
+                  test::latestPitchBefore(result.notes, upper, pattern.suspension_tick + 1);
+              EXPECT_NE((tone - static_cast<int>(pattern.suspension_pitch)) % 12, 5)
+                  << where << " tick " << pattern.suspension_tick << ": bass held under a fourth";
+            }
+          }
+          delays += std::none_of(fx.voice_plan.spans.begin(), fx.voice_plan.spans.end(),
+                                 [&](const Span& span) {
+                                   return span.intent == VoiceIntent::SuspensionCarrier &&
+                                          span.voice == pattern.voice &&
+                                          span.start_tick <= pattern.preparation_tick &&
+                                          span.end_tick > pattern.suspension_tick;
+                                 })
+                        ? 1
+                        : 0;
+        }
+      }
+    }
+  }
+  EXPECT_GT(delays, 0u);
+  EXPECT_GT(held_basses, 0u);
+}
+
+// At most two inner phrase ends in five, rounded either way by the seed, are approached through a
+// suspension; which ends they are changes with the seed, and so does whether the last one is.
+TEST(FormCantusChorale, SuspendedPhraseEndsAreFewAndMoveWithTheSeed) {
+  for (int bars : {16, 64}) {
+    const std::size_t inner_ends = static_cast<std::size_t>(bars / 4 - 1);
+    std::map<std::vector<int>, int> layouts;
+    std::size_t suspended = 0;
+    int finals = 0;
+    constexpr int kDraws = 16;
+    for (std::uint32_t seed = 1; seed <= kDraws; ++seed) {
+      const std::string where = "bars=" + std::to_string(bars) + " seed=" + std::to_string(seed);
+      bool final_end = false;
+      const std::vector<int> approaches = suspendedApproaches(
+          build(FormType::ChoralePrelude, false, SubjectCharacter::Severe, bars, seed), bars,
+          &final_end);
+      EXPECT_LE(approaches.size(), (2 * inner_ends + 4) / 5) << where;
+      EXPECT_EQ(std::adjacent_find(approaches.begin(), approaches.end()), approaches.end())
+          << where;
+      suspended += approaches.size();
+      finals += final_end ? 1 : 0;
+      ++layouts[approaches];
+    }
+    EXPECT_GT(suspended, 0u) << "bars=" << bars;
+    EXPECT_GT(layouts.size(), 1u) << "bars=" << bars;
+    EXPECT_GT(finals, 0) << "bars=" << bars;
+    EXPECT_LT(finals, kDraws) << "bars=" << bars;
+  }
+}
+
+// Bach suspends into 17 of 92 inner phrase ends of his three-voice organ chorales; the bounds are
+// the exact 95% interval of that share, held in each mode over every shipped chorale.
+TEST(FormCantusChorale, SuspendedPhraseEndsKeepTheirShareInEachMode) {
+  for (bool minor : {false, true}) {
+    test::ShippedSurface slice;
+    slice.forms = {FormType::ChoralePrelude};
+    slice.modes = {minor};
+    std::size_t pieces = 0;
+    std::size_t inner_ends = 0;
+    std::size_t suspended = 0;
+    for (const test::ShippedCell& cell : test::shippedRequestCells(slice)) {
+      HarnessFixture fixture;
+      ASSERT_EQ(buildFormFixture(cell.request, &fixture), FormDirectorStatus::Ok)
+          << test::cellName(cell);
+      const int bars = static_cast<int>(fixture.material.cantus_firmus.size());
+      bool final_end = false;
+      ++pieces;
+      inner_ends += static_cast<std::size_t>(bars / 4 - 1);
+      suspended += suspendedApproaches(fixture, bars, &final_end).size();
+    }
+    EXPECT_GT(pieces, 0u);
+    EXPECT_GE(1000 * suspended, 111 * inner_ends)
+        << "minor=" << minor << ": " << suspended << " of " << inner_ends;
+    EXPECT_LE(1000 * suspended, 279 * inner_ends)
+        << "minor=" << minor << ": " << suspended << " of " << inner_ends;
   }
 }
 

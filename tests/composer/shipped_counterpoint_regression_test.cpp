@@ -53,6 +53,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -62,6 +64,7 @@
 #include "composer/harmonic_plan.h"
 #include "composer/provenance.h"
 #include "composer/rule_helpers.h"
+#include "composer/texture_helpers.h"
 #include "composer/voice_intent.h"
 #include "core/basic_types.h"
 #include "core/pitch_utils.h"
@@ -1775,7 +1778,10 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // Ornament groups read as their authored tone: fourths 12 -> 10.
     // A voice goes on after a delayed resolution instead of resting out its figure: hidden
     // 34 -> 33, successions 17844 -> 17928.
-    {FormType::ChoralePrelude, 0, 0, 33, 12, 0, 0, 3, 2, 0, 17928, {6, 0, 2, 2}},
+    // Drawn phrase ends are approached through a suspension, and the closing bars are re-aimed
+    // where the last end has none: hidden 33 -> 23, battuta 12 -> 8, fourths 10 -> 8,
+    // successions 17928 -> 18183.
+    {FormType::ChoralePrelude, 0, 0, 23, 8, 0, 0, 3, 2, 0, 18183, {6, 0, 2, 0}},
     // Most of this form's parallel octaves are deliberate: the opening octave
     // cascade states its gesture high, an octave lower, then doubled in V0 and
     // V1 across a descending scale, which is a parallel octave on every one of
@@ -2955,6 +2961,152 @@ TEST(ShippedCounterpointRatchet, LinesResolveADissonanceOverTheBassBeforeAShortR
   held.print(FormType::Fugue, "natural length", slice.seed_count);
   EXPECT_GT(held.total, 1u);
   EXPECT_EQ(held.left, 1u) << held.sites;
+}
+
+// RATCHET: suspensions over seeds 1-4 at every shipped length, composed notes: the pieces that
+// declare any and the installed figures. No two voices arrive by a perfect-motion fault at the
+// preparation, the suspension or the resolution of one; a phrase end that offers no such figure
+// keeps its figuration.
+struct InstalledSuspensionPin {
+  FormType form;
+  std::size_t pin_pieces;
+  std::size_t pin_installed;
+};
+
+constexpr std::array<InstalledSuspensionPin, 1> kInstalledSuspensionPins = {{
+    {FormType::ChoralePrelude, 72, 170},
+}};
+
+TEST(ShippedCounterpointRatchet, InstalledSuspensionsArriveCleanAndMatchPinnedCounts) {
+  for (const InstalledSuspensionPin& entry : kInstalledSuspensionPins) {
+    std::size_t pieces = 0;
+    std::size_t installed = 0;
+    test::ShippedSurface slice;
+    slice.forms = {entry.form};
+    slice.seed_count = 4;
+    test::sweepShippedCells(slice, [&](const test::ShippedCell& cell,
+                                       const test::ProductGateResult& gate) {
+      const std::vector<NoteEvent>& notes = gate.composed.notes;
+      const std::vector<SuspensionPattern>& patterns = gate.fixture.material.suspension_patterns;
+      pieces += patterns.empty() ? 0 : 1;
+      for (const SuspensionPattern& pattern : patterns) {
+        if (pattern.resume_tick == 0)
+          continue;
+        ++installed;
+        const int approach =
+            test::latestPitchBefore(notes, pattern.voice, pattern.preparation_tick);
+        EXPECT_FALSE(approach >= 0 &&
+                     std::abs(static_cast<int>(pattern.preparation_pitch) - approach) % 12 == 6)
+            << test::cellName(cell) << " tick " << pattern.preparation_tick
+            << ": the preparation is reached by a tritone";
+        const int cantus = test::latestPitchBefore(notes, 1, pattern.preparation_tick + 1);
+        const int bass = test::latestPitchBefore(notes, 2, pattern.preparation_tick + 1);
+        EXPECT_NE((cantus - bass) % 12, 5)
+            << test::cellName(cell) << " tick " << pattern.preparation_tick
+            << ": the bass prepares a fourth under the cantus";
+        for (const Tick arrival :
+             {pattern.preparation_tick, pattern.suspension_tick, pattern.resolution_tick,
+              pattern.resolution_tick + kTicksPerBeat}) {
+          for (VoiceId upper = 0; upper < 3; ++upper) {
+            for (VoiceId lower = upper + 1; lower < 3; ++lower) {
+              EXPECT_EQ(perfectMotionRank(test::latestPitchBefore(notes, upper, arrival),
+                                          test::latestPitchBefore(notes, upper, arrival + 1),
+                                          test::latestPitchBefore(notes, lower, arrival),
+                                          test::latestPitchBefore(notes, lower, arrival + 1)),
+                        kMotionRankClean)
+                  << test::cellName(cell) << " tick " << arrival << " voices "
+                  << static_cast<int>(upper) << ", " << static_cast<int>(lower);
+            }
+          }
+        }
+      }
+    });
+    std::printf("[installed-suspension] %-20s pieces=%zu installed=%zu\n",
+                formTypeToString(entry.form), pieces, installed);
+    EXPECT_GT(installed, 0u) << formTypeToString(entry.form);
+    EXPECT_EQ(pieces, entry.pin_pieces) << formTypeToString(entry.form);
+    EXPECT_EQ(installed, entry.pin_installed) << formTypeToString(entry.form);
+  }
+}
+
+// Where the last phrase end carries no figure, the bars leading to it are re-aimed at beats reached
+// by a perfect-motion fault, leaving a fourth over a staying bass or striking a dissonance with it.
+// What no trial clears is pinned: each of those beats keeps the fault its line was written with,
+// none has one that re-aiming added, so the count may only fall. A last end whose figuration would
+// still strike a dissonance on the beat before it carries its figure instead.
+TEST(ShippedCounterpointRatchet, ClosingBeatsOfTheChoraleMatchPinnedFaults) {
+  constexpr std::size_t kPinFaultedBeats = 50;
+  constexpr int kClosingBars = 7;
+  std::size_t examined = 0;
+  std::size_t faulted = 0;
+  test::ShippedSurface slice;
+  slice.forms = {FormType::ChoralePrelude};
+  slice.seed_count = 4;
+  test::sweepShippedCells(slice, [&](const test::ShippedCell& cell,
+                                     const test::ProductGateResult& gate) {
+    const std::vector<NoteEvent>& notes = gate.composed.notes;
+    const int bars = static_cast<int>(cell.request.target_bars);
+    const Tick close = static_cast<Tick>(bars - 2) * kTicksPerBar;
+    const auto strikes = [&](VoiceId voice, Tick tick) {
+      return std::any_of(notes.begin(), notes.end(), [&](const NoteEvent& note) {
+        return note.voice == voice && note.start_tick == tick;
+      });
+    };
+    // Reached and left by a step.
+    const auto passes = [&](VoiceId voice, Tick tick) {
+      const int before = test::latestPitchBefore(notes, voice, tick);
+      const int tone = test::latestPitchBefore(notes, voice, tick + 1);
+      int after = tone;
+      Tick next = std::numeric_limits<Tick>::max();
+      for (const NoteEvent& note : notes) {
+        if (note.voice == voice && note.start_tick > tick && note.start_tick < next) {
+          next = note.start_tick;
+          after = static_cast<int>(note.pitch);
+        }
+      }
+      const auto step = [](int from, int to) { return from != to && std::abs(to - from) <= 2; };
+      return step(before, tone) && step(tone, after);
+    };
+    const std::vector<SuspensionPattern>& patterns = gate.fixture.material.suspension_patterns;
+    if (std::any_of(patterns.begin(), patterns.end(), [&](const SuspensionPattern& pattern) {
+          return pattern.suspension_tick == close;
+        }))
+      return;
+    for (Tick beat = static_cast<Tick>(bars - kClosingBars) * kTicksPerBar - 2 * kTicksPerBeat;
+         beat < close; beat += kTicksPerBeat) {
+      ++examined;
+      int worst = kMotionRankClean;
+      for (VoiceId upper = 0; upper < 3; ++upper) {
+        for (VoiceId lower = upper + 1; lower < 3; ++lower) {
+          worst =
+              std::max(worst, perfectMotionRank(test::latestPitchBefore(notes, upper, beat),
+                                                test::latestPitchBefore(notes, upper, beat + 1),
+                                                test::latestPitchBefore(notes, lower, beat),
+                                                test::latestPitchBefore(notes, lower, beat + 1)));
+        }
+      }
+      const int bass = test::latestPitchBefore(notes, 2, beat + 1);
+      const bool stays = test::latestPitchBefore(notes, 2, beat + kTicksPerBeat + 1) == bass;
+      bool fourth = false;
+      bool clash = false;
+      for (VoiceId upper = 0; upper < 2; ++upper) {
+        const int tone = test::latestPitchBefore(notes, upper, beat + 1);
+        const int fall = tone - test::latestPitchBefore(notes, upper, beat + kTicksPerBeat + 1);
+        fourth = fourth || (stays && (tone - bass) % 12 == 5 && fall != 1 && fall != 2);
+        const bool struck = strikes(upper, beat) && strikes(2, beat) && !passes(upper, beat) &&
+                            !passes(2, beat) &&
+                            !rule_helpers::isConsonantAboveBass(static_cast<std::uint8_t>(tone),
+                                                                static_cast<std::uint8_t>(bass));
+        if (upper == 0 && beat + kTicksPerBeat == close)
+          EXPECT_FALSE(struck) << test::cellName(cell) << " tick " << beat;
+        clash = clash || struck;
+      }
+      faulted += worst != kMotionRankClean || fourth || clash ? 1 : 0;
+    }
+  });
+  std::printf("[closing-beats] examined=%zu faulted=%zu\n", examined, faulted);
+  EXPECT_GT(examined, 0u);
+  EXPECT_EQ(faulted, kPinFaultedBeats);
 }
 
 }  // namespace

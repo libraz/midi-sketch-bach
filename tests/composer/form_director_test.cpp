@@ -18,7 +18,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "composer/arc.h"
@@ -30,6 +32,8 @@
 #include "composer/validator.h"
 #include "core/basic_types.h"
 #include "core/pitch_utils.h"
+#include "declared_suspension_test_util.h"
+#include "product_gate_test_util.h"
 
 namespace bach::composer {
 namespace {
@@ -47,18 +51,7 @@ constexpr std::array<FormType, 10> kAllForms = {{
     FormType::GoldbergVariations,
 }};
 
-/// The pitch of the voice's latest onset strictly before `tick`; -1 when it has none.
-int latestPitchBefore(const std::vector<NoteEvent>& notes, VoiceId voice, Tick tick) {
-  int pitch = -1;
-  Tick latest = 0;
-  for (const NoteEvent& note : notes) {
-    if (note.voice == voice && note.start_tick < tick && (pitch < 0 || note.start_tick >= latest)) {
-      latest = note.start_tick;
-      pitch = static_cast<int>(note.pitch);
-    }
-  }
-  return pitch;
-}
+using test::latestPitchBefore;
 
 // --- 1. FormSpec table sanity ----------------------------------------------
 
@@ -539,9 +532,10 @@ TEST(FormDirectorBuild, InstalledSuspensionsRarelyRestAfterTheirResolution) {
   }
 }
 
-// The line reaches an installed suspension without a perfect-motion fault where the bar offers a
-// design that does; each of these pieces has such a bar and a first design that is faulted. The
-// design taken does not carry the bass below its lowest tone elsewhere in the piece.
+// The line reaches an installed suspension without a perfect-motion fault, and the design taken
+// does not carry the bass below its lowest tone elsewhere in the piece. The first design of each
+// trio is faulted and a later one of the same bar is not. The two chorales carry several figures
+// each, in the key and mode the shipped sweeps reach only from longer seed lists.
 TEST(FormDirectorBuild, InstalledSuspensionIsReachedWithoutAPerfectMotionFault) {
   struct Piece {
     FormType form;
@@ -549,14 +543,14 @@ TEST(FormDirectorBuild, InstalledSuspensionIsReachedWithoutAPerfectMotionFault) 
     Key tonic;
     int bars;
     std::uint32_t seed;
+    std::size_t installed;
   };
-  const std::array<Piece, 6> pieces = {{
-      {FormType::TrioSonata, SubjectCharacter::Playful, Key::E, 64, 4},
-      {FormType::TrioSonata, SubjectCharacter::Restless, Key::E, 64, 4},
-      {FormType::TrioSonata, SubjectCharacter::Restless, Key::E, 32, 4},
-      {FormType::ChoralePrelude, SubjectCharacter::Severe, Key::C, 48, 12},
-      {FormType::ChoralePrelude, SubjectCharacter::Severe, Key::C, 64, 12},
-      {FormType::ChoralePrelude, SubjectCharacter::Noble, Key::Eb, 128, 9},
+  const std::array<Piece, 5> pieces = {{
+      {FormType::TrioSonata, SubjectCharacter::Playful, Key::E, 64, 4, 1},
+      {FormType::TrioSonata, SubjectCharacter::Restless, Key::E, 64, 4, 1},
+      {FormType::TrioSonata, SubjectCharacter::Restless, Key::E, 32, 4, 1},
+      {FormType::ChoralePrelude, SubjectCharacter::Severe, Key::C, 48, 12, 3},
+      {FormType::ChoralePrelude, SubjectCharacter::Severe, Key::C, 64, 12, 2},
   }};
   for (const Piece& piece : pieces) {
     ComposeRequest req;
@@ -596,7 +590,189 @@ TEST(FormDirectorBuild, InstalledSuspensionIsReachedWithoutAPerfectMotionFault) 
             << " voice=" << static_cast<int>(voice);
       }
     }
-    EXPECT_EQ(installed, 1u) << "form=" << static_cast<int>(piece.form) << " bars=" << piece.bars;
+    EXPECT_EQ(installed, piece.installed)
+        << "form=" << static_cast<int>(piece.form) << " bars=" << piece.bars;
+  }
+}
+
+struct ClosingBar {
+  Key tonic;
+  bool is_minor;
+  int bars;
+  std::uint32_t seed;
+  int bar;  ///< Zero-based.
+};
+
+HarnessFixture severeChorale(const ClosingBar& site) {
+  ComposeRequest req;
+  req.form = FormType::ChoralePrelude;
+  req.character = SubjectCharacter::Severe;
+  req.tonic = site.tonic;
+  req.is_minor = site.is_minor;
+  req.target_bars = site.bars;
+  req.seed = site.seed;
+  HarnessFixture fixture;
+  EXPECT_EQ(buildFormFixture(req, &fixture), FormDirectorStatus::Ok);
+  return fixture;
+}
+
+std::string siteName(const ClosingBar& site) {
+  return "tonic " + std::to_string(static_cast<int>(site.tonic)) +
+         (site.is_minor ? " minor" : " major") + " bars " + std::to_string(site.bars) + " seed " +
+         std::to_string(site.seed) + " bar " + std::to_string(site.bar + 1);
+}
+
+// A last phrase end the draw passed over takes its figure where the figuration would otherwise
+// strike a dissonance on the beat before it; another bar of the close takes one where a fourth
+// would be left standing over the bass. Each is a prepared suspension resolved down by step.
+TEST(FormDirectorBuild, ChoraleCloseTakesAFigureWhereTheTextureCannotBeCleared) {
+  const std::array<ClosingBar, 7> sites = {{
+      {Key::A, false, 64, 3, 62},
+      {Key::A, false, 64, 15, 62},
+      {Key::Cs, false, 32, 7, 30},
+      {Key::A, true, 32, 15, 30},
+      {Key::Cs, true, 64, 7, 62},
+      {Key::F, true, 32, 11, 30},
+      {Key::D, false, 48, 14, 44},
+  }};
+  std::size_t examined = 0;
+  for (const ClosingBar& site : sites) {
+    const HarnessFixture fixture = severeChorale(site);
+    const Tick head = static_cast<Tick>(site.bar) * kTicksPerBar;
+    for (const SuspensionPattern& pattern : fixture.material.suspension_patterns) {
+      if (pattern.suspension_tick != head || pattern.resume_tick == 0)
+        continue;
+      ++examined;
+      const int fall =
+          static_cast<int>(pattern.suspension_pitch) - static_cast<int>(pattern.resolution_pitch);
+      EXPECT_EQ(pattern.preparation_tick, head - kTicksPerBeat) << siteName(site);
+      EXPECT_EQ(pattern.preparation_pitch, pattern.suspension_pitch) << siteName(site);
+      EXPECT_TRUE(fall == 1 || fall == 2) << siteName(site);
+    }
+  }
+  EXPECT_EQ(examined, sites.size());
+}
+
+// A figure that would arrive or depart by a perfect-motion fault, or that fits over no bass the
+// bar admits, is not laid: the fourth stays and the bar keeps its figuration.
+TEST(FormDirectorBuild, ChoraleCloseKeepsAFourthNoFigureCanCover) {
+  enum class Refusal { kDeparture, kArrival, kNoFigure };
+  const std::array<std::pair<ClosingBar, Refusal>, 10> sites = {{
+      {{Key::B, false, 128, 5, 125}, Refusal::kDeparture},
+      {{Key::D, false, 48, 2, 41}, Refusal::kDeparture},
+      {{Key::B, false, 32, 5, 29}, Refusal::kArrival},
+      {{Key::Bb, false, 128, 10, 121}, Refusal::kArrival},
+      {{Key::D, false, 32, 14, 25}, Refusal::kArrival},
+      {{Key::Fs, false, 64, 6, 57}, Refusal::kArrival},
+      {{Key::B, true, 128, 5, 125}, Refusal::kNoFigure},
+      {{Key::B, true, 32, 5, 29}, Refusal::kNoFigure},
+      {{Key::Bb, true, 128, 10, 121}, Refusal::kNoFigure},
+      {{Key::Eb, true, 48, 9, 45}, Refusal::kNoFigure},
+  }};
+  std::array<std::size_t, 3> refused{};
+  for (const auto& [site, reason] : sites) {
+    const HarnessFixture fixture = severeChorale(site);
+    const Tick head = static_cast<Tick>(site.bar) * kTicksPerBar;
+    const std::vector<SuspensionPattern>& patterns = fixture.material.suspension_patterns;
+    EXPECT_TRUE(std::none_of(patterns.begin(), patterns.end(), [&](const SuspensionPattern& one) {
+      return one.suspension_tick == head;
+    })) << siteName(site);
+
+    const std::vector<MaterialNote>& bass = fixture.material.trio_voices.front().notes;
+    const std::vector<MaterialNote>& cantus = fixture.material.cf_embellished;
+    const std::vector<MaterialNote>& top = fixture.material.figuration_sections.front().notes;
+    const Tick preparation = head - kTicksPerBeat;
+    const Tick resolution = head + kTicksPerBeat;
+    const Tick departure = resolution + kTicksPerBeat;
+    const int held = soundingMaterialPitch(bass, head);
+    const int cantus_prep = soundingMaterialPitch(cantus, preparation);
+    EXPECT_EQ(soundingMaterialPitch(bass, preparation), held) << siteName(site);
+    EXPECT_EQ((cantus_prep - held) % 12, 5) << siteName(site);
+
+    const bool departs_clean =
+        perfectMotionRank(held, soundingMaterialPitch(bass, departure),
+                          soundingMaterialPitch(cantus, departure - 1),
+                          soundingMaterialPitch(cantus, departure)) == kMotionRankClean;
+    const auto chord_at = [&](Tick tick) {
+      const ChordEvent* chord = rule_helpers::chordAt(fixture.harmony, tick);
+      return detail::ChordSpec{chord->root_pc, chord->quality == ChordQuality::Minor};
+    };
+    const detail::ChordSpec before = chord_at(preparation);
+    const detail::ChordSpec after = chord_at(head);
+    const detail::Mode mode = site.is_minor ? detail::Mode::Minor : detail::Mode::Major;
+    const int cantus_head = soundingMaterialPitch(cantus, head);
+    const int cantus_res = soundingMaterialPitch(cantus, resolution);
+    const int band_hi =
+        std::max({soundingMaterialPitch(top, preparation), soundingMaterialPitch(top, head),
+                  soundingMaterialPitch(top, resolution)}) +
+        5;
+    std::size_t designs = 0;
+    for (int tone = 36; tone < cantus_prep; ++tone) {
+      if (!detail::inScale(tone, mode, &before) ||
+          !rule_helpers::isConsonantAboveBass(static_cast<std::uint8_t>(cantus_prep),
+                                              static_cast<std::uint8_t>(tone)))
+        continue;
+      for (const SuspensionType type :
+           {SuspensionType::Sus7_6, SuspensionType::Sus4_3, SuspensionType::Sus9_8}) {
+        SuspensionPattern pattern;
+        designs +=
+            designUpperSuspension(
+                type, preparation, head, resolution, /*voice=*/0, static_cast<std::uint8_t>(tone),
+                static_cast<std::uint8_t>(held), static_cast<std::uint8_t>(held),
+                static_cast<std::uint8_t>(cantus_prep), static_cast<std::uint8_t>(cantus_head),
+                static_cast<std::uint8_t>(cantus_res),
+                std::max({tone, held, cantus_prep, cantus_head, cantus_res}) + 1, band_hi, mode,
+                &pattern, &after, &before)
+                ? 1
+                : 0;
+      }
+    }
+    EXPECT_EQ(departs_clean, reason != Refusal::kDeparture) << siteName(site);
+    if (reason != Refusal::kDeparture)
+      EXPECT_EQ(designs > 0, reason == Refusal::kArrival) << siteName(site);
+    ++refused[static_cast<std::size_t>(reason)];
+  }
+  EXPECT_EQ(refused, (std::array<std::size_t, 3>{2, 4, 4}));
+}
+
+// Compose every shipped request of `form` over sixteen seeds and hand each piece to `visit`.
+template <typename Visit>
+void forEachShippedPiece(FormType form, Visit&& visit) {
+  test::ShippedSurface slice;
+  slice.forms = {form};
+  for (const test::ShippedCell& cell : test::shippedRequestCells(slice)) {
+    SCOPED_TRACE(test::cellName(cell));
+    HarnessFixture fixture;
+    ASSERT_EQ(buildFormFixture(cell.request, &fixture), FormDirectorStatus::Ok);
+    const ComposeResult result =
+        Composer{}.run(fixture.material, fixture.harmony, fixture.voice_plan);
+    ASSERT_EQ(result.validation.status, ValidationStatus::Ok);
+    visit(fixture, result);
+  }
+}
+
+// The bass under the arrival at an installed suspension is no lower than its lowest tone
+// elsewhere in the piece.
+TEST(FormDirectorBuild, InstalledSuspensionsDoNotLowerTheBass) {
+  for (FormType form : {FormType::ChoralePrelude, FormType::TrioSonata}) {
+    std::size_t installed = 0;
+    forEachShippedPiece(form, [&](const HarnessFixture& fixture, const ComposeResult& result) {
+      for (const SuspensionPattern& pattern : fixture.material.suspension_patterns) {
+        if (pattern.resume_tick == 0)
+          continue;
+        ++installed;
+        const Tick arrival = pattern.preparation_tick;
+        int lowest_elsewhere = 127;
+        for (const NoteEvent& note : result.notes) {
+          if (note.voice == 2 && (note.start_tick + note.duration <= arrival ||
+                                  note.start_tick >= pattern.resolution_tick))
+            lowest_elsewhere = std::min(lowest_elsewhere, static_cast<int>(note.pitch));
+        }
+        EXPECT_GE(latestPitchBefore(result.notes, 2, arrival + 1), lowest_elsewhere)
+            << "tick " << arrival;
+      }
+    });
+    EXPECT_GT(installed, 0u) << "form " << static_cast<int>(form);
   }
 }
 
@@ -649,8 +825,11 @@ TEST(FormDirectorBuild, CadentialSuspensionsShipInThreeTargetForms) {
   bool saw_four_three = false;
   bool saw_seven_six = false;
   for (FormType form : {FormType::ChoralePrelude, FormType::TrioSonata, FormType::Passacaglia}) {
+    std::size_t form_carried = 0;
+    std::size_t held_in_place = 0;
+    std::size_t displaced = 0;
     for (bool minor : {false, true}) {
-      for (std::uint32_t seed : {1u, 42u}) {
+      for (std::uint32_t seed : {1u, 2u, 3u, 42u}) {
         ComposeRequest req;
         req.form = form;
         req.is_minor = minor;
@@ -662,11 +841,16 @@ TEST(FormDirectorBuild, CadentialSuspensionsShipInThreeTargetForms) {
         // count is a property of the form's length rather than a contract.
         // What is contracted is that every declared suspension is a well-formed
         // one: a check that reads only the first stops seeing the rest.
-        ASSERT_FALSE(fixture.material.suspension_patterns.empty())
+        // Which phrase ends of the chorale carry one is drawn, so a single piece may have none.
+        const bool drawn = form == FormType::ChoralePrelude;
+        ASSERT_TRUE(drawn || !fixture.material.suspension_patterns.empty())
             << "form=" << static_cast<int>(form) << " minor=" << minor << " seed=" << seed;
         std::size_t carried = 0;
         for (const SuspensionPattern& pattern : fixture.material.suspension_patterns) {
-          EXPECT_NE(pattern.type, SuspensionType::Sus2_3);
+          // A second becomes a third only under a held bass, and only the chorale holds its bass.
+          EXPECT_EQ(pattern.type == SuspensionType::Sus2_3, drawn && pattern.voice == 2)
+              << "form=" << static_cast<int>(form) << " suspension tick "
+              << pattern.suspension_tick;
           saw_four_three = saw_four_three || pattern.type == SuspensionType::Sus4_3;
           saw_seven_six = saw_seven_six || pattern.type == SuspensionType::Sus7_6;
           EXPECT_LT(static_cast<int>(
@@ -682,8 +866,13 @@ TEST(FormDirectorBuild, CadentialSuspensionsShipInThreeTargetForms) {
           carried += carrier ? 1 : 0;
           if (carrier)
             continue;
-          // A trio manual's 7-6 is hosted by the trio line that already forms it.
+          // Every other one is a tone the written line holds in place.
+          ++held_in_place;
+          EXPECT_EQ(pattern.preparation_pitch, pattern.suspension_pitch)
+              << "suspension tick " << pattern.suspension_tick;
+          // In a trio one of the two manuals holds it.
           if (form == FormType::TrioSonata) {
+            EXPECT_NE(pattern.voice, 2) << "suspension tick " << pattern.suspension_tick;
             EXPECT_TRUE(std::any_of(fixture.voice_plan.spans.begin(),
                                     fixture.voice_plan.spans.end(),
                                     [&](const Span& span) {
@@ -695,20 +884,19 @@ TEST(FormDirectorBuild, CadentialSuspensionsShipInThreeTargetForms) {
                 << "suspension tick " << pattern.suspension_tick;
             continue;
           }
-          // Otherwise only the passacaglia declares holds its material authors in place: a
-          // delayed resolution, an upper voice holding one tone over a bar head.
+          // Otherwise it is a delayed resolution: over a bar head by a passacaglia's upper voice,
+          // over a bar head or half bar in a chorale, never by its cantus.
           const Tick bar_ticks = static_cast<Tick>(fixture.ts_numerator) * kTicksPerBeat;
-          EXPECT_EQ(form, FormType::Passacaglia) << "suspension tick " << pattern.suspension_tick;
-          EXPECT_NE(pattern.voice, 2) << "suspension tick " << pattern.suspension_tick;
-          EXPECT_EQ(pattern.preparation_pitch, pattern.suspension_pitch)
-              << "suspension tick " << pattern.suspension_tick;
-          EXPECT_EQ(pattern.suspension_tick % bar_ticks, 0u)
+          EXPECT_NE(pattern.voice, drawn ? 1 : 2) << "suspension tick " << pattern.suspension_tick;
+          EXPECT_EQ(pattern.suspension_tick % (drawn ? bar_ticks / 2 : bar_ticks), 0u)
               << "suspension tick " << pattern.suspension_tick;
           EXPECT_GE(pattern.resolution_tick - pattern.suspension_tick, kTicksPerBeat / 2)
               << "suspension tick " << pattern.suspension_tick;
         }
-        EXPECT_GT(carried, 0u) << "form=" << static_cast<int>(form) << " minor=" << minor
-                               << " seed=" << seed << ": no cadential carrier suspension";
+        form_carried += carried;
+        EXPECT_TRUE(drawn || carried > 0)
+            << "form=" << static_cast<int>(form) << " minor=" << minor << " seed=" << seed
+            << ": no cadential carrier suspension";
 
         ComposeResult result =
             Composer{}.run(fixture.material, fixture.harmony, fixture.voice_plan);
@@ -720,7 +908,18 @@ TEST(FormDirectorBuild, CadentialSuspensionsShipInThreeTargetForms) {
         // Every one of them carries its own preparation and resolution bits --
         // an interior cycle's figure is the same figure the close states.
         std::size_t resolution_index = result.notes.size();
+        const VoiceOnsetIndex sounding(result.notes);
         for (const SuspensionPattern& pattern : fixture.material.suspension_patterns) {
+          if (pattern.type == SuspensionType::Sus2_3) {
+            const DeclaredSuspensionReading reading = test::declaredReading(sounding, pattern);
+            const int second = reading.lowest_other_at_suspension - reading.held_pitch;
+            const int third = reading.lowest_other_at_resolution - reading.resolution_pitch;
+            const int step = reading.held_pitch - reading.resolution_pitch;
+            const std::string where = "suspension tick " + std::to_string(pattern.suspension_tick);
+            EXPECT_TRUE(second > 0 && (second % 12 == 1 || second % 12 == 2)) << where;
+            EXPECT_TRUE(third > 0 && (third % 12 == 3 || third % 12 == 4)) << where;
+            EXPECT_TRUE(step == 1 || step == 2) << where << ": the bass resolves down by step";
+          }
           bool prepared = false;
           bool resolved = false;
           for (std::size_t i = 0; i < result.notes.size(); ++i) {
@@ -740,9 +939,12 @@ TEST(FormDirectorBuild, CadentialSuspensionsShipInThreeTargetForms) {
           EXPECT_TRUE(resolved) << "suspension_tick=" << pattern.suspension_tick;
         }
 
+        if (fixture.material.suspension_patterns.empty())
+          continue;
         // Displacing one resolution has to be caught, which needs a single
         // concrete note: the first pattern's is the one mutated here.
         ASSERT_LT(resolution_index, result.notes.size());
+        ++displaced;
         result.notes[resolution_index].pitch =
             static_cast<std::uint8_t>(result.notes[resolution_index].pitch + 3);
         const ValidationReport mutated = Validator{}.validate(result.notes, result.provenance,
@@ -754,6 +956,9 @@ TEST(FormDirectorBuild, CadentialSuspensionsShipInThreeTargetForms) {
                                 }));
       }
     }
+    EXPECT_GT(form_carried, 0u) << "form=" << static_cast<int>(form);
+    EXPECT_GT(held_in_place, 0u) << "form=" << static_cast<int>(form);
+    EXPECT_GT(displaced, 0u) << "form=" << static_cast<int>(form);
   }
   EXPECT_TRUE(saw_four_three);
   EXPECT_TRUE(saw_seven_six);
