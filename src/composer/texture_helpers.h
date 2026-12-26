@@ -8,8 +8,10 @@
 
 #include "composer/figuration.h"
 #include "composer/material.h"
+#include "composer/rule_helpers.h"
 #include "composer/voice_plan.h"
 #include "core/basic_types.h"
+#include "core/pitch_utils.h"
 
 namespace bach::composer {
 
@@ -22,6 +24,16 @@ namespace bach::composer {
 /// The ceiling-first rule preserves the strict V0 >= V1 >= V2 register order.
 int octaveOffsetForBand(const std::array<std::uint8_t, 16>& subject, int base_semis, int voice,
                         const std::array<int, 3>& band_lo, const std::array<int, 3>& band_hi);
+
+/// @brief octaveOffsetForBand for a statement that may stand a little over its band.
+///
+/// A line no octave fits takes the octave that leaves the band by less, the lower one on a tie. The
+/// higher one is refused to the top voice and wherever it would pass the floor of the voice above.
+/// For a statement that leads its window; a stretto follower set this high shares tones with the
+/// leader over it, so it keeps the ceiling-first octave.
+int nearestOctaveOffsetForBand(const std::array<std::uint8_t, 16>& line, int voice,
+                               const std::array<int, 3>& band_lo,
+                               const std::array<int, 3>& band_hi);
 
 /// @brief Decide whether a subject that exposes tonic/dominant motion needs a tonal answer.
 bool shouldUseTonalAnswer(const std::array<std::uint8_t, 16>& subject, std::uint8_t tonic_pc);
@@ -227,6 +239,76 @@ struct HeardTone {
 /// @brief True when `pitch` is the other inflection of a letter one of `heard` spells, each pair
 ///        read in the local key at its later onset (rule_helpers::isCrossRelationPc).
 bool formsCrossRelation(int pitch, const std::vector<HeardTone>& heard, const HarmonicPlan& plan);
+
+/// @brief Lowest pitch the voices sound at `tick`, -1 when all are silent.
+/// @param pitch_at Pitch a voice sounds at a tick, -1 when silent.
+template <typename PitchAt>
+int lowestSounding(const PitchAt& pitch_at, VoiceId num_voices, Tick tick) {
+  int lowest = -1;
+  for (VoiceId voice = 0; voice < num_voices; ++voice) {
+    const int pitch = pitch_at(voice, tick);
+    if (pitch >= 0 && (lowest < 0 || pitch < lowest))
+      lowest = pitch;
+  }
+  return lowest;
+}
+
+/// @brief True when `line` stands on an unresolved fourth over the bass at `beat`
+///        (rule_helpers::isUnresolvedBassFourth).
+///
+/// The resolution is read at the sixteenth grain, as the line's first change within the beat over
+/// the held bass. No pedal declaration is read, so no bass counts as a pedal.
+/// @param pitch_at Pitch a voice sounds at a tick, -1 when silent.
+template <typename PitchAt>
+bool standsOnBassFourth(const PitchAt& pitch_at, VoiceId line, VoiceId num_voices, Tick beat) {
+  constexpr Tick kResolutionGrain = kTicksPerBeat / 4;
+  const auto lowest_at = [&](Tick tick) { return lowestSounding(pitch_at, num_voices, tick); };
+  const int upper = pitch_at(line, beat);
+  const int bass = lowest_at(beat);
+  if (upper < 0 || (upper - bass) % 12 != interval::kPerfect4th)
+    return false;
+  const auto resolves = [&] {
+    for (Tick tick = beat + kResolutionGrain; tick <= beat + kTicksPerBeat;
+         tick += kResolutionGrain) {
+      if (lowest_at(tick) != bass)
+        return false;
+      const int pitch = pitch_at(line, tick);
+      if (pitch != upper)
+        return pitch >= 0 && (upper - pitch == 1 || upper - pitch == 2);
+    }
+    return false;
+  };
+  return rule_helpers::isUnresolvedBassFourth(upper, bass, lowest_at(beat + kTicksPerBeat),
+                                              /*over_pedal=*/false, resolves);
+}
+
+/// @brief True when `line` is the third or the sixth of a diminished sixth chord at `tick`: the
+///        diminished triad over its own third.
+///
+/// Every sounding voice is read. Each has to be a tone of the chord, a third and a sixth have to
+/// stand above the bass, and the sixth, the chord's root and leading tone, in one voice only.
+/// @param pitch_at Pitch a voice sounds at a tick, -1 when silent.
+template <typename PitchAt>
+bool standsInDiminishedSixthChord(const PitchAt& pitch_at, VoiceId line, VoiceId num_voices,
+                                  Tick tick) {
+  constexpr int kThird = 3;
+  constexpr int kSixth = 9;
+  const int bass = lowestSounding(pitch_at, num_voices, tick);
+  int thirds = 0;
+  int sixths = 0;
+  for (VoiceId voice = 0; voice < num_voices; ++voice) {
+    const int pitch = pitch_at(voice, tick);
+    if (pitch < 0)
+      continue;
+    const int above = (pitch - bass) % 12;
+    if (above != 0 && above != kThird && above != kSixth)
+      return false;
+    thirds += above == kThird ? 1 : 0;
+    sixths += above == kSixth ? 1 : 0;
+  }
+  const int own = pitch_at(line, tick);
+  return own >= 0 && (own - bass) % 12 != 0 && thirds > 0 && sixths == 1;
+}
 
 /// @brief Registry of every already-placed note (theme AND figuration).
 ///

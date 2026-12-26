@@ -32,6 +32,21 @@ int octaveOffsetForBand(const std::array<std::uint8_t, 16>& subject, int base_se
   return offset;
 }
 
+int nearestOctaveOffsetForBand(const std::array<std::uint8_t, 16>& line, int voice,
+                               const std::array<int, 3>& band_lo,
+                               const std::array<int, 3>& band_hi) {
+  const int offset = octaveOffsetForBand(line, /*base_semis=*/0, voice, band_lo, band_hi);
+  if (voice <= 0 || voice >= static_cast<int>(band_lo.size())) {
+    return offset;
+  }
+  const auto [lowest, highest] = std::minmax_element(line.begin(), line.end());
+  const int raised_top = static_cast<int>(*highest) + offset + 12;
+  const int below = band_lo[static_cast<std::size_t>(voice)] - (static_cast<int>(*lowest) + offset);
+  const int above = raised_top - band_hi[static_cast<std::size_t>(voice)];
+  const bool clears_voice_above = raised_top <= band_lo[static_cast<std::size_t>(voice) - 1];
+  return above < below && clears_voice_above ? offset + 12 : offset;
+}
+
 bool shouldUseTonalAnswer(const std::array<std::uint8_t, 16>& subject, std::uint8_t tonic_pc) {
   const std::uint8_t tonic = static_cast<std::uint8_t>(tonic_pc % 12);
   const std::uint8_t dominant = static_cast<std::uint8_t>((tonic + 7) % 12);

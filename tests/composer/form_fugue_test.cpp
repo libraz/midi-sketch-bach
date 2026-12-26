@@ -725,6 +725,60 @@ std::vector<int> negateSigns(const std::vector<int>& signs) {
   return out;
 }
 
+// A bass middle entry that no octave fits sits a semitone over its band, at the middle voice's
+// floor, and never in the octave under the pedal's.
+TEST(FormFugueTest, BassMiddleEntriesStayAboveTheBandFloor) {
+  constexpr int kBassFloor = 33;
+  constexpr int kMiddleFloor = 51;
+  for (FormType form : {FormType::Fugue, FormType::PreludeAndFugue}) {
+    for (bool minor : {false, true}) {
+      int raised = 0;
+      for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+        const HarnessFixture fx = buildFixture(form, seed, minor, 128);
+        for (const MiddleEntryDecl& decl : fx.material.middle_entries) {
+          if (decl.voice != 2)
+            continue;
+          for (const MaterialNote& note : decl.notes) {
+            const int pitch = static_cast<int>(note.pitch);
+            EXPECT_GE(pitch, kBassFloor)
+                << formTypeToString(form) << " seed " << seed << " tick " << note.start_tick;
+            EXPECT_LE(pitch, kMiddleFloor)
+                << formTypeToString(form) << " seed " << seed << " tick " << note.start_tick;
+            raised += pitch == kMiddleFloor ? 1 : 0;
+          }
+        }
+      }
+      if (minor)
+        EXPECT_GT(raised, 0) << formTypeToString(form) << ": no entry needed the raised octave";
+    }
+  }
+}
+
+// A middle-voice stretto follower keeps under the leader's floor: raised there it would sound
+// the leader's own lowest tone.
+TEST(FormFugueTest, MiddleVoiceFollowersStayUnderTheTopVoiceFloor) {
+  constexpr int kTopFloor = 67;
+  int followers = 0;
+  for (FormType form : {FormType::Fugue, FormType::PreludeAndFugue}) {
+    for (bool minor : {false, true}) {
+      for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+        const HarnessFixture fx = buildFixture(form, seed, minor, 128);
+        for (const StrettoDecl& decl : fx.material.stretto_entries) {
+          if (decl.follower_voice != 1)
+            continue;
+          ++followers;
+          for (const MaterialNote& note : decl.follower_notes) {
+            EXPECT_LT(static_cast<int>(note.pitch), kTopFloor)
+                << formTypeToString(form) << (minor ? " minor" : " major") << " seed " << seed
+                << " tick " << note.start_tick;
+          }
+        }
+      }
+    }
+  }
+  EXPECT_GT(followers, 0);
+}
+
 // Middle entries restate the selected mode's subject catalog row, so its step
 // signs are the upright reference every carrier window must match unless it is
 // the inverted cycle.

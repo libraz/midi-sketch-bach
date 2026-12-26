@@ -71,6 +71,29 @@ TEST(TextureHelpersTest, OctaveFitUsesTheActualRealAnswerTransposition) {
   }
 }
 
+TEST(TextureHelpersTest, LineNoOctaveFitsTakesTheNearerOctaveBelowTheVoiceAbove) {
+  constexpr std::array<int, 3> band_lo = {67, 51, 33};
+  constexpr std::array<int, 3> band_hi = {84, 66, 50};
+  const auto offset_of = [&](std::uint8_t low, std::uint8_t high, int voice) {
+    std::array<std::uint8_t, 16> line{};
+    line.fill(low);
+    line[7] = high;
+    return nearestOctaveOffsetForBand(line, voice, band_lo, band_hi);
+  };
+  // One semitone over the bass ceiling beats six under its floor.
+  EXPECT_EQ(offset_of(39, 51, 2), 0);
+  EXPECT_EQ(offset_of(27, 39, 2), 12);
+  // As far out either way: the lower octave stays.
+  EXPECT_EQ(offset_of(44, 51, 2), -12);
+  // Nearer above, but past the floor of the voice above.
+  EXPECT_EQ(offset_of(39, 52, 2), -12);
+  EXPECT_EQ(offset_of(58, 69, 1), -12);
+  // The top voice never passes its ceiling.
+  EXPECT_EQ(offset_of(72, 85, 0), -12);
+  // A line that fits is placed as before.
+  EXPECT_EQ(offset_of(38, 50, 2), 0);
+}
+
 TEST(TextureHelpersTest, SectionalBandsFitEveryQualifiedSubjectAndRealAnswer) {
   constexpr std::array<int, 3> band_lo = {70, 53, 33};
   constexpr std::array<int, 3> band_hi = {88, 71, 52};
@@ -863,6 +886,47 @@ TEST(TextureHelpersTest, CrossRelationIsReadInTheKeyOfTheLaterOnset) {
   const int re_tone = 62;
   EXPECT_FALSE(formsCrossRelation(re_tone, {{mi_flat, /*judged_at=*/1919}}, plan));
   EXPECT_TRUE(formsCrossRelation(re_tone, {{mi_flat, /*judged_at=*/1920}}, plan));
+}
+
+// A fourth over the bass stands when the bass holds into the next beat and the upper voice does not
+// fall by step over it.
+TEST(TextureHelpersTest, BassFourthStandsUnlessResolvedOrPassing) {
+  constexpr VoiceId kUpper = 0;
+  const auto stands = [&](const std::vector<int>& upper, const std::vector<int>& bass) {
+    const auto pitch_at = [&](VoiceId voice, Tick tick) {
+      const std::vector<int>& line = voice == kUpper ? upper : bass;
+      const std::size_t slot = tick / (kTicksPerBeat / 2);
+      return slot < line.size() ? line[slot] : -1;
+    };
+    return standsOnBassFourth(pitch_at, kUpper, /*num_voices=*/2, /*beat=*/0);
+  };
+  EXPECT_TRUE(stands({60, 60, 60}, {43, 43, 43}));
+  EXPECT_TRUE(stands({60, 64, 64}, {43, 43, 43})) << "left by leap";
+  EXPECT_FALSE(stands({60, 59, 59}, {43, 43, 43})) << "resolves by step";
+  EXPECT_FALSE(stands({60, 60, 60}, {43, 43, 45})) << "the bass moves on";
+  EXPECT_FALSE(stands({59, 59, 59}, {43, 43, 43})) << "a third";
+  EXPECT_FALSE(stands({60, 60, 60}, {-1, -1, -1})) << "no bass sounds";
+}
+
+// The third or the sixth of a diminished sixth chord, with every sounding voice in the chord and
+// its root in one voice only.
+TEST(TextureHelpersTest, DiminishedSixthChordReadsEverySoundingVoice) {
+  const auto stands = [](const std::vector<int>& chord, VoiceId line) {
+    const auto pitch_at = [&](VoiceId voice, Tick) { return chord[voice]; };
+    return standsInDiminishedSixthChord(pitch_at, line, static_cast<VoiceId>(chord.size()),
+                                        /*tick=*/0);
+  };
+  EXPECT_TRUE(stands({74, 56, 41}, 1)) << "the third";
+  EXPECT_TRUE(stands({74, 56, 41}, 0)) << "the sixth";
+  EXPECT_FALSE(stands({74, 56, 41}, 2)) << "the bass";
+  EXPECT_FALSE(stands({74, 56, -1}, 0)) << "no bass under the pair";
+  EXPECT_FALSE(stands({74, 56, 39}, 1)) << "another bass";
+  EXPECT_FALSE(stands({72, 56, 41}, 1)) << "no tritone";
+  EXPECT_FALSE(stands({-1, 56, 41}, 1)) << "no sixth";
+  EXPECT_TRUE(stands({77, 74, 56, 41}, 2)) << "the bass doubled";
+  EXPECT_TRUE(stands({80, 74, 56, 41}, 1)) << "the third doubled";
+  EXPECT_FALSE(stands({74, 62, 56, 41}, 2)) << "the root doubled";
+  EXPECT_FALSE(stands({74, 60, 56, 41}, 2)) << "a tone foreign to the chord";
 }
 
 // On a shared onset a voice answers with the tone recorded first among those that qualify, and the

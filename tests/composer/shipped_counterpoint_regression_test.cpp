@@ -61,7 +61,9 @@
 #include <tuple>
 #include <vector>
 
+#include "composer/chord_voicing.h"
 #include "composer/harmonic_plan.h"
+#include "composer/material.h"
 #include "composer/provenance.h"
 #include "composer/rule_helpers.h"
 #include "composer/texture_helpers.h"
@@ -1476,7 +1478,10 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // successions 51266 -> 51142.
     // A seventh in the bass is prepared, steps down or gives way to another tone:
     // fourths held 86 -> 82.
-    {FormType::Fugue, 0, 0, 17, 26, 0, 0, 2, 2, 0, 51142, {82, 14, 5, 5}},
+    // A middle entry no octave fits takes the nearer one, and a line that stops moves off a
+    // fourth over the bass where it can:
+    // hidden 17 -> 16, fourths held 82 -> 68, successions 51142 -> 51157.
+    {FormType::Fugue, 0, 0, 16, 26, 0, 0, 2, 2, 0, 51157, {68, 14, 5, 5}},
     // The fugue half is assembled by the same section builder as the bare fugue,
     // so every closure above holds here unchanged. The prelude half writes its
     // two voices through the same parallel-aware wave: its bass support tone is
@@ -2522,6 +2527,292 @@ struct HeldDissonances {
   }
 };
 
+// What keeps the last tone before a rest on a fourth over a bass that stays, in the order a
+// replacement is asked: each one a condition no replacement may break.
+enum class EndKept : std::uint8_t {
+  Designed,    ///< The tone is written by the subject or another designed line.
+  Line,        ///< Band, local key, the bar head's chord, or a wider leap.
+  Dissonance,  ///< A new clash with a voice above or below, a tritone outside its chord included.
+  Motion,      ///< A worse perfect motion or a new augmented step into or out of it.
+  Accent,      ///< More dissonant pairs on beat 1 or 3.
+  NewFault,    ///< A fourth over the bass on a beat, or a bare tritone on a note, that had none.
+  StaysOnFourth,  ///< The replacement stands on such a fourth itself.
+  Curable,        ///< Nothing: the tone should have been moved.
+};
+constexpr std::size_t kEndKeptCount = static_cast<std::size_t>(EndKept::Curable) + 1;
+
+struct LineEndTally {
+  std::size_t ends = 0;            ///< Tones a line rests a beat or more after.
+  std::size_t in_sixth_chord = 0;  ///< Of those, tones that complete a diminished sixth chord.
+  std::size_t left = 0;            ///< Of those, tones on a fourth over a bass that stays.
+  std::array<std::size_t, kEndKeptCount> kept{};
+};
+
+// A line that rests a beat or more stops on a fourth over a bass that stays only where every
+// replacement breaks a named condition, and an end that completes a diminished sixth chord makes no
+// tritone outside it.
+void judgeLineEnds(const ComposeResult& result, const HarmonicPlan& harmony,
+                   const std::string& cell_name, LineEndTally* tally) {
+  constexpr std::array<int, 3> kLowest = {67, 51, 33};
+  constexpr std::array<int, 3> kHighest = {84, 66, 50};
+  constexpr VoiceId kVoices = 3;
+  std::array<std::vector<std::size_t>, kVoices> lines;
+  for (std::size_t idx = 0; idx < result.notes.size(); ++idx)
+    lines[result.notes[idx].voice].push_back(idx);
+  for (std::vector<std::size_t>& line : lines) {
+    std::sort(line.begin(), line.end(), [&](std::size_t before, std::size_t after) {
+      return result.notes[before].start_tick < result.notes[after].start_tick;
+    });
+  }
+  const auto pitch_at = [&](VoiceId voice, Tick tick) {
+    const std::vector<std::size_t>& line = lines[voice];
+    auto found = std::upper_bound(line.begin(), line.end(), tick, [&](Tick at, std::size_t idx) {
+      return at < result.notes[idx].start_tick;
+    });
+    if (found == line.begin())
+      return -1;
+    const NoteEvent& note = result.notes[*--found];
+    return tick < note.start_tick + note.duration ? static_cast<int>(note.pitch) : -1;
+  };
+  for (VoiceId voice = 0; voice < kVoices; ++voice) {
+    for (std::size_t pos = 0; pos + 1 < lines[voice].size(); ++pos) {
+      const NoteEvent& last = result.notes[lines[voice][pos]];
+      const NoteEvent& next = result.notes[lines[voice][pos + 1]];
+      const Tick end = last.start_tick + last.duration;
+      if (next.start_tick < end + kTicksPerBeat)
+        continue;
+      ++tally->ends;
+      const int own = last.pitch;
+      const std::string where = cell_name + " voice " + std::to_string(voice) + " tick " +
+                                std::to_string(last.start_tick);
+      const auto with = [&](int cand) {
+        return [&, cand](VoiceId line, Tick tick) {
+          return line == voice && tick >= last.start_tick && tick < end ? cand
+                                                                        : pitch_at(line, tick);
+        };
+      };
+      // The tail's onset and every beat it spans.
+      std::vector<Tick> beats = {last.start_tick};
+      for (Tick beat = (last.start_tick / kTicksPerBeat + 1) * kTicksPerBeat; beat < end;
+           beat += kTicksPerBeat)
+        beats.push_back(beat);
+      const auto stands = [&](int cand) {
+        return std::any_of(beats.begin(), beats.end(), [&](Tick beat) {
+          return beat % kTicksPerBeat == 0 && standsOnBassFourth(with(cand), voice, kVoices, beat);
+        });
+      };
+      const auto in_chord = [&](int cand, Tick tick) {
+        return standsInDiminishedSixthChord(with(cand), voice, kVoices, tick);
+      };
+      const auto bare_tritone = [&](int cand, Tick tick) {
+        for (VoiceId other = 0; other < kVoices; ++other) {
+          const int pitch = other == voice ? -1 : pitch_at(other, tick);
+          if (pitch >= 0 && std::abs(cand - pitch) % 12 == interval::kTritone &&
+              !in_chord(cand, tick))
+            return true;
+        }
+        return false;
+      };
+      const auto bare_tritones = [&](int cand) {
+        std::vector<Tick> found;
+        for (Tick tick = last.start_tick; tick < end; tick += kTicksPerBeat / 8) {
+          if (bare_tritone(cand, tick))
+            found.push_back(tick);
+        }
+        return found;
+      };
+      if (std::any_of(beats.begin(), beats.end(), [&](Tick beat) { return in_chord(own, beat); })) {
+        ++tally->in_sixth_chord;
+        EXPECT_TRUE(bare_tritones(own).empty()) << where;
+      }
+      if (!stands(own))
+        continue;
+      ++tally->left;
+      const VoiceIntent intent = result.provenance[lines[voice][pos]].voice_intent;
+      if (intent != VoiceIntent::FigurationCarrier && intent != VoiceIntent::FortspinnungSpan) {
+        ++tally->kept[static_cast<std::size_t>(EndKept::Designed)];
+        continue;
+      }
+      const int before =
+          pos == 0 ? -1 : static_cast<int>(result.notes[lines[voice][pos - 1]].pitch);
+      const int after =
+          next.start_tick > end + 2 * kTicksPerBar ? -1 : static_cast<int>(next.pitch);
+      const KeyContext key = localKeyAt(harmony, last.start_tick);
+      const auto in_declared_chord = [&](int pitch, Tick tick) {
+        std::size_t count = 0;
+        const auto tones = chordPitchClasses(*rule_helpers::chordAt(harmony, tick), &count);
+        return std::find(tones.begin(), tones.begin() + count, pitch % 12) != tones.begin() + count;
+      };
+      const auto in_line = [&](int cand) {
+        return inKey(cand, key) &&
+               (last.start_tick % kTicksPerBar != 0 || in_declared_chord(cand, last.start_tick)) &&
+               (before < 0 || std::abs(cand - before) <= std::max(7, std::abs(own - before))) &&
+               (after < 0 || std::abs(after - cand) <= std::max(12, std::abs(after - own)));
+      };
+      const auto dissonates = [&](int cand) {
+        for (Tick beat : beats) {
+          for (VoiceId other = 0; other < kVoices; ++other) {
+            const int pitch = other == voice ? -1 : pitch_at(other, beat);
+            if (pitch >= 0 && !isConsonantPair(cand, pitch) && !in_chord(cand, beat) &&
+                (beat == last.start_tick || isConsonantPair(own, pitch)))
+              return true;
+          }
+        }
+        return false;
+      };
+      const auto motion = [&](int from, int into, Tick onset) {
+        int worst = kMotionRankClean;
+        for (VoiceId other = 0; other < kVoices && from >= 0 && into >= 0; ++other) {
+          if (other != voice)
+            worst = std::max(worst, perfectMotionRank(from, into, pitch_at(other, onset - 1),
+                                                      pitch_at(other, onset)));
+        }
+        return worst;
+      };
+      const auto augmented = [&](int cand) {
+        return (before >= 0 && isAugmentedStep(before, cand, harmony, last.start_tick) ? 1 : 0) +
+               (after >= 0 && isAugmentedStep(cand, after, harmony, next.start_tick) ? 1 : 0);
+      };
+      const auto accent_pairs = [&](int cand, Tick beat) {
+        const bool seventh = hasSeventh(rule_helpers::chordAt(harmony, beat)->quality);
+        const int bass = lowestSounding(with(cand), kVoices, beat);
+        int pairs = 0;
+        for (VoiceId other = 0; other < kVoices; ++other) {
+          const int pitch = other == voice ? -1 : pitch_at(other, beat);
+          if (pitch >= 0 &&
+              !rule_helpers::isBassSensitiveConsonance(static_cast<std::uint8_t>(cand),
+                                                       static_cast<std::uint8_t>(pitch),
+                                                       static_cast<std::uint8_t>(bass)) &&
+              !(seventh && in_declared_chord(cand, beat) && in_declared_chord(pitch, beat)))
+            ++pairs;
+        }
+        return pairs;
+      };
+      const auto bass_fourth = [&](int cand, Tick beat) {
+        const int bass = lowestSounding(with(cand), kVoices, beat);
+        for (VoiceId line = 0; line < kVoices; ++line) {
+          const int pitch = with(cand)(line, beat);
+          if (pitch >= 0 && (pitch - bass) % 12 == interval::kPerfect4th)
+            return true;
+        }
+        return false;
+      };
+      const auto refused_by = [&](int cand) {
+        if (!in_line(cand))
+          return EndKept::Line;
+        if (dissonates(cand))
+          return EndKept::Dissonance;
+        if (motion(before, cand, last.start_tick) > motion(before, own, last.start_tick) ||
+            motion(cand, after, next.start_tick) > motion(own, after, next.start_tick) ||
+            augmented(cand) > augmented(own))
+          return EndKept::Motion;
+        if (std::any_of(beats.begin(), beats.end(), [&](Tick beat) {
+              return rule_helpers::isStructuralAccent(harmony, beat) &&
+                     accent_pairs(cand, beat) > accent_pairs(own, beat);
+            }))
+          return EndKept::Accent;
+        const std::vector<Tick> tritones = bare_tritones(cand);
+        if (std::any_of(
+                beats.begin(), beats.end(),
+                [&](Tick beat) { return bass_fourth(cand, beat) && !bass_fourth(own, beat); }) ||
+            std::any_of(tritones.begin(), tritones.end(),
+                        [&](Tick tick) { return !bare_tritone(own, tick); }))
+          return EndKept::NewFault;
+        return stands(cand) ? EndKept::StaysOnFourth : EndKept::Curable;
+      };
+      // The end is kept by the condition its best replacement breaks.
+      EndKept reason = EndKept::Line;
+      int best = -1;
+      for (int cand = kLowest[voice]; cand <= kHighest[voice]; ++cand) {
+        const EndKept refusal = cand == own ? EndKept::Line : refused_by(cand);
+        if (refusal > reason) {
+          reason = refusal;
+          best = cand;
+        }
+      }
+      ++tally->kept[static_cast<std::size_t>(reason)];
+      EXPECT_NE(reason, EndKept::Curable) << where << " " << own << " could be " << best;
+    }
+  }
+}
+
+void expectEveryLineEndNamed(const LineEndTally& tally, FormType form) {
+  const auto kept = [&](EndKept reason) { return tally.kept[static_cast<std::size_t>(reason)]; };
+  std::printf(
+      "[line-end] %-20s seeds=1-%u ends=%zu sixth-chord=%zu left=%zu (designed=%zu line=%zu "
+      "dissonance=%zu "
+      "motion=%zu accent=%zu new-fault=%zu on-fourth=%zu curable=%zu)\n",
+      formTypeToString(form), kSeedCount, tally.ends, tally.in_sixth_chord, tally.left,
+      kept(EndKept::Designed), kept(EndKept::Line), kept(EndKept::Dissonance),
+      kept(EndKept::Motion), kept(EndKept::Accent), kept(EndKept::NewFault),
+      kept(EndKept::StaysOnFourth), kept(EndKept::Curable));
+  std::size_t named = 0;
+  for (std::size_t count : tally.kept)
+    named += count;
+  EXPECT_GT(tally.ends, 0u) << formTypeToString(form);
+  EXPECT_GT(tally.in_sixth_chord, 0u) << formTypeToString(form);
+  EXPECT_GT(tally.left, 0u) << formTypeToString(form);
+  EXPECT_EQ(tally.left, named) << formTypeToString(form);
+  EXPECT_EQ(kept(EndKept::Curable), 0u) << formTypeToString(form);
+}
+
+// The bars the lowest line opens after a middle entry of its own that reaches the middle voice's
+// floor, where their chord declares a seventh.
+struct RaisedEntryTally {
+  std::size_t examined = 0;
+  std::size_t on_seventh = 0;  ///< Of those, bars the line opens on the seventh.
+  std::size_t left = 0;        ///< Of those, sevenths that do not go down by step next.
+  std::string sites;
+};
+
+// An entry set this high ends high as well, and the figuration after it takes its last tone over
+// into the next bar. Where that tone is the seventh of the bar's chord it goes down by step.
+void judgeRaisedEntries(const ComposeResult& result, const HarmonicPlan& harmony,
+                        const std::string& cell_name, RaisedEntryTally* tally) {
+  constexpr VoiceId kLowestLine = 2;
+  constexpr int kMiddleFloor = 51;
+  constexpr Tick kEntrySpan = 4 * kTicksPerBar;
+  std::vector<std::size_t> line;
+  for (std::size_t idx = 0; idx < result.notes.size(); ++idx) {
+    if (result.notes[idx].voice == kLowestLine)
+      line.push_back(idx);
+  }
+  std::sort(line.begin(), line.end(), [&](std::size_t before, std::size_t after) {
+    return result.notes[before].start_tick < result.notes[after].start_tick;
+  });
+  const auto in_entry = [&](std::size_t pos) {
+    return result.provenance[line[pos]].voice_intent == VoiceIntent::MiddleEntryCarrier;
+  };
+  for (std::size_t pos = 1; pos < line.size(); ++pos) {
+    const NoteEvent& head = result.notes[line[pos]];
+    if (head.start_tick % kTicksPerBar != 0 || !in_entry(pos - 1) ||
+        result.provenance[line[pos]].voice_intent != VoiceIntent::FigurationCarrier)
+      continue;
+    bool raised = false;
+    for (std::size_t back = pos;
+         back-- > 0 && in_entry(back) &&
+         result.notes[line[back]].start_tick + kEntrySpan >= head.start_tick;)
+      raised = raised || result.notes[line[back]].pitch == kMiddleFloor;
+    const ChordEvent* chord = rule_helpers::chordAt(harmony, head.start_tick);
+    if (!raised || chord == nullptr || !hasSeventh(chord->quality))
+      continue;
+    ++tally->examined;
+    if (head.pitch % 12 != (chord->root_pc + seventhOffset(chord->quality)) % 12)
+      continue;
+    ++tally->on_seventh;
+    std::size_t next = pos + 1;
+    while (next < line.size() && result.notes[line[next]].pitch == head.pitch)
+      ++next;
+    const int fall = next < line.size() ? static_cast<int>(head.pitch) -
+                                              static_cast<int>(result.notes[line[next]].pitch)
+                                        : 0;
+    if (fall != 1 && fall != 2) {
+      ++tally->left;
+      tally->sites += cell_name + " tick " + std::to_string(head.start_tick) + "\n";
+    }
+  }
+}
+
 // --- Length axis -------------------------------------------------------------
 //
 // The sweep above composes every form at its natural length, and that one
@@ -2724,7 +3015,10 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // successions 503287 -> 502144.
     // A seventh in the bass is prepared, steps down or gives way to another tone:
     // fourths held 721 -> 705, successions 502144 -> 502158.
-    {FormType::Fugue, 0, 0, 103, 158, 0, 0, 4, 3, 0, 502158, {705, 79, 75, 40}},
+    // A middle entry no octave fits takes the nearer one, and a line that stops moves off a
+    // fourth over the bass where it can:
+    // hidden 103 -> 86, fourths held 705 -> 602, successions 502158 -> 502183.
+    {FormType::Fugue, 0, 0, 86, 158, 0, 0, 4, 3, 0, 502183, {602, 79, 75, 40}},
     // The fugue half carries the same choices and the prelude half adds no true
     // parallel of its own at any length. Its hidden column is the one that rises
     // with the beat anchor's contrary tier reaching past the bar head, and the
@@ -2858,7 +3152,11 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // successions 646166 -> 645729.
     // A seventh in the bass is prepared, steps down or gives way to another tone:
     // fourths held 472 -> 464, successions 645729 -> 645732.
-    {FormType::PreludeAndFugue, 0, 0, 121, 111, 0, 0, 4, 3, 0, 645732, {464, 56, 87, 26}},
+    // A middle entry no octave fits takes the nearer one, and a line that stops moves off a
+    // fourth over the bass where it can:
+    // hidden 121 -> 111, fourths held 464 -> 428, successions 645732 -> 645746. One count rises,
+    // battuta 111 -> 112: severe F sharp minor, 128 bars, seed 6, bar 54, a hidden octave before.
+    {FormType::PreludeAndFugue, 0, 0, 111, 112, 0, 0, 4, 3, 0, 645746, {428, 56, 87, 26}},
 }};
 
 // Sweeps `entry`'s form at every shipped length and compares it against the row's pins.
@@ -2870,9 +3168,13 @@ void expectPinnedCountsAtEveryLength(const LengthCeiling& entry) {
   std::size_t worst_battuta = 0;
   std::size_t worst_anti = 0;
   BassFourthCounts bass_fourths;
-  // The forms whose tails before a rest answer for the dissonance they leave.
-  const bool reads_tails = entry.form == FormType::Fugue || entry.form == FormType::PreludeAndFugue;
+  // The rules for a line's tail before a rest, and for the bar after a raised entry, are stated for
+  // these two forms only.
+  const bool judges_tails =
+      entry.form == FormType::Fugue || entry.form == FormType::PreludeAndFugue;
   HeldDissonances held;
+  LineEndTally line_ends;
+  RaisedEntryTally raised_entries;
   test::ShippedSurface slice;
   slice.forms = {entry.form};
   slice.lengths = test::LengthAxis::Shipped;
@@ -2891,13 +3193,24 @@ void expectPinnedCountsAtEveryLength(const LengthCeiling& entry) {
                                         gate.composed.notes};
         bass_fourths.add(
             countUnresolvedBassFourths(gate.shipped.notes, gate.shipped.provenance, &six_four));
-        if (reads_tails)
+        if (judges_tails) {
           held.add(gate.composed, test::cellName(shipped_cell));
+          judgeLineEnds(gate.composed, gate.fixture.harmony, test::cellName(shipped_cell),
+                        &line_ends);
+          judgeRaisedEntries(gate.composed, gate.fixture.harmony, test::cellName(shipped_cell),
+                             &raised_entries);
+        }
       });
-  if (reads_tails) {
+  if (judges_tails) {
     held.print(entry.form, "every length", kSeedCount);
     EXPECT_GT(held.total, 0u) << formTypeToString(entry.form);
     EXPECT_EQ(held.left, 0u) << held.sites;
+    expectEveryLineEndNamed(line_ends, entry.form);
+    std::printf("[raised-entry] %-20s seeds=1-%u examined=%zu on-seventh=%zu left=%zu\n",
+                formTypeToString(entry.form), kSeedCount, raised_entries.examined,
+                raised_entries.on_seventh, raised_entries.left);
+    EXPECT_GT(raised_entries.examined, 0u) << formTypeToString(entry.form);
+    EXPECT_EQ(raised_entries.left, 0u) << raised_entries.sites;
   }
   std::printf(
       "[counterpoint/length] %-20s structural=%zu par5=%zu par8=%zu hidden=%zu "
