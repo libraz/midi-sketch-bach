@@ -5,6 +5,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -2844,6 +2845,637 @@ HarnessFixture buildGroundVariationForm(const ResolvedRequest& req, int cycle_ba
   return out;
 }
 
+/// @brief A cadence figure and the top line it is voiced against, as they would ship.
+struct CadenceDesign {
+  SuspensionPattern pattern;
+  int accented_pitch = 0;  ///< The top's tone over the suspension.
+  /// The top is also revoiced on the preparation beat, and every tone from the resolution
+  /// on moves by `landing_offset`.
+  bool joint = false;
+  int preparation_pitch = 0;
+  int landing_offset = 0;
+  /// The chord that must be declared a seventh to admit the preparation; -1 for none.
+  std::ptrdiff_t seventh_event = -1;
+};
+
+/// @brief `notes` of the top line as `design` voices them.
+std::vector<MaterialNote> voicedTop(const std::vector<MaterialNote>& notes,
+                                    const CadenceDesign& design) {
+  const Tick preparation_tick = design.pattern.preparation_tick;
+  const Tick suspension_tick = design.pattern.suspension_tick;
+  const Tick resolution_tick = design.pattern.resolution_tick;
+  std::vector<MaterialNote> rewritten;
+  rewritten.reserve(notes.size() + 2);
+  for (const MaterialNote& note : notes) {
+    const Tick note_end = note.start_tick + note.duration;
+    if (!design.joint) {
+      if (note.start_tick > suspension_tick || suspension_tick >= note_end) {
+        rewritten.push_back(note);
+        continue;
+      }
+      if (note.start_tick < suspension_tick) {
+        MaterialNote before = note;
+        before.duration = suspension_tick - note.start_tick;
+        rewritten.push_back(before);
+      }
+      MaterialNote accented = note;
+      accented.start_tick = suspension_tick;
+      accented.duration = std::min(note_end, resolution_tick) - suspension_tick;
+      accented.pitch = static_cast<std::uint8_t>(design.accented_pitch);
+      rewritten.push_back(accented);
+      if (note_end > resolution_tick) {
+        MaterialNote after = note;
+        after.start_tick = resolution_tick;
+        after.duration = note_end - resolution_tick;
+        rewritten.push_back(after);
+      }
+      continue;
+    }
+    std::array<Tick, 5> cuts = {note.start_tick, note_end, note_end, note_end, note_end};
+    std::size_t cut_count = 2;
+    for (const Tick boundary : {preparation_tick, suspension_tick, resolution_tick}) {
+      if (note.start_tick < boundary && boundary < note_end)
+        cuts[cut_count++] = boundary;
+    }
+    if (cut_count > 2) {
+      std::sort(cuts.begin(), cuts.begin() + static_cast<std::ptrdiff_t>(cut_count));
+      cut_count = static_cast<std::size_t>(
+          std::unique(cuts.begin(), cuts.begin() + static_cast<std::ptrdiff_t>(cut_count)) -
+          cuts.begin());
+    }
+    for (std::size_t segment = 0; segment + 1 < cut_count; ++segment) {
+      MaterialNote part = note;
+      part.start_tick = cuts[segment];
+      part.duration = cuts[segment + 1] - cuts[segment];
+      const Tick midpoint = part.start_tick + part.duration / 2;
+      if (design.joint && midpoint >= preparation_tick && midpoint < suspension_tick &&
+          note.start_tick <= preparation_tick && preparation_tick < note_end)
+        part.pitch = static_cast<std::uint8_t>(design.preparation_pitch);
+      else if (midpoint >= suspension_tick && midpoint < resolution_tick &&
+               note.start_tick <= suspension_tick && suspension_tick < note_end)
+        part.pitch = static_cast<std::uint8_t>(design.accented_pitch);
+      else if (design.joint && midpoint >= resolution_tick)
+        part.pitch =
+            static_cast<std::uint8_t>(static_cast<int>(note.pitch) + design.landing_offset);
+      rewritten.push_back(part);
+    }
+  }
+  return rewritten;
+}
+
+/// @brief Search the suspension over the head of `sus_bar` in the middle line of the
+///        finished score. Nothing is written.
+/// @param out The score, with every cadence installed so far.
+/// @param req The resolved request.
+/// @param plan One chord for each bar of the cycle.
+/// @param manual_ceiling Highest tone the top may take.
+/// @param sus_bar The cadence bar.
+/// @return The first design admitted, or none.
+std::optional<CadenceDesign> designCadence(const HarnessFixture& out, const ResolvedRequest& req,
+                                           const std::vector<CycleBar>& plan, int manual_ceiling,
+                                           int sus_bar) {
+  const Tick suspension_tick = static_cast<Tick>(sus_bar) * kTicksPerBar34;
+  const Tick preparation_tick = suspension_tick - kTicksPerBeat;
+  const Tick resolution_tick = suspension_tick + kTicksPerBeat;
+  const Tick period = out.material.passacaglia_ground_period;
+  const auto groundPitchAt = [&](Tick tick) {
+    return soundingMaterialPitch(out.material.passacaglia_ground,
+                                 period == 0 ? tick : tick % period);
+  };
+  const auto upperPitchAt = [&](Tick tick) {
+    int pitch = -1;
+    for (const auto& variation : out.material.passacaglia_variations) {
+      const int candidate = soundingMaterialPitch(variation.notes, tick);
+      if (candidate >= 0)
+        pitch = candidate;
+    }
+    return pitch;
+  };
+  // The latest V0 onset strictly before a tick. The union-onset reading pairs
+  // the last tone that sounded with the next one that starts, so a running
+  // figuration must be sampled at its own onsets -- reading V0 one tick back
+  // returns the tone it is still holding, which is a different pair.
+  // `onset_tick`, when given, receives where that onset falls -- the caller
+  // needs it to tell an onset the suspension rewrite will overwrite from one
+  // the running figuration keeps.
+  const auto upperOnsetBefore = [&](Tick tick, Tick* onset_tick) {
+    int pitch = -1;
+    Tick best = 0;
+    for (const auto& variation : out.material.passacaglia_variations) {
+      for (const MaterialNote& note : variation.notes) {
+        if (note.start_tick < tick && (pitch < 0 || note.start_tick >= best)) {
+          best = note.start_tick;
+          pitch = static_cast<int>(note.pitch);
+        }
+      }
+    }
+    if (onset_tick != nullptr)
+      *onset_tick = best;
+    return pitch;
+  };
+  const auto upperOnsetAfter = [&](Tick tick, Tick* onset_tick) {
+    int pitch = -1;
+    Tick earliest = std::numeric_limits<Tick>::max();
+    for (const auto& variation : out.material.passacaglia_variations) {
+      for (const MaterialNote& note : variation.notes) {
+        if (note.start_tick > tick && note.start_tick < earliest) {
+          earliest = note.start_tick;
+          pitch = static_cast<int>(note.pitch);
+        }
+      }
+    }
+    if (onset_tick != nullptr && pitch >= 0)
+      *onset_tick = earliest;
+    return pitch;
+  };
+  const auto counterOnsetBefore = [&](Tick tick) {
+    int pitch = -1;
+    Tick best = 0;
+    for (const TrioVoiceLine& line : out.material.trio_voices) {
+      for (const MaterialNote& note : line.notes) {
+        if (note.start_tick < tick && (pitch < 0 || note.start_tick >= best)) {
+          best = note.start_tick;
+          pitch = static_cast<int>(note.pitch);
+        }
+      }
+    }
+    return pitch;
+  };
+  const int bass_prep = groundPitchAt(preparation_tick);
+  const int bass_sus = groundPitchAt(suspension_tick);
+  const int bass_res = groundPitchAt(resolution_tick);
+  const int original_upper_prep = upperPitchAt(preparation_tick);
+  const int original_upper_sus = upperPitchAt(suspension_tick);
+  const int original_upper_res = upperPitchAt(resolution_tick);
+  const int previous_upper_head = upperPitchAt(suspension_tick - kTicksPerBar34);
+  const int previous_ground = groundPitchAt(suspension_tick - kTicksPerBar34);
+  // The bar the suspension resolves into is read for the same reason its
+  // approach is. The rewrite replaces the V0 tone AT this bar head, so it
+  // decides two motions against the ground, not one, and a tone vetted only
+  // on the way in is free to leave in perfect motion with the bass. Every
+  // cycle cadence has a bar after it that states the ground again.
+  const int next_upper_head = upperPitchAt(suspension_tick + kTicksPerBar34);
+  const int next_ground = groundPitchAt(suspension_tick + kTicksPerBar34);
+  // The bar-head chain above reads the ground at the grain a whole-bar ground
+  // moves at. A cycle that states the ground in quarters moves three times
+  // inside that span, and the pair a listener hears -- the pair the audit
+  // samples -- is the figuration's own last onset against the ground sounding
+  // under it, one beat back. The ground-parallel scrub already vetted that
+  // onset at beat grain, but this rewrite lands after it and replaces the tone
+  // it approved, so the beat-grain reference has to be re-read here or the
+  // suspension is free to walk into the ground in fifths.
+  Tick prior_upper_onset = 0;
+  const int prior_upper = upperOnsetBefore(suspension_tick, &prior_upper_onset);
+  const int prior_upper_ground = prior_upper >= 0 ? groundPitchAt(prior_upper_onset) : -1;
+  int upper_window_min = 127;
+  for (const auto& variation : out.material.passacaglia_variations) {
+    for (const MaterialNote& note : variation.notes) {
+      if (note.start_tick < resolution_tick + kTicksPerBeat &&
+          note.start_tick + note.duration > preparation_tick)
+        upper_window_min = std::min(upper_window_min, static_cast<int>(note.pitch));
+    }
+  }
+  const CycleBar& suspension_chord =
+      plan[static_cast<std::size_t>(sus_bar % kPassacagliaCycleBars)];
+  const detail::ChordSpec suspension_spec{suspension_chord.root_pc, suspension_chord.minor,
+                                          suspension_chord.seventh};
+  const CycleBar& preparation_chord =
+      plan[static_cast<std::size_t>((sus_bar + kPassacagliaCycleBars - 1) % kPassacagliaCycleBars)];
+  const detail::ChordSpec preparation_spec{preparation_chord.root_pc, preparation_chord.minor,
+                                           preparation_chord.seventh};
+  const int chord_third = suspension_chord.minor ? 3 : 4;
+  const std::array<int, 3> chord_pcs = {suspension_chord.root_pc,
+                                        (suspension_chord.root_pc + chord_third) % 12,
+                                        (suspension_chord.root_pc + 7) % 12};
+  const detail::PcMask suspension_chord_pcs =
+      rule_helpers::chordPcsAt(out.harmony, suspension_tick);
+  // The V0 tone under the suspension is searched over a full octave, not just
+  // the fifth around the figuration's own landing: the suspended dissonance
+  // must be consonant with it, and the same chord tone taken an octave lower
+  // is a normal cadential register choice that often clears a tritone the
+  // near octave cannot. Ascending distance keeps the figuration's own tone
+  // first, so a cadence that already works is left alone.
+  //
+  // The pattern's own three tones never form a true parallel with the
+  // figuration: a close that admits no parallel-free suspension goes without
+  // one. The closing cadence's last pass relaxes only the departure into the
+  // next bar head, where it may spend a hidden perfect to keep its dissonance;
+  // an interior cycle cadence is one of several identical closes and takes the
+  // figure only when it is clean.
+  const bool closing_cadence = sus_bar == static_cast<int>(req.bars) - 2;
+  // Leading passes also refuse the anti-parallel, the firmer of the two
+  // contrary-motion faults: first with the battuta, then -- at the close --
+  // trading it for the battuta. The passes after them are the ones above.
+  struct Pass {
+    bool refuse_anti;
+    bool refuse_battuta;
+    int strict_pass;
+  };
+  static constexpr Pass kInteriorPasses[] = {{true, true, 0}, {false, true, 0}};
+  static constexpr Pass kClosingPasses[] = {
+      {true, true, 0}, {true, false, 0}, {false, true, 0}, {false, false, 1}};
+  struct Attempt {
+    int preparation_pitch;
+    int landing_offset;
+    Pass pass;
+    bool clean_joint;
+    bool require_leading_tone = false;
+  };
+  const auto hasSingleBeatTone = [&](Tick tick) {
+    int overlapping = 0;
+    bool covers_beat = false;
+    for (const PassacagliaVariation& variation : out.material.passacaglia_variations) {
+      for (const MaterialNote& note : variation.notes) {
+        const Tick note_end = note.start_tick + note.duration;
+        if (note.start_tick < tick + kTicksPerBeat && note_end > tick) {
+          ++overlapping;
+          covers_beat = note.start_tick == tick && note_end == tick + kTicksPerBeat;
+        }
+      }
+    }
+    return overlapping == 1 && covers_beat;
+  };
+  const bool canJointlyRevoice =
+      closing_cadence && hasSingleBeatTone(preparation_tick) && hasSingleBeatTone(suspension_tick);
+  std::vector<int> preparation_pitches{original_upper_prep};
+  if (canJointlyRevoice) {
+    const int preparation_third = preparation_chord.minor ? 3 : 4;
+    const std::array<int, 4> preparation_pcs = {
+        preparation_chord.root_pc, (preparation_chord.root_pc + preparation_third) % 12,
+        (preparation_chord.root_pc + 7) % 12,
+        detail::chordSeventhPc(
+            detail::ChordSpec{preparation_chord.root_pc, preparation_chord.minor, true})};
+    const int preparation_tones = preparation_chord.seventh ? 4 : 3;
+    for (int displacement = 1; displacement <= 12; ++displacement) {
+      for (int direction : {1, -1}) {
+        const int candidate = original_upper_prep + direction * displacement;
+        if (candidate < 60 || candidate > manual_ceiling)
+          continue;
+        const int pitch_class = ((candidate % 12) + 12) % 12;
+        bool chord_tone = false;
+        for (int tone = 0; tone < preparation_tones; ++tone)
+          chord_tone |= pitch_class == preparation_pcs[static_cast<std::size_t>(tone)];
+        if (chord_tone)
+          preparation_pitches.push_back(candidate);
+      }
+    }
+  }
+
+  const Tick piece_end = static_cast<Tick>(req.bars) * kTicksPerBar34;
+  const int original_final = [&]() {
+    for (const PassacagliaVariation& variation : out.material.passacaglia_variations) {
+      if (variation.end_tick == piece_end)
+        return soundingMaterialPitch(variation.notes, piece_end - kTicksPerBar34);
+    }
+    return -1;
+  }();
+  const int trill_reach = ((original_upper_res % 12) + 12) % 12 == 2 ? 2 : 1;
+  std::vector<Attempt> attempts;
+  if (closing_cadence) {
+    static constexpr int kLandingOffsets[] = {0, -12, 12};
+    if (canJointlyRevoice) {
+      for (const int preparation_pitch : preparation_pitches) {
+        for (const int landing_offset : kLandingOffsets) {
+          const int landing = original_upper_res + landing_offset;
+          const int final_tone = original_final + landing_offset;
+          const int trill_upper = landing + trill_reach;
+          if (landing < 60 || landing > manual_ceiling || final_tone < 60 ||
+              final_tone > manual_ceiling || trill_upper > manual_ceiling)
+            continue;
+          attempts.push_back({preparation_pitch, landing_offset, kClosingPasses[0], true});
+        }
+      }
+    }
+    // Preserve the former relaxed closing choices after every clean joint
+    // voicing has been tried with the authored preparation and landing.
+    for (std::size_t pass = 0; pass < sizeof(kClosingPasses) / sizeof(kClosingPasses[0]); ++pass)
+      attempts.push_back({original_upper_prep, 0, kClosingPasses[pass], false});
+  } else {
+    for (const Pass& pass : kInteriorPasses)
+      attempts.push_back({original_upper_prep, 0, pass, false});
+  }
+  // The closing dominant must sound its leading tone above the bass, so the
+  // close first offers every attempt only a pattern that keeps one there, and
+  // only then the same attempts without that demand -- within each strictness
+  // level, so a pass that tolerates a true parallel still comes last.
+  if (closing_cadence) {
+    const std::size_t plain_count = attempts.size();
+    for (std::size_t idx = 0; idx < plain_count; ++idx) {
+      attempts.push_back(attempts[idx]);
+      attempts[idx].require_leading_tone = true;
+    }
+    std::stable_sort(attempts.begin(), attempts.end(), [](const Attempt& lhs, const Attempt& rhs) {
+      if (lhs.pass.strict_pass != rhs.pass.strict_pass)
+        return lhs.pass.strict_pass < rhs.pass.strict_pass;
+      return lhs.require_leading_tone && !rhs.require_leading_tone;
+    });
+  }
+  // The one test the closing suspension passes: the resolution is a tone of
+  // the declared chord it resolves under, neither dissonant tone nor
+  // resolution spells an augmented or diminished interval (leading tone
+  // against the minor third) with V0, and -- when asked -- a non-bass voice
+  // sounds the leading tone over the closing dominant. An interior cycle
+  // cadence resolves into the next statement of the ground rather than the
+  // final tonic, and keeps the prepared 7-6 the minor grounds allow there.
+  const detail::PcMask resolution_chord_pcs =
+      rule_helpers::chordPcsAt(out.harmony, resolution_tick);
+  const Tick dominant_end = suspension_tick + kTicksPerBar34;
+  const auto closingSuspensionFits = [&](const SuspensionPattern& suspension, int upper_sus,
+                                         const Attempt& attempt) {
+    if (!closing_cadence)
+      return true;
+    const auto pc_of = [](int pitch) { return ((pitch % 12) + 12) % 12; };
+    // C-tonic frame: the leading tone is the major seventh above the tonic.
+    const auto leading = [&](int pitch) { return pc_of(pitch) == interval::kMajor7th; };
+    const auto misspelled = [&](int lhs, int rhs) {
+      return (leading(lhs) && pc_of(rhs) == interval::kMinor3rd) ||
+             (leading(rhs) && pc_of(lhs) == interval::kMinor3rd);
+    };
+    if (resolution_chord_pcs != 0 &&
+        (resolution_chord_pcs & (1u << pc_of(suspension.resolution_pitch))) == 0u)
+      return false;
+    if (misspelled(suspension.suspension_pitch, upper_sus))
+      return false;
+    bool heard = leading(suspension.suspension_pitch) || leading(suspension.resolution_pitch) ||
+                 leading(upper_sus);
+    for (const PassacagliaVariation& variation : out.material.passacaglia_variations) {
+      for (const MaterialNote& note : variation.notes) {
+        const Tick note_end = note.start_tick + note.duration;
+        if (note_end <= resolution_tick || note.start_tick >= dominant_end)
+          continue;
+        const int shifted =
+            static_cast<int>(note.pitch) + (attempt.clean_joint ? attempt.landing_offset : 0);
+        if (note.start_tick < resolution_tick + kTicksPerBeat &&
+            misspelled(suspension.resolution_pitch, shifted))
+          return false;
+        heard = heard || leading(shifted);
+      }
+    }
+    return heard || !attempt.require_leading_tone;
+  };
+
+  const auto lowerPitchAt = [&](Tick tick) {
+    int lower = groundPitchAt(tick);
+    for (const TrioVoiceLine& line : out.material.trio_voices) {
+      const int pitch = soundingMaterialPitch(line.notes, tick);
+      lower = std::max(lower, pitch);
+    }
+    for (const CodaDecl& coda : out.material.coda_extensions) {
+      const int pitch = soundingMaterialPitch(coda.notes, tick);
+      lower = std::max(lower, pitch);
+    }
+    return lower;
+  };
+
+  for (const Attempt& attempt : attempts) {
+    const int upper_prep = attempt.preparation_pitch;
+    const int upper_res = original_upper_res + attempt.landing_offset;
+    const bool refuse_anti = attempt.pass.refuse_anti;
+    const bool refuse_battuta = attempt.pass.refuse_battuta;
+    const int strict_pass = attempt.pass.strict_pass;
+    const int candidate_prior_upper =
+        attempt.clean_joint && prior_upper_onset == preparation_tick ? upper_prep : prior_upper;
+    const int candidate_next_upper_head = attempt.clean_joint && next_upper_head >= 0
+                                              ? next_upper_head + attempt.landing_offset
+                                              : next_upper_head;
+    Tick preceding_prep_onset = 0;
+    const int preceding_prep_upper = upperOnsetBefore(preparation_tick, &preceding_prep_onset);
+    const int preceding_prep_ground =
+        preceding_prep_upper >= 0 ? groundPitchAt(preceding_prep_onset) : -1;
+    for (int distance = 0; distance <= 12; ++distance) {
+      for (int direction : {1, -1}) {
+        if (distance == 0 && direction < 0)
+          continue;
+        const int upper_sus = original_upper_sus + direction * distance;
+        const int pc = ((upper_sus % 12) + 12) % 12;
+        // The close sits over the declared closing dominant, whose bass may be
+        // its fifth; an interior cadence reads the cycle plan's own bar chord.
+        const bool chord_tone =
+            closing_cadence ? (suspension_chord_pcs & detail::pcBit(pc)) != 0
+                            : (pc == chord_pcs[0] || pc == chord_pcs[1] || pc == chord_pcs[2]);
+        if (upper_sus < 60 || upper_sus > manual_ceiling || !chord_tone)
+          continue;
+        if (attempt.clean_joint && preceding_prep_upper >= 0 && preceding_prep_ground >= 0 &&
+            (formsPerfectParallel(preceding_prep_upper, upper_prep, preceding_prep_ground,
+                                  bass_prep) ||
+             formsAntiParallelPerfect(preceding_prep_upper, upper_prep, preceding_prep_ground,
+                                      bass_prep) ||
+             formsBattuta(preceding_prep_upper, upper_prep, preceding_prep_ground, bass_prep)))
+          continue;
+        if (previous_upper_head >= 0 && previous_ground >= 0 &&
+            formsPerfectParallel(previous_upper_head, upper_sus, previous_ground, bass_sus))
+          continue;
+        if (candidate_prior_upper >= 0 && prior_upper_ground >= 0 &&
+            formsPerfectParallel(candidate_prior_upper, upper_sus, prior_upper_ground, bass_sus))
+          continue;
+        // The hidden perfect is refused on the first pass only. An interior
+        // cycle never reaches the second pass and so always honours it; the
+        // close may spend a hidden perfect to keep its dissonance, but never a
+        // true parallel.
+        if (candidate_next_upper_head >= 0 && next_ground >= 0 &&
+            (strict_pass == 0
+                 ? formsPerfectParallel(upper_sus, candidate_next_upper_head, bass_sus, next_ground)
+                 : isStrictParallelPerfect(upper_sus, candidate_next_upper_head, bass_sus,
+                                           next_ground)))
+          continue;
+        // The same three motions can arrive on a unison the contrary way as
+        // readily as they can approach a perfect interval in similar motion,
+        // and against a bass that cannot move there is no second chance to
+        // avoid it. Held to the first pass for the reason the departure check
+        // is: it is the cheapest class the reference corpus prices, and a
+        // closing cadence with no accented dissonance is worth less than one
+        // that arrives carrying a battuta.
+        const auto contraryFault = [refuse_anti, refuse_battuta](int upper_from, int upper_to,
+                                                                 int bass_from, int bass_to) {
+          return upper_from >= 0 && bass_from >= 0 &&
+                 ((refuse_battuta && formsBattuta(upper_from, upper_to, bass_from, bass_to)) ||
+                  (refuse_anti &&
+                   formsAntiParallelPerfect(upper_from, upper_to, bass_from, bass_to)));
+        };
+        if (contraryFault(previous_upper_head, upper_sus, previous_ground, bass_sus) ||
+            contraryFault(candidate_prior_upper, upper_sus, prior_upper_ground, bass_sus) ||
+            (candidate_next_upper_head >= 0 && next_ground >= 0 &&
+             contraryFault(upper_sus, candidate_next_upper_head, bass_sus, next_ground)))
+          continue;
+        bool creates_augmented_second = false;
+        if (req.mode == detail::Mode::Minor) {
+          const auto formsAugmentedSecond = [&](int a, int b) {
+            return detail::isAugmentedSecondClass(a, b, 0, req.mode);
+          };
+          if (attempt.clean_joint && preceding_prep_upper >= 0 &&
+              formsAugmentedSecond(preceding_prep_upper, upper_prep))
+            creates_augmented_second = true;
+          for (const auto& variation : out.material.passacaglia_variations) {
+            for (std::size_t i = 0; i < variation.notes.size(); ++i) {
+              const MaterialNote& note = variation.notes[i];
+              if (note.start_tick > suspension_tick ||
+                  suspension_tick >= note.start_tick + note.duration)
+                continue;
+              int melody_previous = i > 0 ? variation.notes[i - 1].pitch : -1;
+              int melody_next = i + 1 < variation.notes.size() ? variation.notes[i + 1].pitch : -1;
+              if (attempt.clean_joint && i > 0 &&
+                  variation.notes[i - 1].start_tick == preparation_tick)
+                melody_previous = upper_prep;
+              if (attempt.clean_joint && melody_next >= 0 &&
+                  variation.notes[i + 1].start_tick >= resolution_tick)
+                melody_next += attempt.landing_offset;
+              creates_augmented_second |=
+                  (melody_previous >= 0 && formsAugmentedSecond(melody_previous, upper_sus)) ||
+                  (melody_next >= 0 && formsAugmentedSecond(upper_sus, melody_next));
+            }
+          }
+        }
+        if (creates_augmented_second)
+          continue;
+        const int next_upper_onset = upperOnsetAfter(resolution_tick, nullptr);
+        const int shifted_next_upper =
+            next_upper_onset < 0 ? -1 : next_upper_onset + attempt.landing_offset;
+        const int trill_upper = upper_res + trill_reach;
+        const int final_upper = original_final + attempt.landing_offset;
+        int candidate_window_min = upper_window_min;
+        if (attempt.clean_joint) {
+          std::vector<Tick> sample_ticks{preparation_tick, suspension_tick, resolution_tick};
+          for (const PassacagliaVariation& variation : out.material.passacaglia_variations) {
+            for (const MaterialNote& note : variation.notes) {
+              if (preparation_tick <= note.start_tick &&
+                  note.start_tick < resolution_tick + kTicksPerBeat)
+                sample_ticks.push_back(note.start_tick);
+            }
+          }
+          candidate_window_min = organ_range::kManualHigh;
+          for (const Tick sample : sample_ticks) {
+            int pitch = upperPitchAt(sample);
+            if (sample == preparation_tick)
+              pitch = upper_prep;
+            else if (sample == suspension_tick)
+              pitch = upper_sus;
+            else if (sample >= resolution_tick && pitch >= 0)
+              pitch += attempt.landing_offset;
+            if (pitch >= 0)
+              candidate_window_min = std::min(candidate_window_min, pitch);
+          }
+        }
+        if (attempt.clean_joint &&
+            ((preceding_prep_upper >= 0 && std::abs(upper_prep - preceding_prep_upper) > 7) ||
+             std::abs(upper_sus - upper_prep) > 7 || std::abs(upper_res - upper_sus) > 7 ||
+             (shifted_next_upper >= 0 && std::abs(shifted_next_upper - upper_res) > 7) ||
+             std::abs(trill_upper - upper_sus) > 7 ||
+             upper_prep <= lowerPitchAt(preparation_tick) ||
+             upper_sus <= lowerPitchAt(suspension_tick) ||
+             upper_res <= lowerPitchAt(resolution_tick) ||
+             trill_upper <= lowerPitchAt(resolution_tick) ||
+             final_upper <= lowerPitchAt(piece_end - kTicksPerBar34)))
+          continue;
+        const int ceiling = std::min({upper_prep, upper_sus, upper_res, candidate_window_min}) - 1;
+        for (SuspensionType type :
+             {SuspensionType::Sus4_3, SuspensionType::Sus7_6, SuspensionType::Sus9_8}) {
+          SuspensionPattern suspension;
+          if (!designUpperSuspension(
+                  type, preparation_tick, suspension_tick, resolution_tick,
+                  /*voice=*/1, static_cast<std::uint8_t>(bass_prep),
+                  static_cast<std::uint8_t>(bass_sus), static_cast<std::uint8_t>(bass_res),
+                  static_cast<std::uint8_t>(upper_prep), static_cast<std::uint8_t>(upper_sus),
+                  static_cast<std::uint8_t>(upper_res),
+                  /*band_lo=*/std::max({bass_prep, bass_sus, bass_res}) + 1, ceiling, req.mode,
+                  &suspension, &suspension_spec, &preparation_spec,
+                  /*allow_prepared_seventh=*/closing_cadence))
+            continue;
+          // A preparation dissonant over its bass is the seventh of ii; it is
+          // admitted only where the plan's chord there can declare it.
+          const ChordEvent* preparation_event = nullptr;
+          for (const ChordEvent& event : out.harmony.chords) {
+            if (event.start_tick <= preparation_tick)
+              preparation_event = &event;
+          }
+          const bool prepared_seventh = !rule_helpers::isConsonantAboveBass(
+              suspension.preparation_pitch, static_cast<std::uint8_t>(bass_prep));
+          if (prepared_seventh && (preparation_event == nullptr ||
+                                   preparation_event->root_pc != preparation_spec.root_pc ||
+                                   preparation_event->quality == ChordQuality::Augmented ||
+                                   preparation_event->quality == ChordQuality::Major7 ||
+                                   preparation_event->quality == ChordQuality::Diminished7))
+            continue;
+          // The suspension's own three tones are a voice, and nothing has judged
+          // them: the test above only asks whether relocating V0 to `upper_sus`
+          // parallels the ground. Read each of the pattern's motions -- the
+          // counter-line's approach into the preparation, the preparation into
+          // the dissonance, the dissonance into its resolution -- against the V0
+          // tone sounding opposite it, and reject a pattern that ships a true
+          // parallel.
+          const auto strictAgainst = [](int line_prev, int cand, int other_prev, int other_curr) {
+            return line_prev >= 0 && cand >= 0 && other_prev >= 0 && other_curr >= 0 &&
+                   isStrictParallelPerfect(line_prev, cand, other_prev, other_curr);
+          };
+          // The rewrite replaces only the V0 note that CONTAINS the suspension;
+          // a figuration running faster than the pattern keeps its own onsets
+          // after it, and one of those -- not `upper_sus` -- is then what the
+          // resolution answers.
+          Tick res_onset = 0;
+          const int res_onset_pitch = upperOnsetBefore(resolution_tick, &res_onset);
+          const int upper_res_prev = res_onset > suspension_tick ? res_onset_pitch : upper_sus;
+          if (strictAgainst(counterOnsetBefore(preparation_tick), suspension.preparation_pitch,
+                            upperOnsetBefore(preparation_tick, nullptr), upper_prep) ||
+              strictAgainst(suspension.preparation_pitch, suspension.suspension_pitch,
+                            candidate_prior_upper, upper_sus) ||
+              strictAgainst(suspension.suspension_pitch, suspension.resolution_pitch,
+                            upper_res_prev, upper_res)) {
+            continue;
+          }
+          if (attempt.clean_joint &&
+              (upper_prep <= suspension.preparation_pitch ||
+               upper_sus <= suspension.suspension_pitch ||
+               upper_res <= suspension.resolution_pitch || upper_prep <= bass_prep ||
+               upper_sus <= bass_sus || upper_res <= bass_res || trill_upper <= bass_res ||
+               final_upper <= groundPitchAt(piece_end - kTicksPerBar34)))
+            continue;
+          if (!closingSuspensionFits(suspension, upper_sus, attempt))
+            continue;
+          suspension.release_tick = resolution_tick + kTicksPerBeat;
+          suspension.resume_tick = suspension.release_tick + kTicksPerBeat;
+          CadenceDesign design;
+          design.pattern = suspension;
+          design.accented_pitch = upper_sus;
+          design.preparation_pitch = upper_prep;
+          design.landing_offset = attempt.landing_offset;
+          design.joint = attempt.clean_joint;
+          if (prepared_seventh)
+            design.seventh_event =
+                static_cast<std::ptrdiff_t>(preparation_event - out.harmony.chords.data());
+          return design;
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+/// @brief Write a cadence design into the score.
+/// @return False, with nothing written, where no span of the middle line holds the figure.
+bool installCadence(const CadenceDesign& design, HarnessFixture* out) {
+  if (!installSuspensionCarrier(out->material, out->voice_plan, design.pattern))
+    return false;
+  if (design.seventh_event >= 0) {
+    ChordQuality& quality =
+        out->harmony.chords[static_cast<std::size_t>(design.seventh_event)].quality;
+    switch (quality) {
+      case ChordQuality::Major:
+        quality = ChordQuality::Dominant7;
+        break;
+      case ChordQuality::Minor:
+        quality = ChordQuality::Minor7;
+        break;
+      case ChordQuality::Diminished:
+        quality = ChordQuality::HalfDiminished7;
+        break;
+      default:
+        break;
+    }
+  }
+  for (PassacagliaVariation& variation : out->material.passacaglia_variations)
+    variation.notes = voicedTop(variation.notes, design);
+  return true;
+}
+
 /**
  * @brief Hold descending steps of the upper voices over their bar heads and
  *        declare each as a suspension.
@@ -3021,597 +3653,10 @@ HarnessFixture buildPassacagliaForm(const ResolvedRequest& req) {
   }
 
   for (const int sus_bar : suspension_bars) {
-    const Tick suspension_tick = static_cast<Tick>(sus_bar) * kTicksPerBar34;
-    const Tick preparation_tick = suspension_tick - kTicksPerBeat;
-    const Tick resolution_tick = suspension_tick + kTicksPerBeat;
-    const Tick period = out.material.passacaglia_ground_period;
-    const auto groundPitchAt = [&](Tick tick) {
-      return soundingMaterialPitch(out.material.passacaglia_ground,
-                                   period == 0 ? tick : tick % period);
-    };
-    const auto upperPitchAt = [&](Tick tick) {
-      int pitch = -1;
-      for (const auto& variation : out.material.passacaglia_variations) {
-        const int candidate = soundingMaterialPitch(variation.notes, tick);
-        if (candidate >= 0)
-          pitch = candidate;
-      }
-      return pitch;
-    };
-    // The latest V0 onset strictly before a tick. The union-onset reading pairs
-    // the last tone that sounded with the next one that starts, so a running
-    // figuration must be sampled at its own onsets -- reading V0 one tick back
-    // returns the tone it is still holding, which is a different pair.
-    // `onset_tick`, when given, receives where that onset falls -- the caller
-    // needs it to tell an onset the suspension rewrite will overwrite from one
-    // the running figuration keeps.
-    const auto upperOnsetBefore = [&](Tick tick, Tick* onset_tick) {
-      int pitch = -1;
-      Tick best = 0;
-      for (const auto& variation : out.material.passacaglia_variations) {
-        for (const MaterialNote& note : variation.notes) {
-          if (note.start_tick < tick && (pitch < 0 || note.start_tick >= best)) {
-            best = note.start_tick;
-            pitch = static_cast<int>(note.pitch);
-          }
-        }
-      }
-      if (onset_tick != nullptr)
-        *onset_tick = best;
-      return pitch;
-    };
-    const auto upperOnsetAfter = [&](Tick tick, Tick* onset_tick) {
-      int pitch = -1;
-      Tick earliest = std::numeric_limits<Tick>::max();
-      for (const auto& variation : out.material.passacaglia_variations) {
-        for (const MaterialNote& note : variation.notes) {
-          if (note.start_tick > tick && note.start_tick < earliest) {
-            earliest = note.start_tick;
-            pitch = static_cast<int>(note.pitch);
-          }
-        }
-      }
-      if (onset_tick != nullptr && pitch >= 0)
-        *onset_tick = earliest;
-      return pitch;
-    };
-    const auto counterOnsetBefore = [&](Tick tick) {
-      int pitch = -1;
-      Tick best = 0;
-      for (const TrioVoiceLine& line : out.material.trio_voices) {
-        for (const MaterialNote& note : line.notes) {
-          if (note.start_tick < tick && (pitch < 0 || note.start_tick >= best)) {
-            best = note.start_tick;
-            pitch = static_cast<int>(note.pitch);
-          }
-        }
-      }
-      return pitch;
-    };
-    const int bass_prep = groundPitchAt(preparation_tick);
-    const int bass_sus = groundPitchAt(suspension_tick);
-    const int bass_res = groundPitchAt(resolution_tick);
-    const int original_upper_prep = upperPitchAt(preparation_tick);
-    const int original_upper_sus = upperPitchAt(suspension_tick);
-    const int original_upper_res = upperPitchAt(resolution_tick);
-    const int previous_upper_head = upperPitchAt(suspension_tick - kTicksPerBar34);
-    const int previous_ground = groundPitchAt(suspension_tick - kTicksPerBar34);
-    // The bar the suspension resolves into is read for the same reason its
-    // approach is. The rewrite replaces the V0 tone AT this bar head, so it
-    // decides two motions against the ground, not one, and a tone vetted only
-    // on the way in is free to leave in perfect motion with the bass. Every
-    // cycle cadence has a bar after it that states the ground again.
-    const int next_upper_head = upperPitchAt(suspension_tick + kTicksPerBar34);
-    const int next_ground = groundPitchAt(suspension_tick + kTicksPerBar34);
-    // The bar-head chain above reads the ground at the grain a whole-bar ground
-    // moves at. A cycle that states the ground in quarters moves three times
-    // inside that span, and the pair a listener hears -- the pair the audit
-    // samples -- is the figuration's own last onset against the ground sounding
-    // under it, one beat back. The ground-parallel scrub already vetted that
-    // onset at beat grain, but this rewrite lands after it and replaces the tone
-    // it approved, so the beat-grain reference has to be re-read here or the
-    // suspension is free to walk into the ground in fifths.
-    Tick prior_upper_onset = 0;
-    const int prior_upper = upperOnsetBefore(suspension_tick, &prior_upper_onset);
-    const int prior_upper_ground = prior_upper >= 0 ? groundPitchAt(prior_upper_onset) : -1;
-    int upper_window_min = 127;
-    for (const auto& variation : out.material.passacaglia_variations) {
-      for (const MaterialNote& note : variation.notes) {
-        if (note.start_tick < resolution_tick + kTicksPerBeat &&
-            note.start_tick + note.duration > preparation_tick)
-          upper_window_min = std::min(upper_window_min, static_cast<int>(note.pitch));
-      }
-    }
-    const CycleBar& suspension_chord =
-        plan[static_cast<std::size_t>(sus_bar % kPassacagliaCycleBars)];
-    const detail::ChordSpec suspension_spec{suspension_chord.root_pc, suspension_chord.minor,
-                                            suspension_chord.seventh};
-    const CycleBar& preparation_chord = plan[static_cast<std::size_t>(
-        (sus_bar + kPassacagliaCycleBars - 1) % kPassacagliaCycleBars)];
-    const detail::ChordSpec preparation_spec{preparation_chord.root_pc, preparation_chord.minor,
-                                             preparation_chord.seventh};
-    const int chord_third = suspension_chord.minor ? 3 : 4;
-    const std::array<int, 3> chord_pcs = {suspension_chord.root_pc,
-                                          (suspension_chord.root_pc + chord_third) % 12,
-                                          (suspension_chord.root_pc + 7) % 12};
-    const detail::PcMask suspension_chord_pcs =
-        rule_helpers::chordPcsAt(out.harmony, suspension_tick);
-    bool installed = false;
-    // The V0 tone under the suspension is searched over a full octave, not just
-    // the fifth around the figuration's own landing: the suspended dissonance
-    // must be consonant with it, and the same chord tone taken an octave lower
-    // is a normal cadential register choice that often clears a tritone the
-    // near octave cannot. Ascending distance keeps the figuration's own tone
-    // first, so a cadence that already works is left alone.
-    //
-    // The pattern's own three tones never form a true parallel with the
-    // figuration: a close that admits no parallel-free suspension goes without
-    // one. The closing cadence's last pass relaxes only the departure into the
-    // next bar head, where it may spend a hidden perfect to keep its dissonance;
-    // an interior cycle cadence is one of several identical closes and takes the
-    // figure only when it is clean.
-    const bool closing_cadence = sus_bar == static_cast<int>(req.bars) - 2;
-    // Leading passes also refuse the anti-parallel, the firmer of the two
-    // contrary-motion faults: first with the battuta, then -- at the close --
-    // trading it for the battuta. The passes after them are the ones above.
-    struct Pass {
-      bool refuse_anti;
-      bool refuse_battuta;
-      int strict_pass;
-    };
-    static constexpr Pass kInteriorPasses[] = {{true, true, 0}, {false, true, 0}};
-    static constexpr Pass kClosingPasses[] = {
-        {true, true, 0}, {true, false, 0}, {false, true, 0}, {false, false, 1}};
-    struct Attempt {
-      int preparation_pitch;
-      int landing_offset;
-      Pass pass;
-      bool clean_joint;
-      bool require_leading_tone = false;
-    };
-    const auto hasSingleBeatTone = [&](Tick tick) {
-      int overlapping = 0;
-      bool covers_beat = false;
-      for (const PassacagliaVariation& variation : out.material.passacaglia_variations) {
-        for (const MaterialNote& note : variation.notes) {
-          const Tick note_end = note.start_tick + note.duration;
-          if (note.start_tick < tick + kTicksPerBeat && note_end > tick) {
-            ++overlapping;
-            covers_beat = note.start_tick == tick && note_end == tick + kTicksPerBeat;
-          }
-        }
-      }
-      return overlapping == 1 && covers_beat;
-    };
-    const bool canJointlyRevoice = closing_cadence && hasSingleBeatTone(preparation_tick) &&
-                                   hasSingleBeatTone(suspension_tick);
-    std::vector<int> preparation_pitches{original_upper_prep};
-    if (canJointlyRevoice) {
-      const int preparation_third = preparation_chord.minor ? 3 : 4;
-      const std::array<int, 4> preparation_pcs = {
-          preparation_chord.root_pc, (preparation_chord.root_pc + preparation_third) % 12,
-          (preparation_chord.root_pc + 7) % 12,
-          detail::chordSeventhPc(
-              detail::ChordSpec{preparation_chord.root_pc, preparation_chord.minor, true})};
-      const int preparation_tones = preparation_chord.seventh ? 4 : 3;
-      for (int displacement = 1; displacement <= 12; ++displacement) {
-        for (int direction : {1, -1}) {
-          const int candidate = original_upper_prep + direction * displacement;
-          if (candidate < 60 || candidate > manual_ceiling)
-            continue;
-          const int pitch_class = ((candidate % 12) + 12) % 12;
-          bool chord_tone = false;
-          for (int tone = 0; tone < preparation_tones; ++tone)
-            chord_tone |= pitch_class == preparation_pcs[static_cast<std::size_t>(tone)];
-          if (chord_tone)
-            preparation_pitches.push_back(candidate);
-        }
-      }
-    }
-
-    const Tick piece_end = static_cast<Tick>(req.bars) * kTicksPerBar34;
-    const int original_final = [&]() {
-      for (const PassacagliaVariation& variation : out.material.passacaglia_variations) {
-        if (variation.end_tick == piece_end)
-          return soundingMaterialPitch(variation.notes, piece_end - kTicksPerBar34);
-      }
-      return -1;
-    }();
-    const int trill_reach = ((original_upper_res % 12) + 12) % 12 == 2 ? 2 : 1;
-    std::vector<Attempt> attempts;
-    if (closing_cadence) {
-      static constexpr int kLandingOffsets[] = {0, -12, 12};
-      if (canJointlyRevoice) {
-        for (const int preparation_pitch : preparation_pitches) {
-          for (const int landing_offset : kLandingOffsets) {
-            const int landing = original_upper_res + landing_offset;
-            const int final_tone = original_final + landing_offset;
-            const int trill_upper = landing + trill_reach;
-            if (landing < 60 || landing > manual_ceiling || final_tone < 60 ||
-                final_tone > manual_ceiling || trill_upper > manual_ceiling)
-              continue;
-            attempts.push_back({preparation_pitch, landing_offset, kClosingPasses[0], true});
-          }
-        }
-      }
-      // Preserve the former relaxed closing choices after every clean joint
-      // voicing has been tried with the authored preparation and landing.
-      for (std::size_t pass = 0; pass < sizeof(kClosingPasses) / sizeof(kClosingPasses[0]); ++pass)
-        attempts.push_back({original_upper_prep, 0, kClosingPasses[pass], false});
-    } else {
-      for (const Pass& pass : kInteriorPasses)
-        attempts.push_back({original_upper_prep, 0, pass, false});
-    }
-    // The closing dominant must sound its leading tone above the bass, so the
-    // close first offers every attempt only a pattern that keeps one there, and
-    // only then the same attempts without that demand -- within each strictness
-    // level, so a pass that tolerates a true parallel still comes last.
-    if (closing_cadence) {
-      const std::size_t plain_count = attempts.size();
-      for (std::size_t idx = 0; idx < plain_count; ++idx) {
-        attempts.push_back(attempts[idx]);
-        attempts[idx].require_leading_tone = true;
-      }
-      std::stable_sort(attempts.begin(), attempts.end(),
-                       [](const Attempt& lhs, const Attempt& rhs) {
-                         if (lhs.pass.strict_pass != rhs.pass.strict_pass)
-                           return lhs.pass.strict_pass < rhs.pass.strict_pass;
-                         return lhs.require_leading_tone && !rhs.require_leading_tone;
-                       });
-    }
-    // The one test the closing suspension passes: the resolution is a tone of
-    // the declared chord it resolves under, neither dissonant tone nor
-    // resolution spells an augmented or diminished interval (leading tone
-    // against the minor third) with V0, and -- when asked -- a non-bass voice
-    // sounds the leading tone over the closing dominant. An interior cycle
-    // cadence resolves into the next statement of the ground rather than the
-    // final tonic, and keeps the prepared 7-6 the minor grounds allow there.
-    const detail::PcMask resolution_chord_pcs =
-        rule_helpers::chordPcsAt(out.harmony, resolution_tick);
-    const Tick dominant_end = suspension_tick + kTicksPerBar34;
-    const auto closingSuspensionFits = [&](const SuspensionPattern& suspension, int upper_sus,
-                                           const Attempt& attempt) {
-      if (!closing_cadence)
-        return true;
-      const auto pc_of = [](int pitch) { return ((pitch % 12) + 12) % 12; };
-      // C-tonic frame: the leading tone is the major seventh above the tonic.
-      const auto leading = [&](int pitch) { return pc_of(pitch) == interval::kMajor7th; };
-      const auto misspelled = [&](int lhs, int rhs) {
-        return (leading(lhs) && pc_of(rhs) == interval::kMinor3rd) ||
-               (leading(rhs) && pc_of(lhs) == interval::kMinor3rd);
-      };
-      if (resolution_chord_pcs != 0 &&
-          (resolution_chord_pcs & (1u << pc_of(suspension.resolution_pitch))) == 0u)
-        return false;
-      if (misspelled(suspension.suspension_pitch, upper_sus))
-        return false;
-      bool heard = leading(suspension.suspension_pitch) || leading(suspension.resolution_pitch) ||
-                   leading(upper_sus);
-      for (const PassacagliaVariation& variation : out.material.passacaglia_variations) {
-        for (const MaterialNote& note : variation.notes) {
-          const Tick note_end = note.start_tick + note.duration;
-          if (note_end <= resolution_tick || note.start_tick >= dominant_end)
-            continue;
-          const int shifted =
-              static_cast<int>(note.pitch) + (attempt.clean_joint ? attempt.landing_offset : 0);
-          if (note.start_tick < resolution_tick + kTicksPerBeat &&
-              misspelled(suspension.resolution_pitch, shifted))
-            return false;
-          heard = heard || leading(shifted);
-        }
-      }
-      return heard || !attempt.require_leading_tone;
-    };
-
-    const auto lowerPitchAt = [&](Tick tick) {
-      int lower = groundPitchAt(tick);
-      for (const TrioVoiceLine& line : out.material.trio_voices) {
-        const int pitch = soundingMaterialPitch(line.notes, tick);
-        lower = std::max(lower, pitch);
-      }
-      for (const CodaDecl& coda : out.material.coda_extensions) {
-        const int pitch = soundingMaterialPitch(coda.notes, tick);
-        lower = std::max(lower, pitch);
-      }
-      return lower;
-    };
-
-    for (const Attempt& attempt : attempts) {
-      if (installed)
-        break;
-      const int upper_prep = attempt.preparation_pitch;
-      const int upper_res = original_upper_res + attempt.landing_offset;
-      const bool refuse_anti = attempt.pass.refuse_anti;
-      const bool refuse_battuta = attempt.pass.refuse_battuta;
-      const int strict_pass = attempt.pass.strict_pass;
-      const int candidate_prior_upper =
-          attempt.clean_joint && prior_upper_onset == preparation_tick ? upper_prep : prior_upper;
-      const int candidate_next_upper_head = attempt.clean_joint && next_upper_head >= 0
-                                                ? next_upper_head + attempt.landing_offset
-                                                : next_upper_head;
-      Tick preceding_prep_onset = 0;
-      const int preceding_prep_upper = upperOnsetBefore(preparation_tick, &preceding_prep_onset);
-      const int preceding_prep_ground =
-          preceding_prep_upper >= 0 ? groundPitchAt(preceding_prep_onset) : -1;
-      for (int distance = 0; distance <= 12 && !installed; ++distance) {
-        for (int direction : {1, -1}) {
-          if (distance == 0 && direction < 0)
-            continue;
-          const int upper_sus = original_upper_sus + direction * distance;
-          const int pc = ((upper_sus % 12) + 12) % 12;
-          // The close sits over the declared closing dominant, whose bass may be
-          // its fifth; an interior cadence reads the cycle plan's own bar chord.
-          const bool chord_tone =
-              closing_cadence ? (suspension_chord_pcs & detail::pcBit(pc)) != 0
-                              : (pc == chord_pcs[0] || pc == chord_pcs[1] || pc == chord_pcs[2]);
-          if (upper_sus < 60 || upper_sus > manual_ceiling || !chord_tone)
-            continue;
-          if (attempt.clean_joint && preceding_prep_upper >= 0 && preceding_prep_ground >= 0 &&
-              (formsPerfectParallel(preceding_prep_upper, upper_prep, preceding_prep_ground,
-                                    bass_prep) ||
-               formsAntiParallelPerfect(preceding_prep_upper, upper_prep, preceding_prep_ground,
-                                        bass_prep) ||
-               formsBattuta(preceding_prep_upper, upper_prep, preceding_prep_ground, bass_prep)))
-            continue;
-          if (previous_upper_head >= 0 && previous_ground >= 0 &&
-              formsPerfectParallel(previous_upper_head, upper_sus, previous_ground, bass_sus))
-            continue;
-          if (candidate_prior_upper >= 0 && prior_upper_ground >= 0 &&
-              formsPerfectParallel(candidate_prior_upper, upper_sus, prior_upper_ground, bass_sus))
-            continue;
-          // The hidden perfect is refused on the first pass only. An interior
-          // cycle never reaches the second pass and so always honours it; the
-          // close may spend a hidden perfect to keep its dissonance, but never a
-          // true parallel.
-          if (candidate_next_upper_head >= 0 && next_ground >= 0 &&
-              (strict_pass == 0 ? formsPerfectParallel(upper_sus, candidate_next_upper_head,
-                                                       bass_sus, next_ground)
-                                : isStrictParallelPerfect(upper_sus, candidate_next_upper_head,
-                                                          bass_sus, next_ground)))
-            continue;
-          // The same three motions can arrive on a unison the contrary way as
-          // readily as they can approach a perfect interval in similar motion,
-          // and against a bass that cannot move there is no second chance to
-          // avoid it. Held to the first pass for the reason the departure check
-          // is: it is the cheapest class the reference corpus prices, and a
-          // closing cadence with no accented dissonance is worth less than one
-          // that arrives carrying a battuta.
-          const auto contraryFault = [refuse_anti, refuse_battuta](int upper_from, int upper_to,
-                                                                   int bass_from, int bass_to) {
-            return upper_from >= 0 && bass_from >= 0 &&
-                   ((refuse_battuta && formsBattuta(upper_from, upper_to, bass_from, bass_to)) ||
-                    (refuse_anti &&
-                     formsAntiParallelPerfect(upper_from, upper_to, bass_from, bass_to)));
-          };
-          if (contraryFault(previous_upper_head, upper_sus, previous_ground, bass_sus) ||
-              contraryFault(candidate_prior_upper, upper_sus, prior_upper_ground, bass_sus) ||
-              (candidate_next_upper_head >= 0 && next_ground >= 0 &&
-               contraryFault(upper_sus, candidate_next_upper_head, bass_sus, next_ground)))
-            continue;
-          bool creates_augmented_second = false;
-          if (req.mode == detail::Mode::Minor) {
-            const auto formsAugmentedSecond = [&](int a, int b) {
-              return detail::isAugmentedSecondClass(a, b, 0, req.mode);
-            };
-            if (attempt.clean_joint && preceding_prep_upper >= 0 &&
-                formsAugmentedSecond(preceding_prep_upper, upper_prep))
-              creates_augmented_second = true;
-            for (const auto& variation : out.material.passacaglia_variations) {
-              for (std::size_t i = 0; i < variation.notes.size(); ++i) {
-                const MaterialNote& note = variation.notes[i];
-                if (note.start_tick > suspension_tick ||
-                    suspension_tick >= note.start_tick + note.duration)
-                  continue;
-                int melody_previous = i > 0 ? variation.notes[i - 1].pitch : -1;
-                int melody_next =
-                    i + 1 < variation.notes.size() ? variation.notes[i + 1].pitch : -1;
-                if (attempt.clean_joint && i > 0 &&
-                    variation.notes[i - 1].start_tick == preparation_tick)
-                  melody_previous = upper_prep;
-                if (attempt.clean_joint && melody_next >= 0 &&
-                    variation.notes[i + 1].start_tick >= resolution_tick)
-                  melody_next += attempt.landing_offset;
-                creates_augmented_second |=
-                    (melody_previous >= 0 && formsAugmentedSecond(melody_previous, upper_sus)) ||
-                    (melody_next >= 0 && formsAugmentedSecond(upper_sus, melody_next));
-              }
-            }
-          }
-          if (creates_augmented_second)
-            continue;
-          const int next_upper_onset = upperOnsetAfter(resolution_tick, nullptr);
-          const int shifted_next_upper =
-              next_upper_onset < 0 ? -1 : next_upper_onset + attempt.landing_offset;
-          const int trill_upper = upper_res + trill_reach;
-          const int final_upper = original_final + attempt.landing_offset;
-          int candidate_window_min = upper_window_min;
-          if (attempt.clean_joint) {
-            std::vector<Tick> sample_ticks{preparation_tick, suspension_tick, resolution_tick};
-            for (const PassacagliaVariation& variation : out.material.passacaglia_variations) {
-              for (const MaterialNote& note : variation.notes) {
-                if (preparation_tick <= note.start_tick &&
-                    note.start_tick < resolution_tick + kTicksPerBeat)
-                  sample_ticks.push_back(note.start_tick);
-              }
-            }
-            candidate_window_min = organ_range::kManualHigh;
-            for (const Tick sample : sample_ticks) {
-              int pitch = upperPitchAt(sample);
-              if (sample == preparation_tick)
-                pitch = upper_prep;
-              else if (sample == suspension_tick)
-                pitch = upper_sus;
-              else if (sample >= resolution_tick && pitch >= 0)
-                pitch += attempt.landing_offset;
-              if (pitch >= 0)
-                candidate_window_min = std::min(candidate_window_min, pitch);
-            }
-          }
-          if (attempt.clean_joint &&
-              ((preceding_prep_upper >= 0 && std::abs(upper_prep - preceding_prep_upper) > 7) ||
-               std::abs(upper_sus - upper_prep) > 7 || std::abs(upper_res - upper_sus) > 7 ||
-               (shifted_next_upper >= 0 && std::abs(shifted_next_upper - upper_res) > 7) ||
-               std::abs(trill_upper - upper_sus) > 7 ||
-               upper_prep <= lowerPitchAt(preparation_tick) ||
-               upper_sus <= lowerPitchAt(suspension_tick) ||
-               upper_res <= lowerPitchAt(resolution_tick) ||
-               trill_upper <= lowerPitchAt(resolution_tick) ||
-               final_upper <= lowerPitchAt(piece_end - kTicksPerBar34)))
-            continue;
-          const int ceiling =
-              std::min({upper_prep, upper_sus, upper_res, candidate_window_min}) - 1;
-          for (SuspensionType type :
-               {SuspensionType::Sus4_3, SuspensionType::Sus7_6, SuspensionType::Sus9_8}) {
-            SuspensionPattern suspension;
-            if (!designUpperSuspension(
-                    type, preparation_tick, suspension_tick, resolution_tick,
-                    /*voice=*/1, static_cast<std::uint8_t>(bass_prep),
-                    static_cast<std::uint8_t>(bass_sus), static_cast<std::uint8_t>(bass_res),
-                    static_cast<std::uint8_t>(upper_prep), static_cast<std::uint8_t>(upper_sus),
-                    static_cast<std::uint8_t>(upper_res),
-                    /*band_lo=*/std::max({bass_prep, bass_sus, bass_res}) + 1, ceiling, req.mode,
-                    &suspension, &suspension_spec, &preparation_spec,
-                    /*allow_prepared_seventh=*/closing_cadence))
-              continue;
-            // A preparation dissonant over its bass is the seventh of ii; it is
-            // admitted only where the plan's chord there can declare it.
-            ChordEvent* preparation_event = nullptr;
-            for (ChordEvent& event : out.harmony.chords) {
-              if (event.start_tick <= preparation_tick)
-                preparation_event = &event;
-            }
-            const bool prepared_seventh = !rule_helpers::isConsonantAboveBass(
-                suspension.preparation_pitch, static_cast<std::uint8_t>(bass_prep));
-            if (prepared_seventh && (preparation_event == nullptr ||
-                                     preparation_event->root_pc != preparation_spec.root_pc ||
-                                     preparation_event->quality == ChordQuality::Augmented ||
-                                     preparation_event->quality == ChordQuality::Major7 ||
-                                     preparation_event->quality == ChordQuality::Diminished7))
-              continue;
-            // The suspension's own three tones are a voice, and nothing has judged
-            // them: the test above only asks whether relocating V0 to `upper_sus`
-            // parallels the ground. Read each of the pattern's motions -- the
-            // counter-line's approach into the preparation, the preparation into
-            // the dissonance, the dissonance into its resolution -- against the V0
-            // tone sounding opposite it, and reject a pattern that ships a true
-            // parallel.
-            const auto strictAgainst = [](int line_prev, int cand, int other_prev, int other_curr) {
-              return line_prev >= 0 && cand >= 0 && other_prev >= 0 && other_curr >= 0 &&
-                     isStrictParallelPerfect(line_prev, cand, other_prev, other_curr);
-            };
-            // The rewrite replaces only the V0 note that CONTAINS the suspension;
-            // a figuration running faster than the pattern keeps its own onsets
-            // after it, and one of those -- not `upper_sus` -- is then what the
-            // resolution answers.
-            Tick res_onset = 0;
-            const int res_onset_pitch = upperOnsetBefore(resolution_tick, &res_onset);
-            const int upper_res_prev = res_onset > suspension_tick ? res_onset_pitch : upper_sus;
-            if (strictAgainst(counterOnsetBefore(preparation_tick), suspension.preparation_pitch,
-                              upperOnsetBefore(preparation_tick, nullptr), upper_prep) ||
-                strictAgainst(suspension.preparation_pitch, suspension.suspension_pitch,
-                              candidate_prior_upper, upper_sus) ||
-                strictAgainst(suspension.suspension_pitch, suspension.resolution_pitch,
-                              upper_res_prev, upper_res)) {
-              continue;
-            }
-            if (attempt.clean_joint &&
-                (upper_prep <= suspension.preparation_pitch ||
-                 upper_sus <= suspension.suspension_pitch ||
-                 upper_res <= suspension.resolution_pitch || upper_prep <= bass_prep ||
-                 upper_sus <= bass_sus || upper_res <= bass_res || trill_upper <= bass_res ||
-                 final_upper <= groundPitchAt(piece_end - kTicksPerBar34)))
-              continue;
-            if (!closingSuspensionFits(suspension, upper_sus, attempt))
-              continue;
-            suspension.release_tick = resolution_tick + kTicksPerBeat;
-            suspension.resume_tick = suspension.release_tick + kTicksPerBeat;
-            installed = installSuspensionCarrier(out.material, out.voice_plan, suspension);
-            if (!installed)
-              continue;
-            if (prepared_seventh) {
-              switch (preparation_event->quality) {
-                case ChordQuality::Major:
-                  preparation_event->quality = ChordQuality::Dominant7;
-                  break;
-                case ChordQuality::Minor:
-                  preparation_event->quality = ChordQuality::Minor7;
-                  break;
-                case ChordQuality::Diminished:
-                  preparation_event->quality = ChordQuality::HalfDiminished7;
-                  break;
-                default:
-                  break;
-              }
-            }
-            for (auto& variation : out.material.passacaglia_variations) {
-              std::vector<MaterialNote> rewritten;
-              rewritten.reserve(variation.notes.size() + 2);
-              for (const MaterialNote& note : variation.notes) {
-                const Tick note_end = note.start_tick + note.duration;
-                if (!attempt.clean_joint) {
-                  if (note.start_tick > suspension_tick || suspension_tick >= note_end) {
-                    rewritten.push_back(note);
-                    continue;
-                  }
-                  if (note.start_tick < suspension_tick) {
-                    MaterialNote before = note;
-                    before.duration = suspension_tick - note.start_tick;
-                    rewritten.push_back(before);
-                  }
-                  MaterialNote accented = note;
-                  accented.start_tick = suspension_tick;
-                  accented.duration = std::min(note_end, resolution_tick) - suspension_tick;
-                  accented.pitch = static_cast<std::uint8_t>(upper_sus);
-                  rewritten.push_back(accented);
-                  if (note_end > resolution_tick) {
-                    MaterialNote after = note;
-                    after.start_tick = resolution_tick;
-                    after.duration = note_end - resolution_tick;
-                    rewritten.push_back(after);
-                  }
-                  continue;
-                }
-                std::array<Tick, 5> cuts = {note.start_tick, note_end, note_end, note_end,
-                                            note_end};
-                std::size_t cut_count = 2;
-                for (const Tick boundary : {preparation_tick, suspension_tick, resolution_tick}) {
-                  if (note.start_tick < boundary && boundary < note_end)
-                    cuts[cut_count++] = boundary;
-                }
-                if (cut_count > 2) {
-                  std::sort(cuts.begin(), cuts.begin() + static_cast<std::ptrdiff_t>(cut_count));
-                  cut_count = static_cast<std::size_t>(
-                      std::unique(cuts.begin(),
-                                  cuts.begin() + static_cast<std::ptrdiff_t>(cut_count)) -
-                      cuts.begin());
-                }
-                for (std::size_t segment = 0; segment + 1 < cut_count; ++segment) {
-                  MaterialNote part = note;
-                  part.start_tick = cuts[segment];
-                  part.duration = cuts[segment + 1] - cuts[segment];
-                  const Tick midpoint = part.start_tick + part.duration / 2;
-                  if (attempt.clean_joint && midpoint >= preparation_tick &&
-                      midpoint < suspension_tick && note.start_tick <= preparation_tick &&
-                      preparation_tick < note_end)
-                    part.pitch = static_cast<std::uint8_t>(upper_prep);
-                  else if (midpoint >= suspension_tick && midpoint < resolution_tick &&
-                           note.start_tick <= suspension_tick && suspension_tick < note_end)
-                    part.pitch = static_cast<std::uint8_t>(upper_sus);
-                  else if (attempt.clean_joint && midpoint >= resolution_tick)
-                    part.pitch = static_cast<std::uint8_t>(static_cast<int>(note.pitch) +
-                                                           attempt.landing_offset);
-                  rewritten.push_back(part);
-                }
-              }
-              variation.notes.swap(rewritten);
-            }
-            break;
-          }
-          if (installed)
-            break;
-        }
-      }
-    }
+    const std::optional<CadenceDesign> design =
+        designCadence(out, req, plan, manual_ceiling, sus_bar);
+    if (design)
+      installCadence(*design, &out);
   }
 
   declareDelayedResolutions(out, req);
