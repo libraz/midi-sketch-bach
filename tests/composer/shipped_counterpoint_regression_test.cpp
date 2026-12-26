@@ -1474,7 +1474,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // hidden 19 -> 17, successions 51273 -> 51266.
     // A turn keeps its auxiliaries off a tritone with the bass:
     // successions 51266 -> 51142.
-    {FormType::Fugue, 0, 0, 17, 26, 0, 0, 2, 2, 0, 51142, {86, 14, 5, 5}},
+    // A seventh in the bass is prepared, steps down or gives way to another tone:
+    // fourths held 86 -> 82.
+    {FormType::Fugue, 0, 0, 17, 26, 0, 0, 2, 2, 0, 51142, {82, 14, 5, 5}},
     // The fugue half is assembled by the same section builder as the bare fugue,
     // so every closure above holds here unchanged. The prelude half writes its
     // two voices through the same parallel-aware wave: its bass support tone is
@@ -2720,7 +2722,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // hidden 130 -> 103, battuta 166 -> 158, successions 503299 -> 503287.
     // A turn keeps its auxiliaries off a tritone with the bass:
     // successions 503287 -> 502144.
-    {FormType::Fugue, 0, 0, 103, 158, 0, 0, 4, 3, 0, 502144, {721, 79, 75, 40}},
+    // A seventh in the bass is prepared, steps down or gives way to another tone:
+    // fourths held 721 -> 705, successions 502144 -> 502158.
+    {FormType::Fugue, 0, 0, 103, 158, 0, 0, 4, 3, 0, 502158, {705, 79, 75, 40}},
     // The fugue half carries the same choices and the prelude half adds no true
     // parallel of its own at any length. Its hidden column is the one that rises
     // with the beat anchor's contrary tier reaching past the bar head, and the
@@ -2852,7 +2856,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // hidden 124 -> 121, battuta 118 -> 111, successions 646159 -> 646166.
     // A turn keeps its auxiliaries off a tritone with the bass:
     // successions 646166 -> 645729.
-    {FormType::PreludeAndFugue, 0, 0, 121, 111, 0, 0, 4, 3, 0, 645729, {472, 56, 87, 26}},
+    // A seventh in the bass is prepared, steps down or gives way to another tone:
+    // fourths held 472 -> 464, successions 645729 -> 645732.
+    {FormType::PreludeAndFugue, 0, 0, 121, 111, 0, 0, 4, 3, 0, 645732, {464, 56, 87, 26}},
 }};
 
 // Sweeps `entry`'s form at every shipped length and compares it against the row's pins.

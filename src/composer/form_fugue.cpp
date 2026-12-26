@@ -5041,8 +5041,9 @@ std::vector<PlacedTone> chainEpisodeSuspensions(FugueAssembly& asm_ctx, Tick sec
 /// @param asm_ctx Assembly whose figuration rhythm is edited in place.
 /// @param section_start Figures starting before this tick are left as their builder wrote them.
 /// @param replaced Tones already moved after their span was built.
-void holdFigurationSteps(FugueAssembly& asm_ctx, Tick section_start,
-                         std::vector<PlacedTone> replaced) {
+/// @return `replaced` extended by every tone now held over a beat.
+std::vector<PlacedTone> holdFigurationSteps(FugueAssembly& asm_ctx, Tick section_start,
+                                            std::vector<PlacedTone> replaced) {
   HarnessFixture& out = *asm_ctx.out;
   const HarmonicPlan& plan = out.harmony;
   std::vector<SuspensionPattern>& declared = out.material.suspension_patterns;
@@ -5134,6 +5135,462 @@ void holdFigurationSteps(FugueAssembly& asm_ctx, Tick section_start,
                           static_cast<int>(pattern.suspension_pitch)});
     }
   }
+  return replaced;
+}
+
+/// @brief One tone of a voice as it sounds once every line has been settled.
+struct FinishedTone {
+  Tick start = 0;
+  Tick end = 0;
+  int pitch = 0;
+  MaterialNote* figure = nullptr;  ///< The figuration note sounding it, null for any other tone.
+  bool movable = false;            ///< A figuration tone no declaration or cure holds in place.
+};
+
+/// @brief The tones of each voice in onset order.
+using FinishedLines = std::array<std::vector<FinishedTone>, kFugueVoices>;
+
+/// @brief One tone of a line given a new pitch.
+struct Repitch {
+  std::size_t index = 0;
+  int pitch = 0;
+};
+
+/// @brief Read every voice as it sounds: the figuration note by note, the rest from the registry
+///        and `replaced`, where a repeated pitch reads as one tone.
+FinishedLines finishedLines(FugueAssembly& asm_ctx, const std::vector<PlacedTone>& replaced) {
+  // The finest stride any voice of this form attacks on (a diminished entry).
+  constexpr Tick kAttackGrain = static_cast<Tick>(kTicksPerBeat) / 8;
+  HarnessFixture& out = *asm_ctx.out;
+  Tick piece_end = 0;
+  for (const Span& span : out.voice_plan.spans)
+    piece_end = std::max(piece_end, span.end_tick);
+  FinishedLines lines;
+  for (FigurationSection& section : out.material.figuration_sections) {
+    for (MaterialNote& note : section.notes) {
+      lines[section.voice].push_back(
+          {note.start_tick, note.start_tick + note.duration, static_cast<int>(note.pitch), &note});
+    }
+  }
+  const auto by_start = [](const FinishedTone& lhs, const FinishedTone& rhs) {
+    return lhs.start < rhs.start;
+  };
+  for (VoiceId voice = 0; voice < kFugueVoices; ++voice) {
+    std::vector<FinishedTone>& line = lines[voice];
+    std::sort(line.begin(), line.end(), by_start);
+    const auto sounding = [&](Tick tick) {
+      for (auto rep = replaced.rbegin(); rep != replaced.rend(); ++rep) {
+        if (rep->voice == voice && tick >= rep->start && tick < rep->start + rep->duration)
+          return rep->pitch;
+      }
+      return asm_ctx.theme_tones.soundingPitchInVoice(voice, tick);
+    };
+    std::vector<FinishedTone> rest;
+    Tick tick = 0;
+    const auto read_until = [&](Tick end) {
+      for (; tick < end; tick += kAttackGrain) {
+        const int pitch = sounding(tick);
+        if (pitch < 0)
+          continue;
+        if (!rest.empty() && rest.back().pitch == pitch && rest.back().end == tick)
+          rest.back().end += kAttackGrain;
+        else
+          rest.push_back({tick, tick + kAttackGrain, pitch});
+      }
+    };
+    for (const FinishedTone& tone : line) {
+      read_until(tone.start);
+      tick = std::max(tick, tone.end);
+    }
+    read_until(piece_end);
+    line.insert(line.end(), rest.begin(), rest.end());
+    std::sort(line.begin(), line.end(), by_start);
+  }
+  return lines;
+}
+
+/// @brief Index of the tone of `line` sounding at `tick`, or -1 when the voice is silent.
+int finishedToneAt(const std::vector<FinishedTone>& line, Tick tick) {
+  const auto next =
+      std::upper_bound(line.begin(), line.end(), tick,
+                       [](Tick at, const FinishedTone& tone) { return at < tone.start; });
+  if (next == line.begin() || std::prev(next)->end <= tick)
+    return -1;
+  return static_cast<int>(std::prev(next) - line.begin());
+}
+
+/// @brief Give the lowest line's declared sevenths at bar heads a preparation and a step down.
+///
+/// A site is a bar head whose chord declares a seventh that a figuration tone of the lowest of
+/// two or more voices sounds there. A seventh held or struck again over the bar line keeps its
+/// place and goes on to the step below; one that cannot is replaced by another chord tone unless
+/// it is tied. A fresh one is, in this order, prepared by the tone before it, replaced by another
+/// chord tone, or followed by the step below. Only the bar-head tone and its two neighbours move,
+/// and none that belongs to a declared suspension or was already moved to cure a fault.
+///
+/// A changed tone keeps to its band and to the voice order, adds no dissonance or fourth on a
+/// beat, forms no perfect-motion fault, a rest in either voice read across, no leap wider than the
+/// line has there, no augmented step and no cross relation, and neither doubles nor strands the
+/// chord's leading tone. It leaves no upper tone whose appoggiatura could not resolve over it. A
+/// third is no leap. A site no change fits stays as it was.
+///
+/// @param asm_ctx Assembly whose figuration is re-pitched in place.
+/// @param section_start Bar heads before this tick are left as their builder wrote them.
+/// @param replaced Tones already moved after their span was built.
+/// @param first_cure Index in `replaced` of the first tone moved to cure a fault.
+void settleBassSevenths(FugueAssembly& asm_ctx, Tick section_start,
+                        const std::vector<PlacedTone>& replaced, std::size_t first_cure) {
+  constexpr Tick kBar = static_cast<Tick>(kTicksPerBar);
+  constexpr Tick kBeat = static_cast<Tick>(kTicksPerBeat);
+  constexpr int kWidestThird = 4;
+  constexpr int kLeap = 5;
+  HarnessFixture& out = *asm_ctx.out;
+  const HarmonicPlan& plan = out.harmony;
+  if (std::none_of(plan.chords.begin(), plan.chords.end(), [&](const ChordEvent& chord) {
+        return chord.start_tick >= section_start && hasSeventh(chord.quality);
+      }))
+    return;
+  FinishedLines lines = finishedLines(asm_ctx, replaced);
+  const auto pitch_class = [](int pitch) { return ((pitch % 12) + 12) % 12; };
+  const auto pitch_at = [&](VoiceId voice, Tick tick) {
+    const int idx = finishedToneAt(lines[voice], tick);
+    return idx < 0 ? -1 : lines[voice][static_cast<std::size_t>(idx)].pitch;
+  };
+  // A resting voice still moves from its last tone, however long the rest.
+  const auto pitch_before = [&](VoiceId voice, Tick tick) {
+    const std::vector<FinishedTone>& tones = lines[voice];
+    const auto next =
+        std::lower_bound(tones.begin(), tones.end(), tick,
+                         [](const FinishedTone& tone, Tick onset) { return tone.start < onset; });
+    return next == tones.begin() ? -1 : std::prev(next)->pitch;
+  };
+  // A second, fourth, tritone or seventh, compounds included.
+  const auto dissonant = [](int one, int two) {
+    const int semis = std::abs(one - two) % 12;
+    return semis == 1 || semis == 2 || semis == 5 || semis == 6 || semis == 10 || semis == 11;
+  };
+  const auto step_below = [&](int pitch) {
+    const KeyContext home{static_cast<std::uint8_t>(plan.tonic_pc % 12), plan.is_minor};
+    return inKey(pitch - 1, home) ? pitch - 1 : pitch - 2;
+  };
+  const auto leading_pc_at = [&](Tick tick) {
+    const ChordEvent* chord = rule_helpers::chordAt(plan, tick);
+    return chord != nullptr && chord->quality == ChordQuality::Dominant7 ? (chord->root_pc + 4) % 12
+                                                                         : -1;
+  };
+  const auto names = [&](const ChordEvent& chord, int pitch) {
+    std::size_t tone_count = 0;
+    const auto tones = chordPitchClasses(chord, &tone_count);
+    return std::any_of(tones.begin(), tones.begin() + static_cast<std::ptrdiff_t>(tone_count),
+                       [&](std::uint8_t tone) { return tone == pitch_class(pitch); });
+  };
+  // A figuration tone may move unless a declared suspension holds it or leads out of it, or an
+  // earlier pass moved it to cure a fault. Not every pass records the tones it moves, so one that
+  // no longer sounds as it was spelled counts too.
+  const auto spelled_at = [&](VoiceId voice, Tick tick) {
+    for (std::size_t rep = first_cure; rep > 0; --rep) {
+      const PlacedTone& placed = replaced[rep - 1];
+      if (placed.voice == voice && tick >= placed.start && tick < placed.start + placed.duration)
+        return placed.pitch;
+    }
+    return asm_ctx.theme_tones.soundingPitchInVoice(voice, tick);
+  };
+  for (VoiceId voice = 0; voice < kFugueVoices; ++voice) {
+    std::vector<FinishedTone>& line = lines[voice];
+    for (std::size_t idx = 0; idx < line.size(); ++idx) {
+      FinishedTone& tone = line[idx];
+      if (tone.figure == nullptr || tone.pitch != spelled_at(voice, tone.start))
+        continue;
+      const Tick following = idx + 1 < line.size() ? line[idx + 1].start : tone.start;
+      const bool suspended = std::any_of(
+          out.material.suspension_patterns.begin(), out.material.suspension_patterns.end(),
+          [&](const SuspensionPattern& pattern) {
+            return pattern.voice == voice && tone.start <= pattern.resolution_tick &&
+                   following >= pattern.preparation_tick;
+          });
+      const bool cured = std::any_of(replaced.begin() + static_cast<std::ptrdiff_t>(first_cure),
+                                     replaced.end(), [&](const PlacedTone& placed) {
+                                       return placed.voice == voice && placed.start < tone.end &&
+                                              tone.start < placed.start + placed.duration;
+                                     });
+      tone.movable = !suspended && !cured;
+    }
+  }
+
+  const Tick first_head = std::max(kBar, (section_start + kBar - 1) / kBar * kBar);
+  Tick piece_end = 0;
+  for (const std::vector<FinishedTone>& line : lines) {
+    if (!line.empty())
+      piece_end = std::max(piece_end, line.back().end);
+  }
+  for (Tick head = first_head; head < piece_end; head += kBar) {
+    const ChordEvent* chord = rule_helpers::chordAt(plan, head);
+    if (chord == nullptr || !hasSeventh(chord->quality))
+      continue;
+    const int seventh_pc = (chord->root_pc + seventhOffset(chord->quality)) % 12;
+    int voices_sounding = 0;
+    int seventh = -1;
+    VoiceId voice = 0;
+    for (VoiceId other = 0; other < kFugueVoices; ++other) {
+      const int pitch = pitch_at(other, head);
+      if (pitch < 0)
+        continue;
+      ++voices_sounding;
+      if (seventh < 0 || pitch < seventh) {
+        seventh = pitch;
+        voice = other;
+      }
+    }
+    if (voices_sounding < 2 || seventh % 12 != seventh_pc)
+      continue;
+    std::vector<FinishedTone>& line = lines[voice];
+    const std::size_t at = static_cast<std::size_t>(finishedToneAt(line, head));
+    if (!line[at].movable)
+      continue;
+
+    // The tones touching the bar head on either side; null across a rest.
+    const auto before = [&](std::size_t idx) -> const FinishedTone* {
+      return idx > 0 && line[idx - 1].end == line[idx].start ? &line[idx - 1] : nullptr;
+    };
+    const auto after = [&](std::size_t idx) -> const FinishedTone* {
+      return idx + 1 < line.size() && line[idx].end == line[idx + 1].start ? &line[idx + 1]
+                                                                           : nullptr;
+    };
+    const FinishedTone& tone = line[at];
+    const FinishedTone* prev = before(at);
+    const FinishedTone* next = after(at);
+    const FinishedTone* prev2 = prev != nullptr ? before(at - 1) : nullptr;
+    const FinishedTone* next2 = next != nullptr ? after(at + 1) : nullptr;
+    int widest = kWidestThird;
+    for (const auto& [from, to] : {std::pair{prev2, prev}, std::pair{prev, &tone},
+                                   std::pair{&tone, next}, std::pair{next, next2}}) {
+      if (from != nullptr && to != nullptr)
+        widest = std::max(widest, std::abs(to->pitch - from->pitch));
+    }
+
+    // No perfect-motion fault as the line goes from `from` to `to`, arriving at `tick`.
+    const auto clean = [&](int from, int to, Tick tick) {
+      for (VoiceId other = 0; other < kFugueVoices; ++other) {
+        if (other != voice && perfectMotionRank(from, to, pitch_before(other, tick),
+                                                pitch_at(other, tick)) != kMotionRankClean)
+          return false;
+      }
+      return true;
+    };
+    // The line may go from `from` to `to`, arriving at `tick`.
+    const auto goes = [&](int from, int to, Tick tick) {
+      const int width = std::abs(to - from);
+      return width <= widest && width <= 12 && width != 10 && width != 11 &&
+             !isAugmentedStep(from, to, plan, tick) && clean(from, to, tick);
+    };
+    // `cand` in place of tone `idx` may go on to the next tone. Across a rest of this line only
+    // the perfect motion counts.
+    const auto leaves = [&](std::size_t idx, int cand) {
+      if (idx + 1 == line.size())
+        return true;
+      const FinishedTone& onward = line[idx + 1];
+      return after(idx) != nullptr ? goes(cand, onward.pitch, onward.start)
+                                   : clean(cand, onward.pitch, onward.start);
+    };
+    // `cand` may sound in place of `old`.
+    const auto fits = [&](const FinishedTone& old, int cand, int leading_pc) {
+      if (cand < kBandLo[voice] || cand > kBandHi[voice])
+        return false;
+      std::vector<HeardTone> heard;
+      for (VoiceId other = 0; other < kFugueVoices; ++other) {
+        if (other == voice)
+          continue;
+        for (const FinishedTone& against : lines[other]) {
+          if (against.start > old.end)
+            break;
+          if (against.end + kBeat > old.start)
+            heard.push_back({against.pitch, std::max(against.start, old.start)});
+        }
+      }
+      if (formsCrossRelation(cand, heard, plan))
+        return false;
+      // Every onset of another voice under the tone, its own, and every beat it sounds on.
+      std::vector<Tick> struck = {old.start};
+      for (VoiceId other = 0; other < kFugueVoices; ++other) {
+        for (const FinishedTone& against : lines[other]) {
+          if (other != voice && against.start > old.start && against.start < old.end)
+            struck.push_back(against.start);
+        }
+      }
+      std::vector<Tick> ticks = struck;
+      for (Tick beat = (old.start / kBeat + 1) * kBeat; beat < old.end; beat += kBeat)
+        ticks.push_back(beat);
+      for (const Tick tick : ticks) {
+        const bool onset = std::find(struck.begin(), struck.end(), tick) != struck.end();
+        for (VoiceId other = 0; other < kFugueVoices; ++other) {
+          const int pitch = other == voice ? -1 : pitch_at(other, tick);
+          if (pitch < 0)
+            continue;
+          if (other < voice ? pitch < cand : pitch > cand)
+            return false;
+          if (tick == old.start && cand % 12 == leading_pc && pitch % 12 == leading_pc)
+            return false;
+          const int semis = std::abs(pitch - cand) % 12;
+          if (tick % kBeat != 0) {
+            if (semis == 1 || semis == 6 || semis == 11)
+              return false;
+          } else if (dissonant(pitch, cand) && (onset || !dissonant(pitch, old.pitch))) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+    // An appoggiatura on a tone struck with `cand` would clash with it and give way only once the
+    // line has gone on by more than a step.
+    const auto strands_lean = [&](std::size_t idx, int cand) {
+      const FinishedTone& old = line[idx];
+      if (old.start % kBeat != 0)
+        return false;
+      const FinishedTone* onward = after(idx);
+      if (onward != nullptr && std::abs(onward->pitch - cand) <= 2)
+        return false;
+      const KeyContext key = rule_helpers::keyAt(plan, old.start);
+      for (VoiceId other = 0; other < voice; ++other) {
+        const int found = finishedToneAt(lines[other], old.start);
+        if (found < 0)
+          continue;
+        const FinishedTone& main = lines[other][static_cast<std::size_t>(found)];
+        const Tick length = main.end - main.start;
+        const Tick lean = length % (kBeat * 3 / 4) == 0 ? length * 2 / 3 : length / 2;
+        if (main.start != old.start || length < kBeat || old.end > main.start + lean)
+          continue;
+        const int neighbour = detail::spelledScaleStep(
+            main.pitch, 1, key.tonic_pc, key.is_minor ? detail::Mode::Minor : detail::Mode::Major,
+            rule_helpers::chordPcsAt(plan, old.start));
+        const int over = (neighbour - cand) % 12;
+        if (neighbour - main.pitch <= 2 && over != 5 && dissonant(neighbour, cand))
+          return true;
+      }
+      return false;
+    };
+    // No two leaps one way where there were none, and no fourth over the bass on the beat before
+    // that now stays because the bass does.
+    const auto keeps_line = [&](const std::vector<Repitch>& change) {
+      const auto pitch_of = [&](std::size_t idx, bool changed) {
+        for (const Repitch& entry : change) {
+          if (changed && entry.index == idx)
+            return entry.pitch;
+        }
+        return line[idx].pitch;
+      };
+      const auto leaps_on = [&](std::size_t idx, bool changed) {
+        const int into = pitch_of(idx + 1, changed) - pitch_of(idx, changed);
+        const int out_of = pitch_of(idx + 2, changed) - pitch_of(idx + 1, changed);
+        return std::min(std::abs(into), std::abs(out_of)) >= kLeap && (into > 0) == (out_of > 0);
+      };
+      const std::size_t low = change.front().index;
+      for (std::size_t idx = low > 2 ? low - 2 : 0;
+           idx <= change.back().index && idx + 2 < line.size(); ++idx) {
+        if (line[idx].end == line[idx + 1].start && line[idx + 1].end == line[idx + 2].start &&
+            leaps_on(idx, true) && !leaps_on(idx, false))
+          return false;
+      }
+      for (const Repitch& entry : change) {
+        const FinishedTone& old = line[entry.index];
+        const Tick earlier = old.start == 0 ? 0 : (old.start - 1) / kBeat * kBeat;
+        const Tick beat = earlier + kBeat;
+        if (old.start == 0 || beat >= old.end)
+          continue;
+        int bass_before = -1;
+        int others = -1;  // the lowest other voice on `beat`.
+        for (VoiceId other = 0; other < kFugueVoices; ++other) {
+          const int then = pitch_at(other, earlier);
+          if (then >= 0 && (bass_before < 0 || then < bass_before))
+            bass_before = then;
+          const int now = other == voice ? -1 : pitch_at(other, beat);
+          if (now >= 0 && (others < 0 || now < others))
+            others = now;
+        }
+        bool fourth = false;
+        for (VoiceId other = 0; other < kFugueVoices; ++other) {
+          const int then = pitch_at(other, earlier);
+          fourth = fourth || (then >= 0 && (then - bass_before) % 12 == 5);
+        }
+        const auto bass_with = [&](int own) { return others < 0 ? own : std::min(own, others); };
+        if (fourth && bass_with(entry.pitch) == bass_before && bass_with(old.pitch) != bass_before)
+          return false;
+      }
+      return true;
+    };
+
+    const int below = step_below(seventh);
+    const int leading_pc = leading_pc_at(head);
+    const bool resolves = next != nullptr && next->pitch == below;
+    const bool tied = tone.start < head;
+    const bool prepared = tied || (prev != nullptr && prev->pitch == seventh);
+    if (prepared && resolves)
+      continue;
+    std::vector<Repitch> step;
+    if (next != nullptr && !resolves)
+      step.push_back({at + 1, below});
+    const bool can_resolve =
+        resolves || (next != nullptr && next->movable && goes(seventh, below, next->start) &&
+                     fits(*next, below, leading_pc) && leaves(at + 1, below) &&
+                     !strands_lean(at + 1, below) && keeps_line(step));
+
+    const auto prepare = [&]() -> std::vector<Repitch> {
+      if (!can_resolve || prev == nullptr || prev2 == nullptr || !prev->movable ||
+          prev->start / kBar + 1 != head / kBar || prev2->pitch == seventh)
+        return {};
+      const ChordEvent* chord_before = rule_helpers::chordAt(plan, head - kBar);
+      if (chord_before == nullptr || !names(*chord_before, seventh) ||
+          !goes(prev2->pitch, seventh, prev->start) ||
+          !fits(*prev, seventh, leading_pc_at(head - kBar)))
+        return {};
+      std::vector<Repitch> change = {{at - 1, seventh}};
+      change.insert(change.end(), step.begin(), step.end());
+      return keeps_line(change) ? change : std::vector<Repitch>{};
+    };
+    // The chord tone on the shortest way between the neighbours; a repeat costs a third.
+    const auto replace_head = [&]() -> std::vector<Repitch> {
+      std::vector<Repitch> best;
+      int best_cost = 0;
+      for (int cand = kBandLo[voice]; cand <= kBandHi[voice]; ++cand) {
+        if (cand % 12 == seventh_pc || !names(*chord, cand) || !fits(tone, cand, leading_pc))
+          continue;
+        const int into = prev != nullptr ? cand - prev->pitch : 0;
+        const int out_of = next != nullptr ? next->pitch - cand : 0;
+        if ((cand % 12 == leading_pc && out_of != 1 && out_of != 2) ||
+            (prev != nullptr && !goes(prev->pitch, cand, head)) ||
+            (prev == nullptr && at > 0 && !clean(line[at - 1].pitch, cand, head)) ||
+            !leaves(at, cand) || strands_lean(at, cand) ||
+            (std::min(std::abs(into), std::abs(out_of)) >= kLeap && (into > 0) == (out_of > 0)) ||
+            !keeps_line({{at, cand}}))
+          continue;
+        const int cost =
+            std::abs(into) + std::abs(out_of) + (into == 0 || out_of == 0 ? kWidestThird : 0);
+        if (best.empty() || cost < best_cost) {
+          best = {{at, cand}};
+          best_cost = cost;
+        }
+      }
+      return best;
+    };
+
+    std::vector<Repitch> change;
+    if (prepared) {
+      if (can_resolve)
+        change = step;
+      else if (!tied)
+        change = replace_head();
+    } else {
+      change = prepare();
+      if (change.empty())
+        change = replace_head();
+      if (change.empty() && can_resolve)
+        change = step;
+    }
+    for (const Repitch& entry : change) {
+      line[entry.index].pitch = entry.pitch;
+      line[entry.index].figure->pitch = static_cast<std::uint8_t>(entry.pitch);
+    }
+  }
 }
 
 }  // namespace
@@ -5184,12 +5641,15 @@ void settleFugueSection(FugueAssembly& asm_ctx, int first_bar) {
   const Tick section_start = barTick(first_bar);
   std::vector<PlacedTone> replaced = spellFreeLinesInLocalKey(asm_ctx, section_start);
   replaced = agreeWithThemeInflections(asm_ctx, section_start, std::move(replaced));
+  // Up to here a tone moved only to be spelled in its key.
+  const std::size_t first_cure = replaced.size();
   replaced = relieveFigurationHandoffs(asm_ctx, section_start, std::move(replaced));
   replaced = relieveFigurationSeams(asm_ctx, section_start, std::move(replaced));
   replaced = relieveFigurationParallels(asm_ctx, section_start, std::move(replaced));
   retractUnsupportedSevenths(asm_ctx, section_start);
   replaced = chainEpisodeSuspensions(asm_ctx, section_start, std::move(replaced));
-  holdFigurationSteps(asm_ctx, section_start, std::move(replaced));
+  replaced = holdFigurationSteps(asm_ctx, section_start, std::move(replaced));
+  settleBassSevenths(asm_ctx, section_start, replaced, first_cure);
 }
 
 HarnessFixture buildFugueForm(const ResolvedRequest& req) {

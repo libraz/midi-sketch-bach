@@ -4418,4 +4418,290 @@ TEST(FormFugueSuspensionTest, FigurationStepsHoldOverStrongBeats) {
   }
 }
 
+namespace {
+
+struct SceneTone {
+  double beat;
+  double beats;
+  int pitch;
+};
+
+// Three 4/4 bars of a settled fugue texture in C: an upper line no pass may move and a figured
+// bass, the middle voice silent. The second bar's chord is G7.
+struct BassSeventhScene {
+  std::vector<SceneTone> upper;
+  std::vector<SceneTone> bass;
+  std::uint8_t first_root = 0;
+  std::vector<SuspensionPattern> suspensions = {};
+};
+
+std::vector<int> settledBass(const BassSeventhScene& scene) {
+  constexpr Tick kBar = static_cast<Tick>(kTicksPerBar);
+  const auto ticks = [](double beats) { return static_cast<Tick>(beats * kTicksPerBeat); };
+  HarnessFixture out;
+  SpanId next_id = 0;
+  out.voice_plan.num_voices = 3;
+  Span span;
+  span.voice = 0;
+  span.end_tick = 3 * kBar;
+  span.intent = VoiceIntent::HarmonicSupport;
+  out.voice_plan.spans.push_back(span);
+  const std::uint8_t roots[] = {scene.first_root, 7, 0};
+  for (Tick bar = 0; bar < 3; ++bar) {
+    ChordEvent chord;
+    chord.start_tick = bar * kBar;
+    chord.root_pc = roots[bar];
+    chord.quality = bar == 1 ? ChordQuality::Dominant7 : ChordQuality::Major;
+    out.harmony.chords.push_back(chord);
+  }
+  out.material.suspension_patterns = scene.suspensions;
+  FugueAssembly asm_ctx{&out, &next_id, {}};
+  for (const SceneTone& tone : scene.upper) {
+    asm_ctx.theme_tones.record(ticks(tone.beat), 0, tone.pitch, ticks(tone.beats));
+  }
+  FigurationSection section;
+  section.voice = 2;
+  section.end_tick = 3 * kBar;
+  for (const SceneTone& tone : scene.bass) {
+    asm_ctx.theme_tones.record(ticks(tone.beat), 2, tone.pitch, ticks(tone.beats));
+    section.notes.push_back(
+        {ticks(tone.beat), ticks(tone.beats), static_cast<std::uint8_t>(tone.pitch)});
+  }
+  out.material.figuration_sections.push_back(section);
+  settleFugueSection(asm_ctx, /*first_bar=*/0);
+  std::vector<int> pitches;
+  for (const FigurationSection& settled : out.material.figuration_sections) {
+    for (const MaterialNote& note : settled.notes)
+      pitches.push_back(note.pitch);
+  }
+  return pitches;
+}
+
+}  // namespace
+
+TEST(FormFugueBassSeventhTest, AFreshSeventhIsPreparedReplacedOrResolvedInThatOrder) {
+  // F major before it holds the F: the tone before becomes the seventh, the next one its step.
+  EXPECT_EQ(settledBass({{{0, 4, 72}, {4, 4, 67}, {8, 4, 76}},
+                         {{0, 2, 45}, {2, 2, 48}, {4, 2, 41}, {6, 2, 43}, {8, 4, 36}},
+                         5}),
+            (std::vector<int>{45, 41, 41, 40, 36}));
+  // C major before it does not, and G is clean under B.
+  EXPECT_EQ(settledBass({{{0, 4, 72}, {4, 4, 71}, {8, 4, 72}},
+                         {{0, 2, 45}, {2, 2, 45}, {4, 2, 41}, {6, 2, 43}, {8, 4, 48}}}),
+            (std::vector<int>{45, 45, 43, 43, 48}));
+  // No other tone of the chord is clean under G.
+  EXPECT_EQ(settledBass({{{0, 4, 72}, {4, 4, 67}, {8, 4, 76}},
+                         {{0, 2, 36}, {2, 2, 40}, {4, 2, 41}, {6, 2, 43}, {8, 4, 36}}}),
+            (std::vector<int>{36, 40, 41, 40, 36}));
+}
+
+TEST(FormFugueBassSeventhTest, APreparedSeventhStepsDownOrGivesWayUnlessTied) {
+  // Struck again: its next tone becomes the step below.
+  EXPECT_EQ(settledBass({{{0, 4, 72}, {4, 4, 71}, {8, 4, 72}},
+                         {{0, 2, 45}, {2, 2, 41}, {4, 2, 41}, {6, 2, 43}, {8, 4, 36}},
+                         5}),
+            (std::vector<int>{45, 41, 41, 40, 36}));
+  // Under D the step would strike a seventh, so another chord tone opens the bar.
+  const std::vector<SceneTone> upper = {{0, 4, 72}, {4, 2, 71}, {6, 2, 74}, {8, 4, 72}};
+  EXPECT_EQ(settledBass({upper, {{0, 2, 45}, {2, 2, 41}, {4, 2, 41}, {6, 2, 43}, {8, 4, 48}}, 5}),
+            (std::vector<int>{45, 41, 43, 43, 48}));
+  // Tied over the bar line it is one tone and stays.
+  EXPECT_EQ(settledBass({upper, {{0, 2, 45}, {2, 4, 41}, {6, 2, 43}, {8, 4, 48}}, 5}),
+            (std::vector<int>{45, 41, 43, 48}));
+  // One that steps down already is never touched.
+  EXPECT_EQ(settledBass({{{0, 4, 72}, {4, 4, 71}, {8, 4, 72}},
+                         {{0, 2, 45}, {2, 2, 41}, {4, 2, 41}, {6, 2, 40}, {8, 4, 36}},
+                         5}),
+            (std::vector<int>{45, 41, 41, 40, 36}));
+}
+
+TEST(FormFugueBassSeventhTest, AThirdMayReplaceAStepButNoSecondLeapFollowsALeap) {
+  // Every step of the line is a second; G is reached by a third.
+  EXPECT_EQ(settledBass({{{0, 4, 72}, {4, 4, 71}, {8, 4, 72}},
+                         {{0, 2, 38}, {2, 2, 40}, {4, 2, 41}, {6, 2, 43}, {8, 4, 45}}}),
+            (std::vector<int>{38, 40, 43, 43, 45}));
+  // A fourth up into D already: a second fourth up to G is refused, and nothing else is clean.
+  const std::vector<int> two_leaps = {33, 38, 41, 45, 48};
+  EXPECT_EQ(settledBass({{{0, 4, 72}, {4, 4, 71}, {8, 4, 72}},
+                         {{0, 2, 33}, {2, 2, 38}, {4, 2, 41}, {6, 2, 45}, {8, 4, 48}}}),
+            two_leaps);
+}
+
+TEST(FormFugueBassSeventhTest, NoFourthIsLeftOnTheBeatBeforeNorOnABeatNobodyStrikes) {
+  // C over G on beat 4 is left by the bass; with G at the bar head it would stand.
+  const std::vector<int> fourth_before = {45, 43, 41, 43, 48};
+  EXPECT_EQ(settledBass({{{0, 4, 72}, {4, 4, 74}, {8, 4, 72}},
+                         {{0, 3, 45}, {3, 1, 43}, {4, 2, 41}, {6, 2, 43}, {8, 4, 48}}}),
+            fourth_before);
+  // The upper tone enters half a beat after beat 2 and sounds on over beat 3: C there would be a
+  // fourth over G, D is a fifth.
+  const std::vector<SceneTone> bass = {{0, 2, 40}, {2, 2, 40}, {4, 4, 41}, {8, 4, 43}};
+  EXPECT_EQ(settledBass({{{0, 4, 72}, {4, 1.5, 71}, {5.5, 2.5, 72}, {8, 4, 72}}, bass}),
+            (std::vector<int>{40, 40, 41, 40}));
+  EXPECT_EQ(settledBass({{{0, 4, 72}, {4, 1.5, 71}, {5.5, 2.5, 74}, {8, 4, 72}}, bass}),
+            (std::vector<int>{40, 40, 43, 43}));
+}
+
+TEST(FormFugueBassSeventhTest, ARestInEitherLineDoesNotHideAPerfectMotion) {
+  // The upper line rests and comes back a fourth higher: over E to G that is a hidden fifth.
+  const std::vector<SceneTone> bass = {{0, 2, 40}, {2, 2, 40}, {4, 2, 41}, {6, 2, 43}, {8, 4, 48}};
+  EXPECT_EQ(settledBass({{{0, 2, 69}, {4, 4, 74}, {8, 4, 72}}, bass}),
+            (std::vector<int>{40, 40, 41, 43, 48}));
+  // Back on the tone it left, it does not move at all.
+  EXPECT_EQ(settledBass({{{0, 2, 74}, {4, 4, 74}, {8, 4, 72}}, bass}),
+            (std::vector<int>{40, 40, 43, 43, 48}));
+  // The bass itself rests before the bar head.
+  const std::vector<SceneTone> entering = {{0, 2, 40}, {4, 2, 41}, {6, 2, 43}, {8, 4, 48}};
+  EXPECT_EQ(settledBass({{{0, 4, 69}, {4, 4, 74}, {8, 4, 72}}, entering}),
+            (std::vector<int>{40, 41, 43, 48}));
+  EXPECT_EQ(settledBass({{{0, 8, 74}, {8, 4, 72}}, entering}), (std::vector<int>{40, 43, 43, 48}));
+  // It rests after the bar-head tone: G to C under B rising to G is a hidden fifth, under B
+  // falling to G it is contrary motion.
+  const std::vector<SceneTone> leaving = {{0, 2, 45}, {2, 2, 45}, {4, 2, 41}, {8, 4, 48}};
+  EXPECT_EQ(settledBass({{{0, 4, 72}, {4, 4, 71}, {8, 4, 79}}, leaving}),
+            (std::vector<int>{45, 45, 41, 48}));
+  EXPECT_EQ(settledBass({{{0, 4, 72}, {4, 4, 71}, {8, 4, 67}}, leaving}),
+            (std::vector<int>{45, 45, 43, 48}));
+}
+
+TEST(FormFugueBassSeventhTest, NoToneIsLeftUnderAnAppoggiaturaThatCannotResolve) {
+  const std::vector<SceneTone> upper = {{0, 4, 71}, {4, 4, 67}, {8, 4, 71}};
+  // A leaning on G would clash with the bass G and resolve only over the D a fourth below it.
+  EXPECT_EQ(settledBass({upper, {{0, 2, 45}, {2, 2, 43}, {4, 1, 41}, {5, 3, 38}, {8, 4, 43}}}),
+            (std::vector<int>{45, 43, 41, 40, 43}));
+  // The bass goes on by step.
+  EXPECT_EQ(settledBass({upper, {{0, 2, 45}, {2, 2, 43}, {4, 1, 41}, {5, 3, 45}, {8, 4, 43}}}),
+            (std::vector<int>{45, 43, 43, 45, 43}));
+  // The bass still sounds as the appoggiatura resolves.
+  EXPECT_EQ(settledBass({upper, {{0, 2, 45}, {2, 2, 43}, {4, 3, 41}, {7, 1, 38}, {8, 4, 43}}}),
+            (std::vector<int>{45, 43, 43, 38, 43}));
+  // The upper G is not struck with the bass tone.
+  EXPECT_EQ(settledBass({{{0, 3, 71}, {3, 5, 67}, {8, 4, 71}},
+                         {{0, 2, 45}, {2, 2, 43}, {4, 1, 41}, {5, 3, 38}, {8, 4, 43}}}),
+            (std::vector<int>{45, 43, 43, 38, 43}));
+}
+
+TEST(FormFugueBassSeventhTest, ADeclaredSuspensionKeepsItsTones) {
+  constexpr Tick kBeat = static_cast<Tick>(kTicksPerBeat);
+  BassSeventhScene scene{{{0, 4, 72}, {4, 4, 71}, {8, 4, 72}},
+                         {{0, 2, 45}, {2, 2, 45}, {4, 2, 41}, {6, 2, 43}, {8, 4, 48}}};
+  SuspensionPattern pattern;
+  pattern.voice = 2;
+  pattern.preparation_tick = 2 * kBeat;
+  pattern.suspension_tick = 4 * kBeat;
+  pattern.resolution_tick = 6 * kBeat;
+  scene.suspensions.push_back(pattern);
+  EXPECT_EQ(settledBass(scene), (std::vector<int>{45, 45, 41, 43, 48}));
+}
+
+// Where the lowest line's figuration stands on the declared seventh at a bar head, a seventh it
+// strikes again falls by step in most cases. Statement tones on the seventh are left as they are.
+TEST(FormFugueBassSeventhTest, RepeatedSeventhsInTheLowestLineMostlyStepDown) {
+  constexpr Tick kBar = static_cast<Tick>(kTicksPerBar);
+  struct Expected {
+    FormType form;
+    int fewest_falling;
+    int most_others;
+  };
+  for (const Expected& expected :
+       {Expected{FormType::Fugue, 50, 12}, Expected{FormType::PreludeAndFugue, 50, 10}}) {
+    SCOPED_TRACE(formTypeToString(expected.form));
+    test::ShippedSurface surface;
+    surface.forms = {expected.form};
+    surface.lengths = test::LengthAxis::Longest;
+    int falling = 0;
+    int others = 0;
+    int statements = 0;
+    for (const test::ShippedCell& cell : test::shippedRequestCells(surface)) {
+      HarnessFixture fx;
+      ASSERT_EQ(buildFormFixture(cell.request, &fx), FormDirectorStatus::Ok);
+      const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+      ASSERT_EQ(result.notes.size(), result.provenance.size());
+      std::array<std::vector<std::size_t>, 3> lines;
+      for (std::size_t idx = 0; idx < result.notes.size(); ++idx) {
+        ASSERT_LT(result.notes[idx].voice, lines.size());
+        lines[result.notes[idx].voice].push_back(idx);
+      }
+      for (std::vector<std::size_t>& line : lines) {
+        std::sort(line.begin(), line.end(), [&](std::size_t lhs, std::size_t rhs) {
+          return result.notes[lhs].start_tick < result.notes[rhs].start_tick;
+        });
+      }
+      const auto end_of = [&](std::size_t idx) {
+        return result.notes[idx].start_tick + result.notes[idx].duration;
+      };
+      const Tick piece_end = static_cast<Tick>(cell.request.target_bars) * kBar;
+      for (Tick head = kBar; head < piece_end; head += kBar) {
+        const ChordEvent* chord = rule_helpers::chordAt(fx.harmony, head);
+        if (chord == nullptr || !hasSeventh(chord->quality))
+          continue;
+        int sounding = 0;
+        const std::vector<std::size_t>* lowest = nullptr;
+        std::size_t at = 0;
+        for (const std::vector<std::size_t>& line : lines) {
+          for (std::size_t pos = 0; pos < line.size(); ++pos) {
+            if (result.notes[line[pos]].start_tick > head || end_of(line[pos]) <= head)
+              continue;
+            ++sounding;
+            if (lowest == nullptr ||
+                result.notes[line[pos]].pitch < result.notes[(*lowest)[at]].pitch) {
+              lowest = &line;
+              at = pos;
+            }
+          }
+        }
+        if (sounding < 2)
+          continue;
+        const std::size_t tone = (*lowest)[at];
+        const int pitch = result.notes[tone].pitch;
+        if (pitch % 12 != (chord->root_pc + seventhOffset(chord->quality)) % 12)
+          continue;
+        if (result.provenance[tone].voice_intent != VoiceIntent::FigurationCarrier) {
+          ++statements;
+          continue;
+        }
+        if (result.notes[tone].start_tick < head || at == 0 || at + 1 >= lowest->size())
+          continue;
+        const std::size_t before = (*lowest)[at - 1];
+        const std::size_t after = (*lowest)[at + 1];
+        if (result.notes[before].pitch != pitch || end_of(before) != head)
+          continue;
+        const int fall = pitch - static_cast<int>(result.notes[after].pitch);
+        const bool steps = result.notes[after].start_tick == end_of(tone) && fall >= 1 && fall <= 2;
+        ++(steps ? falling : others);
+      }
+    }
+    EXPECT_GE(falling, expected.fewest_falling);
+    EXPECT_LE(others, expected.most_others);
+    EXPECT_GT(statements, 0);
+  }
+}
+
+// The seventh this bass strikes again at bar 17 already falls by step.
+TEST(FormFugueBassSeventhTest, ASeventhThatAlreadyFallsStaysInItsPiece) {
+  constexpr Tick kHead = 16 * static_cast<Tick>(kTicksPerBar);
+  constexpr Tick kSixteenth = static_cast<Tick>(kTicksPerBeat) / 4;
+  int examined = 0;
+  for (SubjectCharacter character : {SubjectCharacter::Noble, SubjectCharacter::Severe}) {
+    for (std::uint16_t bars :
+         {resolveBars(FormType::Fugue, DurationScale::Full, 0),
+          test::shippedLengths(FormType::Fugue, test::LengthAxis::Longest)[0]}) {
+      SCOPED_TRACE(std::string(subjectCharacterToString(character)) + " " + std::to_string(bars));
+      const HarnessFixture fx = buildChainFixture(FormType::Fugue, character, /*is_minor=*/false,
+                                                  /*seed=*/1, DurationScale::Medium, bars, Key::G);
+      const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+      const auto bass_strikes = [&](Tick tick, int pitch) {
+        return std::any_of(result.notes.begin(), result.notes.end(), [&](const NoteEvent& note) {
+          return note.voice == 2 && note.start_tick == tick && note.pitch == pitch;
+        });
+      };
+      EXPECT_TRUE(bass_strikes(kHead - 2 * static_cast<Tick>(kTicksPerBeat), 41));
+      EXPECT_TRUE(bass_strikes(kHead, 41));
+      EXPECT_TRUE(bass_strikes(kHead + kSixteenth, 40));
+      ++examined;
+    }
+  }
+  EXPECT_EQ(examined, 4);
+}
+
 }  // namespace bach::composer

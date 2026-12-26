@@ -98,8 +98,8 @@ void appendFugueSection(FugueAssembly& asm_ctx, int first_bar, int bars,
                         const ResolvedRequest& req);
 
 /// @brief Settle the free lines against the statements: local-key spelling,
-///        theme inflections, handoffs, seams, parallels and unsupported
-///        sevenths.
+///        theme inflections, handoffs, seams, parallels, unsupported
+///        sevenths, suspensions and the lowest line's sevenths at bar heads.
 ///
 /// @param asm_ctx Assembly whose free lines and harmony are settled in place.
 /// @param first_bar Material and chords starting before this bar are left as
