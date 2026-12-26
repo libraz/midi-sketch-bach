@@ -780,9 +780,10 @@ constexpr int kClosingBars = 7;  // The bars from the end that the close is made
 /// of an installed figure stand. A trial makes the beat clean, leaves every other fault round it
 /// as it was or gone, and widens no leap into or out of a moved tone; of those the one moving the
 /// fewest tones is taken, then the one moving them least. The last two bars belong to the cadence.
+/// @param readings Takes the moved tones of every trial read for faults, in order; may be null.
 /// @return Whether the figuration strikes no dissonance with the bass on the beat before the last
 ///         phrase end, or that end carries its figure.
-bool clearClosingArrivals(HarnessFixture& out, int bars) {
+bool clearClosingArrivals(HarnessFixture& out, int bars, ClosingReadings* readings) {
   constexpr int kV0Floor = 60;
   std::vector<MaterialNote>& top = out.material.figuration_sections.front().notes;
   std::vector<MaterialNote>& bass = out.material.trio_voices.front().notes;
@@ -808,6 +809,8 @@ bool clearClosingArrivals(HarnessFixture& out, int bars) {
   const std::vector<MaterialNote> written_top = top;
   const std::vector<MaterialNote> written_bass = bass;
 
+  // Beats without an answer since a tone last moved: asking more of one finds none either.
+  std::vector<Tick> unanswered;
   const auto settle = [&](Tick beat, bool with_dissonance) {
     const auto near = [&](const MaterialNote& note) {
       return note.start_tick < beat + 2 * kTicksPerBar &&
@@ -907,6 +910,9 @@ bool clearClosingArrivals(HarnessFixture& out, int bars) {
     };
     if (clean(standing))
       return true;
+    const bool consonant_as_written = standing[beat_site + 1] == 0;
+    if (std::find(unanswered.begin(), unanswered.end(), beat) != unanswered.end())
+      return consonant_as_written;
 
     // A trial tone is carried by the cantus and the bass at every beat it sounds on.
     const auto sits = [&](const Free& tone) {
@@ -934,8 +940,8 @@ bool clearClosingArrivals(HarnessFixture& out, int bars) {
     };
     // No step into or out of a moved tone is a forbidden one or wider than it was written; a second
     // is no leap.
-    const auto sings = [&](const std::vector<Free>& moved) {
-      const auto written = [&](std::size_t voice, std::size_t index) {
+    const auto step_sings = [&](std::size_t voice, std::size_t next) {
+      const auto written = [&](std::size_t index) {
         const MaterialNote* source = sources[voice][index];
         if (source == nullptr)
           return static_cast<int>(window.lines[voice][index].pitch);
@@ -943,22 +949,29 @@ bool clearClosingArrivals(HarnessFixture& out, int bars) {
             voice == 0 ? written_top[static_cast<std::size_t>(source - top.data())].pitch
                        : written_bass[static_cast<std::size_t>(source - bass.data())].pitch);
       };
-      for (const Free& tone : moved) {
-        const std::vector<MaterialNote>& line = window.lines[tone.voice];
-        for (std::size_t next = std::max<std::size_t>(tone.index, 1);
-             next <= tone.index + 1 && next < line.size(); ++next) {
-          const MaterialNote& before = line[next - 1];
-          const MaterialNote& after = line[next];
-          const int size = std::abs(static_cast<int>(after.pitch) - static_cast<int>(before.pitch));
-          const int size_written =
-              std::abs(written(tone.voice, next) - written(tone.voice, next - 1));
-          if (rule_helpers::isForbiddenMelodicLeap(before.pitch, after.pitch, out.harmony,
-                                                   before.start_tick, after.start_tick) ||
-              size > std::max(size_written, static_cast<int>(interval::kMajor2nd)))
-            return false;
-        }
-      }
-      return true;
+      const std::vector<MaterialNote>& line = window.lines[voice];
+      if (next == 0 || next >= line.size())
+        return true;
+      const MaterialNote& before = line[next - 1];
+      const MaterialNote& after = line[next];
+      const int size = std::abs(static_cast<int>(after.pitch) - static_cast<int>(before.pitch));
+      const int size_written = std::abs(written(next) - written(next - 1));
+      return !rule_helpers::isForbiddenMelodicLeap(before.pitch, after.pitch, out.harmony,
+                                                   before.start_tick, after.start_tick) &&
+             size <= std::max(size_written, static_cast<int>(interval::kMajor2nd));
+    };
+    const auto sings = [&](const Free& tone) {
+      return step_sings(tone.voice, tone.index) && step_sings(tone.voice, tone.index + 1);
+    };
+    // Whether a trial tone may stand whatever the later tones of `free` take: the lines before it
+    // are settled, the figuration before the bass, and so is its next tone unless that one is free.
+    const auto may_stand = [&](std::size_t place) {
+      const Free& tone = free[place];
+      const bool next_is_free = place + 1 < free.size() && free[place + 1].voice == tone.voice &&
+                                free[place + 1].index == tone.index + 1;
+      return step_sings(tone.voice, tone.index) &&
+             (next_is_free || step_sings(tone.voice, tone.index + 1)) &&
+             (tone.voice != 2 || sits(tone));
     };
     const auto distance = [&](const std::vector<Free>& moved) {
       int total = 0;
@@ -974,9 +987,15 @@ bool clearClosingArrivals(HarnessFixture& out, int bars) {
     const auto search = [&](const auto& self, std::size_t next, std::size_t wanted) -> void {
       if (moved.size() == wanted) {
         const int cost = distance(moved);
-        if ((best_cost >= 0 && cost >= best_cost) || !sings(moved) ||
+        if ((best_cost >= 0 && cost >= best_cost) ||
+            !std::all_of(moved.begin(), moved.end(), sings) ||
             !std::all_of(moved.begin(), moved.end(), sits))
           return;
+        if (readings != nullptr) {
+          std::vector<int>& reading = readings->emplace_back();
+          for (const Free& tone : moved)
+            reading.push_back(static_cast<int>(window.lines[tone.voice][tone.index].pitch));
+        }
         const std::vector<int> ranks = window.faults(from, to);
         for (std::size_t index = 0; index < ranks.size(); ++index) {
           if (ranks[index] != 0 && ranks[index] != standing[index])
@@ -995,7 +1014,8 @@ bool clearClosingArrivals(HarnessFixture& out, int bars) {
         moved.push_back(tone);
         for (const int pitch : tone.trials) {
           window.lines[tone.voice][tone.index].pitch = static_cast<std::uint8_t>(pitch);
-          self(self, index + 1, wanted);
+          if (may_stand(index))
+            self(self, index + 1, wanted);
         }
         window.lines[tone.voice][tone.index].pitch = static_cast<std::uint8_t>(tone.written);
         moved.pop_back();
@@ -1003,9 +1023,14 @@ bool clearClosingArrivals(HarnessFixture& out, int bars) {
     };
     for (std::size_t wanted = 1; wanted <= free.size() && best.empty(); ++wanted)
       search(search, 0, wanted);
+    if (best.empty()) {
+      unanswered.push_back(beat);
+      return consonant_as_written;
+    }
+    unanswered.clear();
     for (const Free& tone : best)
       sources[tone.voice][tone.index]->pitch = static_cast<std::uint8_t>(tone.written);
-    return !best.empty() || standing[beat_site + 1] == 0;
+    return true;
   };
 
   // From the beat before the one that would prepare a figure in the first of these bars.
@@ -1069,9 +1094,7 @@ void declareChoraleDelays(HarnessFixture& out, int bars, std::uint32_t seed) {
   }
 }
 
-}  // namespace
-
-HarnessFixture buildChoralePreludeForm(const ResolvedRequest& req) {
+HarnessFixture buildChorale(const ResolvedRequest& req, ClosingReadings* closing_readings) {
   HarnessFixture out;
   const int bars = static_cast<int>(req.bars);
   const Mode mode = req.mode;
@@ -2064,7 +2087,7 @@ HarnessFixture buildChoralePreludeForm(const ResolvedRequest& req) {
     std::vector<MaterialNote>& figuration = out.material.figuration_sections.front().notes;
     std::vector<MaterialNote> written_top = figuration;
     std::vector<MaterialNote> written_bass = bass;
-    if (!clearClosingArrivals(out, bars) && !close_carried && bars > 2) {
+    if (!clearClosingArrivals(out, bars, closing_readings) && !close_carried && bars > 2) {
       figuration.swap(written_top);
       bass.swap(written_bass);
       close_carried = install_at_close();
@@ -2092,6 +2115,18 @@ HarnessFixture buildChoralePreludeForm(const ResolvedRequest& req) {
   declareChoraleDelays(out, bars, req.seed);
 
   return out;
+}
+
+}  // namespace
+
+HarnessFixture buildChoralePreludeForm(const ResolvedRequest& req) {
+  return buildChorale(req, nullptr);
+}
+
+ClosingReadings choraleClosingReadings(const ResolvedRequest& req) {
+  ClosingReadings closing_readings;
+  buildChorale(req, &closing_readings);
+  return closing_readings;
 }
 
 }  // namespace bach::composer

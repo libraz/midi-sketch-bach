@@ -1689,5 +1689,53 @@ TEST(FormCantusChorale, SuspendedPhraseEndsKeepTheirShareInEachMode) {
   }
 }
 
+// The first of the trials moving least is taken, so the order they are read in decides the notes.
+// What refuses a trial early, or a whole beat, may neither drop one of these nor reorder them.
+// The list and the count are pins of two pieces, not a sweep of the form.
+TEST(FormCantusChorale, ClosingSearchReadsItsTrialsInOrder) {
+  const auto readings = [](Key tonic, bool minor, std::uint16_t bars, std::uint32_t seed) {
+    ComposeRequest req;
+    req.form = FormType::ChoralePrelude;
+    req.character = SubjectCharacter::Noble;
+    req.tonic = tonic;
+    req.is_minor = minor;
+    req.target_bars = bars;
+    req.seed = seed;
+    return choraleClosingReadings(resolveRequest(req));
+  };
+  // Two beats without an answer are asked again here, no tone having moved: searched once each.
+  const ClosingReadings expected = {{72},
+                                    {71, 72},
+                                    {72, 72},
+                                    {71, 72, 72},
+                                    {72, 72, 72},
+                                    {67},
+                                    {63},
+                                    {63},
+                                    {67, 63},
+                                    {63, 63},
+                                    {65, 41},
+                                    {67, 65, 41},
+                                    {65, 65, 41},
+                                    {67, 65, 65, 41},
+                                    {67, 68, 65, 41},
+                                    {75},
+                                    {39, 39},
+                                    {72, 39, 39},
+                                    {72, 41, 39},
+                                    {75, 39, 39},
+                                    {36, 39, 39},
+                                    {70, 72, 39, 39},
+                                    {70, 72, 41, 39},
+                                    {72, 72, 39, 39},
+                                    {72, 72, 41, 39},
+                                    {72, 36, 39, 39},
+                                    {75, 36, 39, 39},
+                                    {72, 72, 36, 39, 39}};
+  EXPECT_EQ(readings(Key::E, true, 32, 16), expected);
+  // Two such beats are searched again here, a tone having moved since.
+  EXPECT_EQ(readings(Key::C, false, 64, 12).size(), 64u);
+}
+
 }  // namespace
 }  // namespace bach::composer

@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "composer/arc.h"
 #include "composer/figuration.h"
@@ -59,6 +60,17 @@ HarnessFixture buildFantasiaAndFugueForm(const ResolvedRequest& req);
 HarnessFixture buildCelloPreludeForm(const ResolvedRequest& req);
 HarnessFixture buildChaconneForm(const ResolvedRequest& req);
 HarnessFixture buildGoldbergVariationsForm(const ResolvedRequest& req);
+
+/// The trials of a search in the order they were read, each as the pitches of the tones it moves.
+using ClosingReadings = std::vector<std::vector<int>>;
+
+/// @brief The trials the chorale prelude reads for faults when it re-aims the tones before its last
+///        phrase end. One refused on its steps or its consonance is not read.
+///
+/// A test seam, no part of building a piece: the finished notes show the trial taken, not the order
+/// it was met in.
+/// @param req The ResolvedRequest buildChoralePreludeForm takes.
+ClosingReadings choraleClosingReadings(const ResolvedRequest& req);
 
 // Per-variation realization kind for the Goldberg variation framework. The
 // variation COUNT is length-driven (one block per 4-bar aria-bass cycle after
