@@ -1008,6 +1008,57 @@ TEST(OrnamentPassTest, LowerToneIsNotHeldUnderALowerVoiceThatRises) {
   EXPECT_GT(auxiliariesAgainstMovingVoice(/*other=*/2, /*before=*/57, 75, kEnd, 74), 0);
 }
 
+// Turns a line in half notes at `pitch` takes on its downbeats over a bass that sounds
+// `before` (nothing when 0) from each downbeat, then `after` from `move` ticks later.
+int turnsOverBass(std::uint8_t pitch, std::uint8_t before, std::uint8_t after, Tick move) {
+  int turns = 0;
+  for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+    ComposeResult r;
+    const auto add = [&](const NoteEvent& note) {
+      r.notes.push_back(note);
+      r.provenance.push_back(composeProv(note.voice));
+    };
+    for (int bar = 0; bar < 16; ++bar) {
+      const Tick start = barToTick(bar);
+      if (before != 0)
+        add(makeNote(start, move, before, 1));
+      add(makeNote(start + move, kTicksPerBar - move, after, 1));
+      add(makeNote(start, kTicksPerBeat * 2, pitch, 0));
+      add(makeNote(start + kTicksPerBeat * 2, kTicksPerBeat * 2, pitch, 0));
+    }
+    r.tracks = Renderer{}.render(r.notes);
+    OrnamentParams p = baseParams();
+    p.character = SubjectCharacter::Noble;  // turns on the half notes.
+    p.seed = seed;
+    applyOrnamentPass(r, p, kNoSuspensions);
+    std::array<int, 16> tones{};
+    for (const NoteEvent& note : r.notes) {
+      if (note.voice == 0 && note.start_tick % kTicksPerBar < kTicksPerBeat * 2)
+        ++tones[static_cast<std::size_t>(note.start_tick / kTicksPerBar)];
+    }
+    turns += static_cast<int>(std::count(tones.begin(), tones.end(), 4));
+  }
+  return turns;
+}
+
+// No auxiliary of a turn stands a tritone from the bass, save the lower one a semitone
+// below the note.
+TEST(OrnamentPassTest, TurnKeepsItsAuxiliariesOffATritoneWithTheBass) {
+  EXPECT_EQ(turnsOverBass(69, 0, 53, 0), 0) << "B over F, above A";
+  EXPECT_EQ(turnsOverBass(67, 0, 47, 0), 0) << "F over B, a whole tone below G";
+  EXPECT_GT(turnsOverBass(72, 0, 53, 0), 0) << "B over F, a semitone below C";
+  EXPECT_GT(turnsOverBass(69, 0, 50, 0), 0) << "no tritone";
+  EXPECT_GT(turnsOverBass(67, 0, 48, 0), 0) << "no tritone";
+}
+
+// The bass may move into the tritone only once the auxiliary has ended.
+TEST(OrnamentPassTest, TurnReadsTheBassToTheEndOfItsAuxiliary) {
+  constexpr Tick kEnd = duration::kThirtySecondNote;
+  EXPECT_EQ(turnsOverBass(69, /*before=*/50, /*after=*/53, kEnd / 2), 0);
+  EXPECT_EQ(turnsOverBass(69, /*before=*/50, /*after=*/53, kEnd - 1), 0);
+  EXPECT_GT(turnsOverBass(69, /*before=*/50, /*after=*/53, kEnd), 0);
+}
+
 // The character x vocabulary design table, observed at phrase-boundary sites
 // across a seed family. Group sizes identify the figure: 2 = appoggiatura,
 // 3 = mordent (or slide -- distinguished by motion), 4 = turn, 5+ = trill.
@@ -2054,9 +2105,11 @@ struct OrnamentFigure {
 // The form decorated as the product decorates it (default instrument, fixture
 // context). Returns false when the form director refuses the character.
 bool decorateShippedForm(FormType form, SubjectCharacter character, std::uint32_t seed,
-                         ComposeResult* plain, ComposeResult* decorated, Tick* ticks_per_bar) {
+                         ComposeResult* plain, ComposeResult* decorated, Tick* ticks_per_bar,
+                         bool is_minor = false) {
   ComposeRequest req;
   req.form = form;
+  req.is_minor = is_minor;
   req.character = character;
   req.seed = seed;
   HarnessFixture fx;
@@ -2067,6 +2120,7 @@ bool decorateShippedForm(FormType form, SubjectCharacter character, std::uint32_
   OrnamentParams params;
   params.character = character;
   params.instrument = defaultInstrumentForForm(form);
+  params.mode = is_minor ? detail::Mode::Minor : detail::Mode::Major;
   params.seed = seed;
   Tick end = 0;
   for (const NoteEvent& note : plain->notes)
@@ -2099,6 +2153,43 @@ std::vector<OrnamentFigure> ornamentFigures(const ComposeResult& result) {
     });
   }
   return figures;
+}
+
+// Upper, main, lower in thirty-seconds, then the main tone held.
+bool isTurn(const OrnamentFigure& fig) {
+  if (fig.notes.size() != 4)
+    return false;
+  for (std::size_t idx = 0; idx < 3; ++idx) {
+    if (fig.notes[idx].duration != duration::kThirtySecondNote)
+      return false;
+  }
+  return fig.notes[3].duration > duration::kThirtySecondNote &&
+         fig.notes[0].pitch > fig.authored_pitch && fig.notes[1].pitch == fig.authored_pitch &&
+         fig.notes[2].pitch < fig.authored_pitch && fig.notes[3].pitch == fig.authored_pitch;
+}
+
+// Each pitch that is the lowest another voice sounds at some tick of `tone`, below it.
+std::vector<int> bassTonesUnder(const ComposeResult& result, const NoteEvent& tone) {
+  std::vector<int> basses;
+  const Tick tone_end = tone.start_tick + tone.duration;
+  std::vector<NoteEvent> near;
+  for (const NoteEvent& note : result.notes) {
+    if (note.voice != tone.voice && note.start_tick < tone_end &&
+        note.start_tick + note.duration > tone.start_tick)
+      near.push_back(note);
+  }
+  for (Tick tick = tone.start_tick; tick < tone_end; ++tick) {
+    int bass = -1;
+    for (const NoteEvent& note : near) {
+      if (note.start_tick > tick || note.start_tick + note.duration <= tick)
+        continue;
+      if (bass < 0 || note.pitch < bass)
+        bass = note.pitch;
+    }
+    if (bass >= 0 && bass < tone.pitch && (basses.empty() || basses.back() != bass))
+      basses.push_back(bass);
+  }
+  return basses;
 }
 
 }  // namespace
@@ -2232,6 +2323,46 @@ TEST(OrnamentPassTest, NachschlagTurnsFromTheMainToneInShippedForms) {
     }
   }
   EXPECT_GT(trills, 0u);
+}
+
+// Every turn that ships keeps its auxiliaries off a tritone with the bass over their whole
+// length, save the lower one a semitone below the note.
+TEST(OrnamentPassTest, ShippedTurnsMeetNoTritoneButTheSemitoneBelow) {
+  std::size_t turns_over_bass = 0;
+  std::size_t semitone_tritones = 0;
+  for (const FormType form : kAllForms) {
+    for (const SubjectCharacter character : kAllCharacters) {
+      for (std::uint32_t seed = 1; seed <= 6; ++seed) {
+        const bool is_minor = seed % 2 == 0;
+        ComposeResult plain;
+        ComposeResult decorated;
+        Tick tpb = 0;
+        if (!decorateShippedForm(form, character, seed, &plain, &decorated, &tpb, is_minor))
+          continue;
+        for (const OrnamentFigure& fig : ornamentFigures(decorated)) {
+          if (!isTurn(fig))
+            continue;
+          bool over_bass = false;
+          for (const std::size_t idx : {std::size_t{0}, std::size_t{2}}) {
+            const NoteEvent& tone = fig.notes[idx];
+            for (const int bass : bassTonesUnder(decorated, tone)) {
+              over_bass = true;
+              if ((int{tone.pitch} - bass) % 12 != 6)
+                continue;
+              EXPECT_EQ(int{tone.pitch} - fig.authored_pitch, -1)
+                  << formTypeToString(form) << " " << subjectCharacterToString(character)
+                  << " seed " << seed << " voice " << int{fig.voice} << " tick " << tone.start_tick
+                  << ": auxiliary " << int{tone.pitch} << " over " << bass;
+              ++semitone_tritones;
+            }
+          }
+          turns_over_bass += over_bass ? 1 : 0;
+        }
+      }
+    }
+  }
+  EXPECT_GT(turns_over_bass, 0u);
+  EXPECT_GT(semitone_tritones, 0u) << "no site shows the allowed auxiliary";
 }
 
 // --- Untouched core pipeline (opt-in guarantee) ----------------------------

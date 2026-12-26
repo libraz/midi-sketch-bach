@@ -846,6 +846,27 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     return false;
   };
 
+  // Turn-against-the-bass guard: a turn's auxiliaries are too short for the sustained guard.
+  // Bach strikes no upper auxiliary a tritone from the bass, and his lower ones stand there
+  // far less often a whole tone under the note than a semitone under, so only the last may.
+  // Read at both ends of the auxiliary, as the bass may move under it.
+  const auto turn_meets_tritone = [&](const Expansion& turn, const NoteEvent& base) {
+    for (const NoteEvent& tone : turn.notes) {
+      const int pitch = static_cast<int>(tone.pitch);
+      const int step = pitch - static_cast<int>(base.pitch);
+      if (step == 0 || step == -1)
+        continue;
+      for (const Tick tick : {tone.start_tick, tone.start_tick + tone.duration - 1}) {
+        int bass = -1;
+        int highest = -1;
+        sounding.pitchRangeAt(tick, 0, num_voices, bass, highest);
+        if ((pitch - bass) % 12 == 6)
+          return true;
+      }
+    }
+    return false;
+  };
+
   // Declared-suspension guard. The final validation measures each declared suspension
   // against the lowest other voice at its three ticks; a figure that changes that tone
   // (decorating it, or dropping below it) voids the declaration, so it stays plain.
@@ -888,6 +909,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     const NoteProvenance& prov = result.provenance[idx];
 
     Expansion exp;
+    bool is_turn = false;
     // A mandatory cadence trill whose opening a guard refuses tries the other
     // long opening before the landing is left plain.
     Expansion cadence_fallback;
@@ -1159,6 +1181,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
             exp = buildAppoggiatura(note, upper);
           } else if (want_turn) {
             exp = buildTurn(note, upper, lower);
+            is_turn = true;
           } else if (want_slide) {
             exp = buildSlide(note, params.mode, params.harmonic_plan);
           } else if (want_mordent) {
@@ -1212,6 +1235,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
       return clashes_committed_ornament(note) || expansion_adds_heard_fault(cand_exp, note) ||
              expansion_sustains_dissonance(cand_exp, note) ||
              expansion_crosses_voice(cand_exp, note) ||
+             (is_turn && turn_meets_tritone(cand_exp, note)) ||
              expansion_moves_suspension_read(cand_exp, note);
     };
     if (!exp.notes.empty() && refused(exp)) {

@@ -1472,7 +1472,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // hidden 20 -> 19, fourths 111 -> 110, successions 51179 -> 51273.
     // A line's last tone before a rest of two bars or less answers for its next onset too:
     // hidden 19 -> 17, successions 51273 -> 51266.
-    {FormType::Fugue, 0, 0, 17, 26, 0, 0, 2, 2, 0, 51266, {86, 14, 5, 5}},
+    // A turn keeps its auxiliaries off a tritone with the bass:
+    // successions 51266 -> 51142.
+    {FormType::Fugue, 0, 0, 17, 26, 0, 0, 2, 2, 0, 51142, {86, 14, 5, 5}},
     // The fugue half is assembled by the same section builder as the bare fugue,
     // so every closure above holds here unchanged. The prelude half writes its
     // two voices through the same parallel-aware wave: its bass support tone is
@@ -1781,7 +1783,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // Drawn phrase ends are approached through a suspension, and the closing bars are re-aimed
     // where the last end has none: hidden 33 -> 23, battuta 12 -> 8, fourths 10 -> 8,
     // successions 17928 -> 18183.
-    {FormType::ChoralePrelude, 0, 0, 23, 8, 0, 0, 3, 2, 0, 18183, {6, 0, 2, 0}},
+    // A turn keeps its auxiliaries off a tritone with the bass:
+    // successions 18183 -> 17946.
+    {FormType::ChoralePrelude, 0, 0, 23, 8, 0, 0, 3, 2, 0, 17946, {6, 0, 2, 0}},
     // Most of this form's parallel octaves are deliberate: the opening octave
     // cascade states its gesture high, an octave lower, then doubled in V0 and
     // V1 across a descending scale, which is a parallel octave on every one of
@@ -1935,7 +1939,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // 25740 -> 25719.
     // An ornament that brings a perfect-motion fault or a cross relation yields to its written
     // tone: successions 25719 -> 25695.
-    {FormType::ToccataAndFugue, 84, 84, 11, 1, 0, 7, 2, 1, 0, 25695, {9, 3, 0, 0}},
+    // A turn keeps its auxiliaries off a tritone with the bass:
+    // successions 25695 -> 25683.
+    {FormType::ToccataAndFugue, 84, 84, 11, 1, 0, 7, 2, 1, 0, 25683, {9, 3, 0, 0}},
     // The counter figuration is one continuous voice across the ground cycles
     // and is read as one at every seam; its oscillation tones rank a hidden
     // perfect below a true one; the cadential suspension is chosen against the
@@ -2171,7 +2177,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // successions 30861 -> 30823.
     // An ornament that brings a perfect-motion fault or a cross relation yields to its written
     // tone: successions 30823 -> 30666.
-    {FormType::FantasiaAndFugue, 0, 0, 15, 1, 16, 0, 2, 1, 1, 30666, {12, 6, 0, 0}},
+    // A turn keeps its auxiliaries off a tritone with the bass:
+    // successions 30666 -> 30660.
+    {FormType::FantasiaAndFugue, 0, 0, 15, 1, 16, 0, 2, 1, 1, 30660, {12, 6, 0, 0}},
     {FormType::CelloPrelude, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0, 0, 0, 0}},
     // Two voices only, so an arrival on a perfect interval meets a fixed bass
     // with no third part to hide behind. No true parallel of either class
@@ -2345,7 +2353,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // successions 30595 -> 30592.
     // The tone before a canon answers for the canon's own head: anti 4 -> 0, worst-cell anti
     // 1 -> 0.
-    {FormType::GoldbergVariations, 0, 0, 12, 12, 0, 0, 2, 1, 0, 30592, {0, 0, 0, 0}},
+    // A turn keeps its auxiliaries off a tritone with the bass:
+    // successions 30592 -> 30580.
+    {FormType::GoldbergVariations, 0, 0, 12, 12, 0, 0, 2, 1, 0, 30580, {0, 0, 0, 0}},
 }};
 
 TEST(ShippedCounterpointRatchet, PerfectMotionMatchesPinnedCountsPerForm) {
@@ -2707,7 +2717,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // hidden 138 -> 130, fourths held 723 -> 721, by leap 73 -> 75, successions 502930 -> 503299.
     // A line's last tone before a rest of two bars or less answers for its next onset too:
     // hidden 130 -> 103, battuta 166 -> 158, successions 503299 -> 503287.
-    {FormType::Fugue, 0, 0, 103, 158, 0, 0, 4, 3, 0, 503287, {721, 79, 75, 40}},
+    // A turn keeps its auxiliaries off a tritone with the bass:
+    // successions 503287 -> 502144.
+    {FormType::Fugue, 0, 0, 103, 158, 0, 0, 4, 3, 0, 502144, {721, 79, 75, 40}},
     // The fugue half carries the same choices and the prelude half adds no true
     // parallel of its own at any length. Its hidden column is the one that rises
     // with the beat anchor's contrary tier reaching past the bar head, and the
@@ -2837,7 +2849,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // hidden 129 -> 124, battuta 116 -> 118, fourths 647 -> 641, successions 645748 -> 646159.
     // A line's last tone before a rest of two bars or less answers for its next onset too:
     // hidden 124 -> 121, battuta 118 -> 111, successions 646159 -> 646166.
-    {FormType::PreludeAndFugue, 0, 0, 121, 111, 0, 0, 4, 3, 0, 646166, {472, 56, 87, 26}},
+    // A turn keeps its auxiliaries off a tritone with the bass:
+    // successions 646166 -> 645729.
+    {FormType::PreludeAndFugue, 0, 0, 121, 111, 0, 0, 4, 3, 0, 645729, {472, 56, 87, 26}},
 }};
 
 // Sweeps `entry`'s form at every shipped length and compares it against the row's pins.
@@ -2935,10 +2949,14 @@ TEST(ShippedCounterpointRatchet, PerfectMotionMatchesPinnedCountsAtEveryLength) 
 constexpr std::array<LengthCeiling, 2> kSectionalLengthCeilings = {{
     // An ornament that brings a perfect-motion fault or a cross relation yields to its written
     // tone: successions 295258 -> 295062.
-    {FormType::ToccataAndFugue, 336, 336, 41, 1, 0, 7, 2, 1, 0, 295062, {56, 14, 0, 0}},
+    // A turn keeps its auxiliaries off a tritone with the bass:
+    // successions 295062 -> 294864.
+    {FormType::ToccataAndFugue, 336, 336, 41, 1, 0, 7, 2, 1, 0, 294864, {56, 14, 0, 0}},
     // An ornament that brings a perfect-motion fault or a cross relation yields to its written
     // tone: successions 331183 -> 330229.
-    {FormType::FantasiaAndFugue, 0, 0, 59, 1, 40, 0, 2, 1, 1, 330229, {71, 26, 0, 0}},
+    // A turn keeps its auxiliaries off a tritone with the bass:
+    // successions 330229 -> 330049.
+    {FormType::FantasiaAndFugue, 0, 0, 59, 1, 40, 0, 2, 1, 1, 330049, {71, 26, 0, 0}},
 }};
 
 TEST(ShippedCounterpointRatchet, SectionalFormsMatchPinnedCountsAtEveryLength) {
