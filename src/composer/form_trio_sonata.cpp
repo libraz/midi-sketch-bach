@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "composer/arrival_relief.h"
+#include "composer/bar_material.h"
 #include "composer/cadenced_progression.h"
 #include "composer/character_profile.h"
 #include "composer/delayed_resolution.h"
@@ -666,6 +667,151 @@ void placeSuspensionChains(HarnessFixture& out, const std::vector<ChordSpec>& ch
         }
       }
     }
+  }
+}
+
+// What a manual's line is written against.
+struct ManualSetting {
+  const std::vector<MaterialNote>* upper;  // nullptr over the top manual.
+  const std::vector<MaterialNote>* lower;
+  const std::vector<MaterialNote>* far;
+  const std::vector<MaterialNote>* pedal;
+  int band_lo;
+  int band_hi;
+  Mode mode;
+  const std::vector<ChordSpec>* chords;
+};
+
+// A figure is written before the beat it goes on to, so its last tone can be a dissonance stepped
+// into and left by leap. That tone is chosen again with both ends in view: a tone stepped through,
+// or a consonance, in no worse perfect motion. Where none leads on better the figure stands.
+template <typename Suspended>
+void leadBeatEndsOn(std::vector<MaterialNote>& line, const ManualSetting& setting,
+                    const Suspended& suspended) {
+  constexpr int kStep = 2;
+  constexpr int kWidest = 5;
+  constexpr int kLeadingTone = 11;
+  const auto chord_at = [&](Tick tick) -> const ChordSpec& {
+    const std::vector<ChordSpec>& chords = *setting.chords;
+    return chords[std::min(static_cast<std::size_t>(tick / kTicksPerBar), chords.size() - 1)];
+  };
+  const auto dissonant = [&](int pitch, Tick tick) {
+    const int bass = pitchSoundingAt(*setting.pedal, tick);
+    const int over = bass < 0 ? 0 : (((pitch - bass) % 12) + 12) % 12;
+    return over == 1 || over == 2 || over == 5 || over == 6 || over >= 10;
+  };
+  const auto outside = [&](int pitch, Tick tick) {
+    const ChordSpec& chord = chord_at(tick);
+    return dissonant(pitch, tick) || !isChordTone(pitch, chord.root_pc, chord.minor);
+  };
+  const auto two_forms = [&](int lhs, int rhs) {
+    return rule_helpers::isCrossRelationPc(static_cast<std::uint8_t>(lhs % 12),
+                                           static_cast<std::uint8_t>(rhs % 12), 0,
+                                           setting.mode == Mode::Minor);
+  };
+  const std::array<const std::vector<MaterialNote>*, 2> others = {setting.lower, setting.far};
+
+  for (std::size_t idx = 1; idx + 1 < line.size(); ++idx) {
+    MaterialNote& tone = line[idx];
+    const MaterialNote& before = line[idx - 1];
+    const MaterialNote& after = line[idx + 1];
+    const Tick tick = tone.start_tick;
+    const Tick next_tick = after.start_tick;
+    const int from = static_cast<int>(before.pitch);
+    const int design = static_cast<int>(tone.pitch);
+    const int next = static_cast<int>(after.pitch);
+    if (tick % kTicksPerBeat == 0 || next_tick % kTicksPerBeat != 0 ||
+        tone.duration > kTicksPerBeat / 2 || tick + tone.duration != next_tick || design == from ||
+        std::abs(design - from) > kStep || std::abs(next - design) <= kStep ||
+        !dissonant(design, tick) || suspended(tick) || suspended(next_tick)) {
+      continue;
+    }
+    const ChordSpec& chord = chord_at(tick);
+    // A perfect interval reached the same way counts even where the upper voice steps.
+    const auto arrival = [](int line_from, int line_to, int other_from, int other_to) {
+      const int rank = perfectMotionRank(line_from, line_to, other_from, other_to);
+      const int apart = std::abs(line_to - other_to) % 12;
+      const bool same_way = other_from >= 0 && other_to >= 0 && (apart == 0 || apart == 7) &&
+                            (line_to - line_from) * (other_to - other_from) > 0;
+      return 2 * rank + (same_way && rank == kMotionRankClean ? 1 : 0);
+    };
+    // The motion into the tone and out of it, against each of the other voices.
+    const auto motions = [&](int cand) {
+      std::array<int, 4> ranks{};
+      std::size_t slot = 0;
+      for (const std::vector<MaterialNote>* voice : others) {
+        ranks[slot++] =
+            arrival(from, cand, onsetPitchBeforeTick(*voice, tick), pitchSoundingAt(*voice, tick));
+        ranks[slot++] = arrival(cand, next, onsetPitchBeforeTick(*voice, next_tick),
+                                pitchSoundingAt(*voice, next_tick));
+      }
+      return ranks;
+    };
+    const std::array<int, 4> design_motions = motions(design);
+    const int upper_now = setting.upper == nullptr ? -1 : pitchSoundingAt(*setting.upper, tick);
+    const int lower_now = pitchSoundingAt(*setting.lower, tick);
+    // A tone outside its chord is entered and left by step, the leading tone left by step.
+    const bool from_steps = from % 12 == kLeadingTone || outside(from, before.start_tick);
+    const bool next_steps = outside(next, next_tick);
+    // The ornament of a long tone, and of the bar closing a phrase, opens on the note above:
+    // stepping down into it would strike that note twice, and a fourth up lead to a wide leap.
+    const bool opens_above =
+        after.duration >= kTicksPerBeat ||
+        (next_tick / kTicksPerBar % 4 == 3 && next_tick % (kTicksPerBar / 2) == 0);
+    const auto leads_on = [&](int cand) {
+      const int entry = std::abs(cand - from);
+      const int exit = std::abs(next - cand);
+      if (entry == 0 || exit == 0 || (opens_above && cand > next && exit <= kStep) ||
+          (upper_now >= 0 && cand >= upper_now) || cand <= lower_now ||
+          !detail::inScale(cand, setting.mode, &chord) || two_forms(from, cand) ||
+          two_forms(cand, next) || detail::isAugmentedSecond(from, cand, 0, setting.mode) ||
+          detail::isAugmentedSecond(cand, next, 0, setting.mode)) {
+        return false;
+      }
+      const std::array<int, 4> ranks = motions(cand);
+      for (std::size_t slot = 0; slot < ranks.size(); ++slot) {
+        if (ranks[slot] > design_motions[slot])
+          return false;
+      }
+      for (const std::vector<MaterialNote>* voice : others) {
+        // The other form of a degree is heard across a beat, before as well as after a bar line; a
+        // second leading tone, for as long as this tone sounds.
+        const Tick reach_from = std::max(tick, kTicksPerBeat) - kTicksPerBeat;
+        std::size_t near = firstOnsetFrom(*voice, reach_from);
+        if (near > 0 && (*voice)[near - 1].start_tick + (*voice)[near - 1].duration >= reach_from)
+          --near;
+        for (; near < voice->size() && (*voice)[near].start_tick <= next_tick + kTicksPerBeat;
+             ++near) {
+          const MaterialNote& other = (*voice)[near];
+          const bool together =
+              other.start_tick < next_tick && other.start_tick + other.duration > tick;
+          if (two_forms(cand, static_cast<int>(other.pitch)) ||
+              (together && cand % 12 == kLeadingTone && other.pitch % 12 == kLeadingTone))
+            return false;
+        }
+      }
+      if (entry <= kStep && exit <= kStep)
+        return true;
+      // A consonance may be leapt to where it steps on, a tone of the triad leapt from as well.
+      const bool leaves_freely =
+          cand % 12 != kLeadingTone && isChordTone(cand, chord.root_pc, chord.minor);
+      return !dissonant(cand, tick) && (exit <= kStep || leaves_freely) &&
+             entry <= (from_steps    ? kStep
+                       : opens_above ? kWidest - 1
+                                     : kWidest) &&
+             exit <= (next_steps ? kStep : kWidest);
+    };
+    std::optional<std::array<int, 3>> best;
+    for (int cand = setting.band_lo; cand <= std::max(setting.band_hi, design); ++cand) {
+      if (!leads_on(cand))
+        continue;
+      const std::array<int, 3> cost = {std::max(std::abs(cand - from), std::abs(next - cand)),
+                                       std::abs(cand - design), cand};
+      if (!best || cost < *best)
+        best = cost;
+    }
+    if (best)
+      tone.pitch = static_cast<std::uint8_t>((*best)[2]);
   }
 }
 
@@ -2393,6 +2539,10 @@ HarnessFixture buildTrioSonataForm(const ResolvedRequest& req) {
         }
       }
     }
+    leadBeatEndsOn(line,
+                   {upper_voice, &lower_voice, &far_voice, &out.material.trio_voices[2].notes,
+                    band_lo, band_hi, mode, &chords},
+                   suspended);
   }
 
   // Declare the prepared suspensions the manuals already form, each as one held note.

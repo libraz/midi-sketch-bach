@@ -24,6 +24,8 @@
 //      rules, on a tone outside the bar's triad, and stamped when it ships.
 //      Every declaration, and the passing tone a chain resumes on, still holds
 //      on the final material the later passes leave.
+//   5. A manual's figure goes on to the next beat: its last tone is seldom a
+//      dissonance stepped into and left by leap.
 
 #include <gtest/gtest.h>
 
@@ -606,6 +608,72 @@ TEST(TrioSonataTest, DeclaredSuspensionShipsTiedWithItsBits) {
           }
           EXPECT_TRUE(held) << "seed=" << seed << " tick=" << pattern.preparation_tick;
           EXPECT_TRUE(resolved) << "seed=" << seed << " tick=" << pattern.resolution_tick;
+        }
+      }
+    }
+  }
+}
+
+TEST(TrioSonataTest, ManualFiguresLeadOnIntoTheNextBeat) {
+  // Beats entered by a leap from an off-beat dissonance that was itself stepped into, among the
+  // beats a manual enters from a tone directly before.
+  const auto over_pedal_dissonant = [](int pitch, int bass) {
+    const std::set<int> kDissonant = {1, 2, 5, 6, 10, 11};
+    return bass >= 0 && kDissonant.count((((pitch - bass) % 12) + 12) % 12) > 0;
+  };
+  for (bool minor : {false, true}) {
+    for (VoiceId voice : {VoiceId{0}, VoiceId{1}}) {
+      int entered = 0;
+      int escaped = 0;
+      for (SubjectCharacter character : kTrioCharacters) {
+        for (std::uint32_t seed = 1; seed <= 4u; ++seed) {
+          const HarnessFixture fixture = buildTrioForm(character, minor, seed);
+          const std::vector<MaterialNote>* line = trioLine(fixture, voice);
+          const std::vector<MaterialNote>* pedal = trioLine(fixture, 2);
+          ASSERT_NE(line, nullptr);
+          ASSERT_NE(pedal, nullptr);
+          for (std::size_t idx = 1; idx + 1 < line->size(); ++idx) {
+            const MaterialNote& tone = (*line)[idx];
+            const MaterialNote& next = (*line)[idx + 1];
+            if (tone.start_tick % kTicksPerBeat == 0 || next.start_tick % kTicksPerBeat != 0 ||
+                tone.start_tick + tone.duration != next.start_tick)
+              continue;
+            ++entered;
+            const int into = std::abs(static_cast<int>(tone.pitch) - (*line)[idx - 1].pitch);
+            const int out_of = std::abs(static_cast<int>(next.pitch) - tone.pitch);
+            const int bass = soundingMaterialPitch(*pedal, tone.start_tick);
+            if (into >= 1 && into <= 2 && out_of > 2 && over_pedal_dissonant(tone.pitch, bass))
+              ++escaped;
+          }
+        }
+      }
+      ASSERT_GT(entered, 0);
+      EXPECT_LT(escaped * 100, entered * 14) << "minor=" << minor << " voice=" << int{voice}
+                                             << " escaped=" << escaped << " of " << entered;
+    }
+  }
+}
+
+TEST(TrioSonataTest, ComposesNoDegreeAlteredOutsideTheHomeKey) {
+  // The manuals' figures refuse the two forms of a degree by pitch class in the home key. That
+  // reading holds only while the form writes no degree of another key.
+  const std::set<int> kMajor = {0, 2, 4, 5, 7, 9, 11};
+  const std::set<int> kMinor = {0, 2, 3, 5, 7, 8, 9, 10, 11};
+  for (bool minor : {false, true}) {
+    for (SubjectCharacter character : kTrioCharacters) {
+      for (std::uint32_t seed = 1; seed <= 4u; ++seed) {
+        const HarnessFixture fixture = buildTrioForm(character, minor, seed);
+        const ComposeResult result =
+            Composer{}.run(fixture.material, fixture.harmony, fixture.voice_plan);
+        ASSERT_FALSE(result.notes.empty());
+        const Tick close = (kDeclarationBars - 1) * kTicksPerBar;
+        for (const NoteEvent& note : result.notes) {
+          const int degree = note.pitch % 12;
+          // The last bar of a minor piece may raise its third.
+          const bool raised_third = minor && note.start_tick >= close && degree == 4;
+          EXPECT_TRUE(raised_third || (minor ? kMinor : kMajor).count(degree) > 0)
+              << "minor=" << minor << " seed=" << seed << " tick=" << note.start_tick
+              << " pitch=" << static_cast<int>(note.pitch);
         }
       }
     }

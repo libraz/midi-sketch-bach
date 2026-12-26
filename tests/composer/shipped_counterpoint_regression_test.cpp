@@ -1692,7 +1692,8 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // successions 35768 -> 36078.
     // A voice goes on after a delayed resolution instead of resting out its figure:
     // successions 36078 -> 36638.
-    {FormType::TrioSonata, 0, 0, 115, 26, 1, 0, 4, 2, 1, 36638, {2, 4, 3, 0}},
+    // The last tone of a manual's beat is chosen with the next one: hidden 115 -> 103.
+    {FormType::TrioSonata, 0, 0, 103, 26, 1, 0, 4, 2, 1, 36638, {2, 4, 3, 0}},
     // The tone before an arrival is re-aimed over a bass pinned to a single
     // octave, and where the consonant window for that re-aim comes back empty it
     // widens to admit a passing dissonance rather than let the parallel ship;
