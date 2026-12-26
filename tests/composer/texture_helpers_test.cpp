@@ -90,8 +90,8 @@ TEST(TextureHelpersTest, LineNoOctaveFitsTakesTheNearerOctaveBelowTheVoiceAbove)
   EXPECT_EQ(offset_of(58, 69, 1), -12);
   // The top voice never passes its ceiling.
   EXPECT_EQ(offset_of(72, 85, 0), -12);
-  // A line that fits is placed as before.
-  EXPECT_EQ(offset_of(38, 50, 2), 0);
+  EXPECT_EQ(offset_of(38, 50, 2), 0) << "it fits";
+  EXPECT_EQ(offset_of(33, 35, 2), 0) << "it fits, and would an octave higher";
 }
 
 TEST(TextureHelpersTest, SectionalBandsFitEveryQualifiedSubjectAndRealAnswer) {

@@ -44,7 +44,7 @@ int nearestOctaveOffsetForBand(const std::array<std::uint8_t, 16>& line, int voi
   const int below = band_lo[static_cast<std::size_t>(voice)] - (static_cast<int>(*lowest) + offset);
   const int above = raised_top - band_hi[static_cast<std::size_t>(voice)];
   const bool clears_voice_above = raised_top <= band_lo[static_cast<std::size_t>(voice) - 1];
-  return above < below && clears_voice_above ? offset + 12 : offset;
+  return below > 0 && above < below && clears_voice_above ? offset + 12 : offset;
 }
 
 bool shouldUseTonalAnswer(const std::array<std::uint8_t, 16>& subject, std::uint8_t tonic_pc) {
