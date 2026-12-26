@@ -19,14 +19,18 @@
 #include <cstdio>
 #include <map>
 #include <set>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "composer/composer.h"
 #include "composer/figuration.h"
 #include "composer/form_builders.h"
 #include "composer/form_director.h"
+#include "composer/rule_helpers.h"
 #include "composer/validator.h"
 #include "core/basic_types.h"
+#include "declared_suspension_test_util.h"
 
 namespace bach::composer {
 namespace {
@@ -86,11 +90,32 @@ std::vector<MaterialNote> halfNoteLayout(const std::vector<MaterialNote>& notes)
   return layout;
 }
 
-// --- Full-set structure -----------------------------------------------------
+// The soggetto states six notes in each bar; the comes enters one bar late.
+constexpr std::size_t kDuxAttacks = 24;
+constexpr std::size_t kComesAttacks = 18;
+
+std::vector<MaterialNote> noteValues(const std::vector<const MaterialNote*>& line) {
+  std::vector<MaterialNote> notes;
+  for (const MaterialNote* note : line)
+    notes.push_back(*note);
+  return notes;
+}
+
+// The attacks the soggetto states in `line`: its notes, and one more for every strong beat a
+// note is tied over, since no tone of the soggetto itself passes a strong beat.
+std::size_t statedAttacks(const std::vector<MaterialNote>& line) {
+  constexpr Tick kHalfBar = kTicksPerBar / 2;
+  std::size_t attacks = line.size();
+  for (const MaterialNote& note : line)
+    attacks += (note.start_tick + note.duration - 1) / kHalfBar - note.start_tick / kHalfBar;
+  return attacks;
+}
 
 // N = 128 (the cap) yields exactly aria + 30 variations + da capo = 32 blocks,
 // 4 + 120 + 4 bars. The canons sit at variations 3, 6, ..., 27; variation 30 is
 // the figuration peak.
+// --- Full-set structure -----------------------------------------------------
+
 TEST(GoldbergCanon, FullSetIsThirtyTwoBlocksWithCanonsAtEveryThird) {
   for (bool minor : {false, true}) {
     const HarnessFixture fx = build(minor, 128, 1);
@@ -292,8 +317,10 @@ TEST(GoldbergCanon, ComesIsTheDiatonicTranspositionDelayedAndTruncated) {
           dux = &block_principal;
           comes = &block_inner;
         }
-        ASSERT_EQ(dux->size(), 24u) << "variation " << v << " dux note count";
-        ASSERT_EQ(comes->size(), 18u) << "variation " << v << " comes note count";
+        ASSERT_EQ(statedAttacks(noteValues(*dux)), kDuxAttacks)
+            << "variation " << v << " dux note count";
+        ASSERT_EQ(statedAttacks(noteValues(*comes)), kComesAttacks)
+            << "variation " << v << " comes note count";
         EXPECT_GE(comes->front()->start_tick, blockStart(blk) + kTicksPerBar)
             << "variation " << v << " comes must start one bar late";
 
@@ -330,6 +357,76 @@ TEST(GoldbergCanon, ComesIsTheDiatonicTranspositionDelayedAndTruncated) {
       }
     }
   }
+}
+
+// A tie replaces an attack the soggetto would strike again, in the leader and one bar later in the
+// answer. It stands only where one of the two is a suspension that holds as composed, and no tone
+// tied in the other is a dissonance.
+TEST(GoldbergCanon, TiedTonesComeInPairsAroundADeclaredSuspension) {
+  std::size_t declared = 0;
+  for (bool minor : {false, true}) {
+    for (std::uint32_t seed : kSeeds) {
+      const HarnessFixture fx = build(minor, 128, seed);
+      const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+      const std::string where = "minor=" + std::to_string(minor) + " seed=" + std::to_string(seed);
+      EXPECT_TRUE(result.validation.failures.empty()) << where;
+      const std::vector<SuspensionPattern>& patterns = fx.material.suspension_patterns;
+      EXPECT_EQ(test::holdingSuspensions(fx.harmony, result.notes, patterns).size(),
+                patterns.size())
+          << where;
+      declared += patterns.size();
+
+      const VoiceOnsetIndex sounding(result.notes);
+      std::set<std::pair<int, Tick>> tied;
+      for (int v = 3; v < 30; v += 3) {
+        const std::vector<MaterialNote>& principal =
+            fx.material.goldberg_variations[static_cast<std::size_t>(v)].notes;
+        for (int voice : {0, 1}) {
+          for (const MaterialNote& note :
+               voice == 0 ? principal : fx.material.goldberg_inner_voice) {
+            if (note.start_tick < blockStart(v) || note.start_tick >= blockStart(v + 1))
+              continue;
+            // The cell's own tones never pass a strong beat.
+            const Tick strong = (note.start_tick / (kTicksPerBeat * 2) + 1) * kTicksPerBeat * 2;
+            if (note.start_tick + note.duration > strong)
+              tied.insert({voice, strong});
+          }
+        }
+      }
+      for (const SuspensionPattern& pattern : patterns) {
+        EXPECT_EQ(tied.count({static_cast<int>(pattern.voice), pattern.suspension_tick}), 1u)
+            << where << " tick " << pattern.suspension_tick;
+      }
+      for (const auto& [voice, tick] : tied) {
+        const int canon = static_cast<int>(tick / blockStart(1)) / 3;
+        const int leader = canon >= 5 ? 1 : 0;
+        const Tick partner_tick = voice == leader ? tick + kTicksPerBar : tick - kTicksPerBar;
+        const std::string at =
+            where + " voice " + std::to_string(voice) + " tick " + std::to_string(tick);
+        EXPECT_EQ(tied.count({1 - voice, partner_tick}), 1u) << at << " has no partner";
+        const auto declares = [&](int held, Tick when) {
+          return std::any_of(patterns.begin(), patterns.end(), [&](const SuspensionPattern& entry) {
+            return static_cast<int>(entry.voice) == held && entry.suspension_tick == when;
+          });
+        };
+        EXPECT_TRUE(declares(voice, tick) || declares(1 - voice, partner_tick)) << at;
+        if (declares(voice, tick))
+          continue;
+        const int bass = sounding.pitchAt(2, tick);
+        const int held = sounding.pitchAt(static_cast<VoiceId>(voice), tick);
+        for (VoiceId other : {VoiceId{0}, VoiceId{1}, VoiceId{2}}) {
+          const int pitch = sounding.pitchAt(other, tick);
+          if (static_cast<int>(other) == voice || pitch == 0)
+            continue;
+          EXPECT_TRUE(rule_helpers::isBassSensitiveConsonance(static_cast<std::uint8_t>(held),
+                                                              static_cast<std::uint8_t>(pitch),
+                                                              static_cast<std::uint8_t>(bass)))
+              << at << " against voice " << static_cast<int>(other);
+        }
+      }
+    }
+  }
+  EXPECT_GT(declared, 0u);
 }
 
 TEST(GoldbergCanon, EveryCanonHasADistinctPitchSequence) {
@@ -679,8 +776,8 @@ TEST(GoldbergCanon, CanonBeforeAFinalFreeVariationKeepsItsComes) {
       if (note.start_tick >= blockStart(3) && note.start_tick < blockStart(4))
         comes.push_back(note);
     }
-    ASSERT_EQ(dux.size(), 24u);
-    ASSERT_EQ(comes.size(), 18u);
+    ASSERT_EQ(statedAttacks(dux), kDuxAttacks);
+    ASSERT_EQ(statedAttacks(comes), kComesAttacks);
     for (std::size_t idx = 0; idx < comes.size(); ++idx) {
       EXPECT_EQ(comes[idx].start_tick, dux[idx].start_tick + kTicksPerBar) << "note " << idx;
       EXPECT_EQ(comes[idx].duration, dux[idx].duration) << "note " << idx;

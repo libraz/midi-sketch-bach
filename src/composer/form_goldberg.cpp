@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "composer/bar_material.h"
 #include "composer/cadenced_progression.h"
 #include "composer/character_profile.h"
+#include "composer/delayed_resolution.h"
 #include "composer/figuration.h"
 #include "composer/figuration_palette.h"
 #include "composer/form_builders.h"
@@ -1217,6 +1219,85 @@ std::vector<MaterialNote> designInnerLine(const std::vector<MaterialNote>& upper
   return std::move(pool[kept].line);
 }
 
+// A tone a canon line strikes again on a strong beat and then leaves by step downward.
+struct RestruckTone {
+  std::size_t index = 0;  // The second attack.
+  HeldToneFigure figure;  // The two attacks as one held tone.
+};
+
+std::optional<RestruckTone> restruckToneAt(const std::vector<MaterialNote>& line, Tick beat) {
+  const auto struck =
+      std::lower_bound(line.begin(), line.end(), beat,
+                       [](const MaterialNote& note, Tick tick) { return note.start_tick < tick; });
+  if (struck == line.begin() || struck == line.end() || std::next(struck) == line.end() ||
+      struck->start_tick != beat)
+    return std::nullopt;
+  const MaterialNote& before = *std::prev(struck);
+  const MaterialNote& after = *std::next(struck);
+  const int step_down = static_cast<int>(struck->pitch) - static_cast<int>(after.pitch);
+  if (before.pitch != struck->pitch || before.start_tick + before.duration != beat ||
+      after.start_tick != beat + struck->duration || step_down < 1 || step_down > 2)
+    return std::nullopt;
+  RestruckTone tone;
+  tone.index = static_cast<std::size_t>(struck - line.begin());
+  tone.figure.preparation_tick = before.start_tick;
+  tone.figure.suspension_tick = beat;
+  tone.figure.resolution_tick = after.start_tick;
+  tone.figure.end_tick = after.start_tick + after.duration;
+  tone.figure.held_pitch = struck->pitch;
+  tone.figure.resolution_pitch = after.pitch;
+  return tone;
+}
+
+// Tie the tones a canon block strikes again on its strong beats, leader and answer alike, where
+// that makes a suspension in at least one of them and leaves no unprepared dissonance in the
+// other. A tie over a consonance is a plain held tone and is not declared.
+void tieCanonRestrikes(HarnessFixture& out, int blk) {
+  constexpr std::size_t kLines = 2;
+  const std::array<std::vector<MaterialNote>*, kLines> lines = {
+      &out.material.goldberg_variations[static_cast<std::size_t>(blk)].notes,
+      &out.material.goldberg_inner_voice};
+  const std::vector<TextureVoice> texture = {
+      {0, {lines[0]}}, {1, {lines[1]}}, {2, {&out.material.goldberg_aria_bass}}};
+  const std::size_t leader = canonLayout(blk / 3 - 1).imitate_above ? 1 : 0;
+  const Tick block_end = barTick((blk + 1) * 4);
+  for (Tick beat = barTick(blk * 4) + kHalf; beat + kTicksPerBar < block_end; beat += kHalf) {
+    std::array<std::optional<RestruckTone>, kLines> tones;
+    std::array<HeldToneReading, kLines> readings{};
+    std::array<SuspensionType, kLines> types{};
+    bool admitted = true;
+    for (std::size_t line = 0; line < kLines && admitted; ++line) {
+      tones[line] = restruckToneAt(*lines[line], line == leader ? beat : beat + kTicksPerBar);
+      if (tones[line])
+        readings[line] =
+            readHeldTone(out.harmony, texture, line, tones[line]->figure, &types[line]);
+      admitted = tones[line] && readings[line] != HeldToneReading::kIllegal;
+    }
+    if (!admitted ||
+        std::count(readings.begin(), readings.end(), HeldToneReading::kSuspension) == 0)
+      continue;
+    for (std::size_t line = 0; line < kLines; ++line) {
+      std::vector<MaterialNote>& notes = *lines[line];
+      const std::size_t struck = tones[line]->index;
+      const HeldToneFigure& figure = tones[line]->figure;
+      notes[struck - 1].duration += notes[struck].duration;
+      notes.erase(notes.begin() + static_cast<std::ptrdiff_t>(struck));
+      if (readings[line] != HeldToneReading::kSuspension)
+        continue;
+      SuspensionPattern pattern;
+      pattern.type = types[line];
+      pattern.voice = static_cast<VoiceId>(line);
+      pattern.preparation_tick = figure.preparation_tick;
+      pattern.suspension_tick = figure.suspension_tick;
+      pattern.resolution_tick = figure.resolution_tick;
+      pattern.preparation_pitch = figure.held_pitch;
+      pattern.suspension_pitch = figure.held_pitch;
+      pattern.resolution_pitch = figure.resolution_pitch;
+      out.material.suspension_patterns.push_back(pattern);
+    }
+  }
+}
+
 // The kind a variation block is written as. A set too short for the da capo
 // ends on its last variation, which carries the closing cadence over the coda
 // bass; an imitative block cannot take it, because its comes would have to
@@ -1906,6 +1987,10 @@ HarnessFixture buildGoldbergVariationsForm(const ResolvedRequest& req) {
     close_span.subdivision = Subdivision::Quarter;
     out.voice_plan.spans.push_back(close_span);
   }
+
+  // Last, on the texture as it sounds: a tie moves no pitch, so nothing above reads otherwise.
+  for (int blk : canon_blocks)
+    tieCanonRestrikes(out, blk);
 
   return out;
 }
