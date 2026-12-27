@@ -1847,7 +1847,7 @@ void expectUpperVoicesSoundInsideCompass(FormType form, Key tonic) {
           HarnessFixture fx;
           ASSERT_EQ(buildFormFixture(req, &fx), FormDirectorStatus::Ok);
           ComposeResult r = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
-          const auto placement = placeInOutputCompass(&r, fx.material, fx.harmony, tonic,
+          const auto placement = placeInOutputCompass(&r, &fx.material, fx.harmony, tonic,
                                                       instrument, fx.harmony.ticksPerBar(),
                                                       [](const ComposeResult&) { return false; });
           ASSERT_TRUE(placement.has_value());

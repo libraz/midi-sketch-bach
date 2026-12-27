@@ -11,6 +11,7 @@
 #include <iterator>
 #include <set>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "application/composition_service.h"
@@ -82,8 +83,9 @@ TEST(CompassPlacementTest, ScoreThatFitsByWholeOctaveMovesNothing) {
   addNote(&result, 0, kTicksPerBar, 40, 1);
   const ComposeResult before = result;
   int accept_calls = 0;
+  Material material;
   const auto placement = placeInOutputCompass(
-      &result, Material{}, HarmonicPlan{}, Key::D, InstrumentType::Organ, kTicksPerBar,
+      &result, &material, HarmonicPlan{}, Key::D, InstrumentType::Organ, kTicksPerBar,
       [&accept_calls](const ComposeResult&) { return ++accept_calls > 0; });
   ASSERT_TRUE(placement.has_value());
   EXPECT_EQ(placement->octave_shift,
@@ -96,7 +98,8 @@ TEST(CompassPlacementTest, ScoreThatFitsByWholeOctaveMovesNothing) {
 
 TEST(CompassPlacementTest, BarOutsideTheCompassMovesAnOctaveInward) {
   ComposeResult result = wideScore(/*first_bass=*/38);
-  const auto placement = placeInOutputCompass(&result, Material{}, HarmonicPlan{}, Key::D,
+  Material material;
+  const auto placement = placeInOutputCompass(&result, &material, HarmonicPlan{}, Key::D,
                                               InstrumentType::Organ, kTicksPerBar, kAcceptAll);
   ASSERT_TRUE(placement.has_value());
   expectInsideOrganCompass(result, Key::D, placement->octave_shift);
@@ -113,7 +116,8 @@ TEST(CompassPlacementTest, BarOutsideTheCompassMovesAnOctaveInward) {
 // Over a C2 the A of bar 1, raised alone, would end the line a sixth above it: both come up.
 TEST(CompassPlacementTest, BarOutsideTheCompassTakesTheToneASixthBelowIt) {
   ComposeResult result = wideScore();
-  const auto placement = placeInOutputCompass(&result, Material{}, HarmonicPlan{}, Key::D,
+  Material material;
+  const auto placement = placeInOutputCompass(&result, &material, HarmonicPlan{}, Key::D,
                                               InstrumentType::Organ, kTicksPerBar, kAcceptAll);
   ASSERT_TRUE(placement.has_value());
   expectInsideOrganCompass(result, Key::D, placement->octave_shift);
@@ -133,7 +137,7 @@ TEST(CompassPlacementTest, PinnedNotesStayWhileAnotherPlacementExists) {
   held.suspension_tick = kTicksPerBar + kTicksPerBeat;
   held.resolution_tick = kTicksPerBar + 2 * kTicksPerBeat;
   material.suspension_patterns.push_back(held);
-  const auto placement = placeInOutputCompass(&result, material, HarmonicPlan{}, Key::D,
+  const auto placement = placeInOutputCompass(&result, &material, HarmonicPlan{}, Key::D,
                                               InstrumentType::Organ, kTicksPerBar, kAcceptAll);
   ASSERT_TRUE(placement.has_value());
   expectInsideOrganCompass(result, Key::D, placement->octave_shift);
@@ -147,8 +151,9 @@ TEST(CompassPlacementTest, PinnedNotesStayWhileAnotherPlacementExists) {
 TEST(CompassPlacementTest, RejectedPlacementLeavesTheScoreAsComposed) {
   ComposeResult result = wideScore();
   const ComposeResult before = result;
+  Material material;
   const auto placement =
-      placeInOutputCompass(&result, Material{}, HarmonicPlan{}, Key::D, InstrumentType::Organ,
+      placeInOutputCompass(&result, &material, HarmonicPlan{}, Key::D, InstrumentType::Organ,
                            kTicksPerBar, [](const ComposeResult&) { return false; });
   ASSERT_TRUE(placement.has_value());
   EXPECT_EQ(placement->displaced_notes, 0u);
@@ -166,8 +171,10 @@ struct SeamCase {
   std::array<std::uint8_t, 4> around{38, 33, 35, 36};  // 0 for a rest.
   Tick upper_leaps_at = 2 * kTicksPerBar + 2 * kTicksPerBeat;
   VoiceIntent around_intent = VoiceIntent::FigurationCarrier;
-  bool middle_voice = false;                    // A C3 on the last beat of the first bar.
+  bool middle_voice = false;  // `middle_pitch` on the last beat of the first bar.
+  std::uint8_t middle_pitch = 48;
   std::array<std::uint8_t, 4> middle_around{};  // The middle voice's second bar; 0 for a rest.
+  HarmonicPlan harmony;
 };
 
 ComposeResult seamScore(const SeamCase& scene) {
@@ -177,7 +184,7 @@ ComposeResult seamScore(const SeamCase& scene) {
   for (int half = 0; half < 8; ++half)
     addNote(&result, 3 * kTicksPerBar + half * kTicksPerBeat / 2, kTicksPerBeat / 2, 84, 0);
   if (scene.middle_voice)
-    addNote(&result, 3 * kTicksPerBeat, kTicksPerBeat, 48, 1);
+    addNote(&result, 3 * kTicksPerBeat, kTicksPerBeat, scene.middle_pitch, 1);
   for (int beat = 0; beat < 4; ++beat) {
     if (scene.middle_around[beat] != 0)
       addNote(&result, kTicksPerBar + beat * kTicksPerBeat, kTicksPerBeat,
@@ -196,10 +203,10 @@ ComposeResult seamScore(const SeamCase& scene) {
 }
 
 // The octave each tone of `voice` in the first two bars is raised by; the last two bars stay.
-std::vector<int> raisedTones(const SeamCase& scene, VoiceId voice, const Material& material) {
+std::vector<int> raisedTones(const SeamCase& scene, VoiceId voice, Material material) {
   ComposeResult result = seamScore(scene);
   const ComposeResult before = result;
-  const auto placement = placeInOutputCompass(&result, material, HarmonicPlan{}, Key::D,
+  const auto placement = placeInOutputCompass(&result, &material, scene.harmony, Key::D,
                                               InstrumentType::Organ, kTicksPerBar, kAcceptAll);
   EXPECT_TRUE(placement.has_value());
   EXPECT_EQ(placement->octave_shift, -12);
@@ -305,6 +312,268 @@ TEST(CompassPlacementTest, RaisedStretchTakesAnotherToneRatherThanBeginOnASixth)
   EXPECT_EQ(raisedBeats(scene), (Raised{0, 0, 0, 0, 1, 1, 1, 1}));
 }
 
+// One declared suspension of `voice`, a beat to each tone from beat `first` of the piece on.
+SuspensionPattern heldFromBeat(VoiceId voice, int first) {
+  SuspensionPattern held;
+  held.voice = voice;
+  held.preparation_tick = first * kTicksPerBeat;
+  held.suspension_tick = (first + 1) * kTicksPerBeat;
+  held.resolution_tick = (first + 2) * kTicksPerBeat;
+  return held;
+}
+
+// The upper line's last bar, on C6, is declared too, so the bass is the cheaper line to move.
+Material suspendedBass(std::vector<SuspensionPattern> bass) {
+  Material material;
+  material.suspension_patterns = std::move(bass);
+  material.suspension_patterns.push_back(heldFromBeat(0, 12));
+  material.suspension_patterns.push_back(heldFromBeat(0, 13));
+  return material;
+}
+
+TEST(CompassPlacementTest, RaisedStretchDoesNotBeginInsideASuspension) {
+  EXPECT_EQ(raisedBeats(SeamCase{}, suspendedBass({})), (Raised{0, 0, 0, 0, 0, 1, 1, 1}));
+  EXPECT_EQ(raisedBeats(SeamCase{}, suspendedBass({heldFromBeat(2, 4)})),
+            (Raised{0, 0, 0, 0, 1, 1, 1, 1}));
+}
+
+TEST(CompassPlacementTest, RaisedStretchDoesNotEndInsideASuspension) {
+  SeamCase scene;
+  scene.around = {38, 33, 38, 38};
+  EXPECT_EQ(raisedBeats(scene, suspendedBass({})), (Raised{0, 0, 0, 0, 0, 1, 0, 0}));
+  EXPECT_EQ(raisedBeats(scene, suspendedBass({heldFromBeat(2, 5)})),
+            (Raised{0, 0, 0, 0, 0, 1, 1, 1}));
+}
+
+// The bar line stands inside the chain: the resolution of the first prepares the second.
+TEST(CompassPlacementTest, RaisedStretchTakesAWholeChainOfSuspensions) {
+  SeamCase scene;
+  scene.before = {45, 50, 45, 43};
+  EXPECT_EQ(raisedBeats(scene, suspendedBass({heldFromBeat(2, 2), heldFromBeat(2, 4)})),
+            (Raised{0, 0, 1, 1, 1, 1, 1, 1}));
+}
+
+// The chain runs on past the bar after the one that is raised.
+TEST(CompassPlacementTest, RaisedStretchTakesAChainThatEndsTwoBarsLater) {
+  constexpr std::uint8_t kBassLine[16] = {45, 47, 45, 43, 40, 33, 38, 36,
+                                          38, 36, 38, 36, 38, 36, 43, 43};
+  ComposeResult result;
+  for (int bar = 0; bar < 4; ++bar)
+    addNote(&result, bar * kTicksPerBar, kTicksPerBar, 72, 0);
+  for (int half = 0; half < 8; ++half)
+    addNote(&result, 4 * kTicksPerBar + half * kTicksPerBeat / 2, kTicksPerBeat / 2, 84, 0);
+  const std::size_t first_bass = result.notes.size();
+  for (int beat = 0; beat < 16; ++beat)
+    addNote(&result, beat * kTicksPerBeat, kTicksPerBeat, kBassLine[beat], 2);
+  const ComposeResult before = result;
+  Material material;
+  material.suspension_patterns = {heldFromBeat(2, 5),  heldFromBeat(2, 7),  heldFromBeat(2, 9),
+                                  heldFromBeat(2, 11), heldFromBeat(0, 16), heldFromBeat(0, 17)};
+  const auto placement = placeInOutputCompass(&result, &material, HarmonicPlan{}, Key::D,
+                                              InstrumentType::Organ, kTicksPerBar, kAcceptAll);
+  ASSERT_TRUE(placement.has_value());
+  expectInsideOrganCompass(result, Key::D, placement->octave_shift);
+  std::vector<int> raised;
+  for (std::size_t idx = first_bass; idx < result.notes.size(); ++idx)
+    raised.push_back((static_cast<int>(result.notes[idx].pitch) - before.notes[idx].pitch) / 12);
+  EXPECT_EQ(raised, (Raised{0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0}));
+}
+
+// The bass's three tones from beat `first` as `scene` writes them.
+SuspensionPattern declaredFromBeat(const SeamCase& scene, int first) {
+  SuspensionPattern held = heldFromBeat(2, first);
+  const auto written = [&](int beat) {
+    return beat < 4 ? scene.before[beat] : scene.around[beat - 4];
+  };
+  held.preparation_pitch = written(first);
+  held.suspension_pitch = written(first + 1);
+  held.resolution_pitch = written(first + 2);
+  return held;
+}
+
+// Whether the bass's first declaration names the pitches its line has at its three ticks.
+bool declarationSounds(const ComposeResult& score, const Material& material) {
+  const SuspensionPattern& held = material.suspension_patterns.front();
+  const auto sounds = [&](Tick tick, std::uint8_t pitch) {
+    return std::any_of(score.notes.begin(), score.notes.end(), [&](const NoteEvent& note) {
+      return note.voice == held.voice && note.start_tick == tick && note.pitch == pitch;
+    });
+  };
+  return sounds(held.preparation_tick, held.preparation_pitch) &&
+         sounds(held.suspension_tick, held.suspension_pitch) &&
+         sounds(held.resolution_tick, held.resolution_pitch);
+}
+
+TEST(CompassPlacementTest, SuspensionMovedWholeTakesItsDeclarationAlong) {
+  const SeamCase scene;
+  for (const bool taken : {true, false}) {
+    ComposeResult result = seamScore(scene);
+    Material material = suspendedBass({declaredFromBeat(scene, 4)});
+    std::vector<bool> sounded;
+    const auto placement =
+        placeInOutputCompass(&result, &material, HarmonicPlan{}, Key::D, InstrumentType::Organ,
+                             kTicksPerBar, [&](const ComposeResult& placed) {
+                               sounded.push_back(declarationSounds(placed, material));
+                               return taken;
+                             });
+    ASSERT_TRUE(placement.has_value());
+    ASSERT_FALSE(sounded.empty());
+    EXPECT_TRUE(sounded.front());
+    const SuspensionPattern& held = material.suspension_patterns.front();
+    EXPECT_EQ(held.preparation_pitch, taken ? 50 : 38);
+    EXPECT_EQ(held.suspension_pitch, taken ? 45 : 33);
+    EXPECT_EQ(held.resolution_pitch, taken ? 47 : 35);
+    EXPECT_TRUE(declarationSounds(result, material));
+  }
+}
+
+// The C3 over the last beat of the first bar holds the preparation down, so the plan can only
+// raise the other two tones; the declaration stays and the plan is refused by it.
+TEST(CompassPlacementTest, SuspensionMovedInPartKeepsItsDeclaration) {
+  SeamCase scene = sceneRaisedFromTheBarBefore();
+  scene.middle_voice = true;
+  ComposeResult result = seamScore(scene);
+  const ComposeResult before = result;
+  Material material = suspendedBass({declaredFromBeat(scene, 3)});
+  int refused = 0;
+  const auto placement = placeInOutputCompass(
+      &result, &material, HarmonicPlan{}, Key::D, InstrumentType::Organ, kTicksPerBar,
+      [&](const ComposeResult& placed) {
+        // The bass's last beat of the first bar and first of the second.
+        constexpr std::size_t kHeld = 14;
+        if (placed.notes[kHeld].pitch == before.notes[kHeld].pitch &&
+            placed.notes[kHeld + 1].pitch != before.notes[kHeld + 1].pitch) {
+          ++refused;
+          EXPECT_FALSE(declarationSounds(placed, material));
+          EXPECT_EQ(material.suspension_patterns.front().preparation_pitch, 40);
+          EXPECT_EQ(material.suspension_patterns.front().suspension_pitch, 38);
+          EXPECT_EQ(material.suspension_patterns.front().resolution_pitch, 33);
+        }
+        return false;
+      });
+  ASSERT_TRUE(placement.has_value());
+  EXPECT_EQ(refused, 1);
+  EXPECT_EQ(material.suspension_patterns.front().preparation_pitch, 40);
+  EXPECT_TRUE(declarationSounds(result, material));
+}
+
+// Begun at the A the stretch leaps a major seventh, begun at the bar line a minor one.
+TEST(CompassPlacementTest, RaisedStretchBeginsOnAMinorSeventhRatherThanAMajorOne) {
+  SeamCase scene;
+  scene.before = {45, 47, 45, 36};
+  scene.around = {34, 33, 35, 36};
+  scene.middle_voice = true;
+  EXPECT_EQ(raisedBeats(scene), (Raised{0, 0, 0, 0, 1, 1, 1, 1}));
+}
+
+// The minor seventh would now leave a C with a B2 above it: a tone that owes a step where the chord
+// is G's. Where the C is the chord's root the clash is the other voice's to resolve, so the leap
+// is let through.
+TEST(CompassPlacementTest, RaisedStretchTakesNoMinorSeventhOffAToneThatOwesAStep) {
+  SeamCase scene;
+  scene.before = {45, 47, 45, 36};
+  scene.around = {34, 33, 35, 36};
+  scene.middle_voice = true;
+  scene.middle_pitch = 47;
+  scene.harmony.chords = {ChordEvent{}};
+  scene.harmony.chords.front().root_pc = 7;
+  EXPECT_EQ(raisedBeats(scene), (Raised{0, 0, 0, 0, 0, 1, 1, 1}));
+  scene.harmony.chords.front().root_pc = 0;
+  EXPECT_EQ(raisedBeats(scene), (Raised{0, 0, 0, 0, 1, 1, 1, 1}));
+  // Nor under G's chord where nothing clashes with it.
+  scene.harmony.chords.front().root_pc = 7;
+  scene.middle_pitch = 48;
+  EXPECT_EQ(raisedBeats(scene), (Raised{0, 0, 0, 0, 1, 1, 1, 1}));
+}
+
+// The C is again the chord's root under the B2, but a neighbour of the B flat it returns to.
+TEST(CompassPlacementTest, RaisedStretchTakesNoMinorSeventhOffANeighbourThatReturns) {
+  SeamCase scene;
+  scene.before = {45, 47, 34, 36};
+  scene.around = {34, 33, 35, 36};
+  scene.middle_voice = true;
+  scene.middle_pitch = 47;
+  scene.harmony.chords = {ChordEvent{}};
+  EXPECT_EQ(raisedBeats(scene), (Raised{0, 0, 0, 0, 0, 1, 1, 1}));
+}
+
+// Raised with the A's at both ends of its bar, the bass between them stands over a middle voice
+// that is held where it is.
+SeamCase sceneRaisedAcrossTheMiddleVoice(std::uint8_t middle) {
+  SeamCase scene;
+  scene.around = {33, 45, 45, 33};
+  scene.middle_around = {0, middle, 0, 0};
+  return scene;
+}
+
+TEST(CompassPlacementTest, RaisedStretchReturnsWhereItWouldCrossAnotherVoice) {
+  const Material material = suspendedBass({heldFromBeat(1, 5)});
+  EXPECT_EQ(raisedBeats(sceneRaisedAcrossTheMiddleVoice(52), material),
+            (Raised{0, 0, 0, 0, 1, 0, 0, 1}));
+  // Meeting the voice in unison is no crossing.
+  EXPECT_EQ(raisedBeats(sceneRaisedAcrossTheMiddleVoice(57), material),
+            (Raised{0, 0, 0, 0, 1, 1, 1, 1}));
+}
+
+TEST(CompassPlacementTest, RaisedStretchReturnsNoPartOfASuspension) {
+  EXPECT_EQ(raisedBeats(sceneRaisedAcrossTheMiddleVoice(52),
+                        suspendedBass({heldFromBeat(1, 5), heldFromBeat(2, 4)})),
+            (Raised{0, 0, 0, 0, 1, 1, 1, 1}));
+}
+
+TEST(CompassPlacementTest, RaisedToneOutsideTheCompassDoesNotReturn) {
+  SeamCase scene = sceneRaisedAcrossTheMiddleVoice(0);
+  scene.middle_around = {44, 0, 0, 0};
+  EXPECT_EQ(raisedBeats(scene, suspendedBass({heldFromBeat(1, 4)})),
+            (Raised{0, 0, 0, 0, 1, 1, 1, 1}));
+}
+
+TEST(CompassPlacementTest, PieceOutsideTheCompassFailsOnce) {
+  const auto failuresAt = [](std::uint8_t low, std::uint8_t high) {
+    ComposeResult result;
+    addNote(&result, 0, kTicksPerBar, high, 0);
+    addNote(&result, 0, kTicksPerBar, low, 1);
+    ValidationReport report;
+    requireInsideCompass(result.notes, InstrumentType::Organ, -10, &report);
+    return report.failures;
+  };
+  EXPECT_TRUE(failuresAt(34, 94).empty());
+  for (const auto& failures : {failuresAt(33, 94), failuresAt(34, 95), failuresAt(33, 95)}) {
+    ASSERT_EQ(failures.size(), 1u);
+    EXPECT_EQ(failures.front().rule_id, "outside_instrument_compass");
+    EXPECT_EQ(failures.front().kind, FailKind::MusicalFail);
+  }
+}
+
+// Each spans the organ's compass and a semitone or two. The first lifts a suspension of the bass,
+// the second the last of a chain, the third a chain longer than a bar; the fourth lifts a bass
+// line that would cross the middle voice.
+TEST(CompassPlacementTest, PieceWiderThanTheOrganSoundsInsideIt) {
+  struct Request {
+    SubjectCharacter character;
+    Key tonic;
+    bool is_minor;
+    std::uint16_t bars;
+    std::uint32_t seed;
+  };
+  for (const Request& wide : {Request{SubjectCharacter::Playful, Key::D, false, 124, 2},
+                              Request{SubjectCharacter::Severe, Key::Cs, true, 124, 7},
+                              Request{SubjectCharacter::Noble, Key::Cs, false, 64, 33},
+                              Request{SubjectCharacter::Severe, Key::Cs, true, 128, 25}}) {
+    ComposeRequest request;
+    request.form = FormType::Fugue;
+    request.character = wide.character;
+    request.tonic = wide.tonic;
+    request.is_minor = wide.is_minor;
+    request.target_bars = wide.bars;
+    request.seed = wide.seed;
+    const test::ProductGateResult gate = test::runProductGate(request);
+    EXPECT_TRUE(gate.ships()) << "seed " << wide.seed;
+    EXPECT_GT(gate.placement.displaced_notes, 0u);
+    expectInsideOrganCompass(gate.shipped, wide.tonic, gate.placement.octave_shift);
+  }
+}
+
 // The bass's whole bar, raised, would stand over the middle voice's first tone of it.
 TEST(CompassPlacementTest, LineGoesBackWhereTheSettledBassLeavesItRoom) {
   SeamCase scene;
@@ -341,7 +610,8 @@ ComposeResult violinScore() {
 // octave inward.
 TEST(CompassPlacementTest, PreferredCompassIsPlacedLikeAHardOne) {
   ComposeResult result = violinScore();
-  const auto placement = placeInOutputCompass(&result, Material{}, HarmonicPlan{}, Key::G,
+  Material material;
+  const auto placement = placeInOutputCompass(&result, &material, HarmonicPlan{}, Key::G,
                                               InstrumentType::Violin, kTicksPerBar, kAcceptAll);
   ASSERT_TRUE(placement.has_value());
   EXPECT_GT(placement->displaced_notes, 0u);
@@ -359,7 +629,8 @@ TEST(CompassPlacementTest, PreferredCompassIsPlacedLikeAHardOne) {
 TEST(CompassPlacementTest, PreferredCompassLeavesAFittingScoreUntouched) {
   ComposeResult result = violinScore();
   const ComposeResult before = result;
-  const auto placement = placeInOutputCompass(&result, Material{}, HarmonicPlan{}, Key::C,
+  Material material;
+  const auto placement = placeInOutputCompass(&result, &material, HarmonicPlan{}, Key::C,
                                               InstrumentType::Violin, kTicksPerBar, kAcceptAll);
   ASSERT_TRUE(placement.has_value());
   EXPECT_EQ(placement->displaced_notes, 0u);
@@ -401,7 +672,7 @@ TEST(CompassPlacementTest, ChaconneSoundsInsideTheViolinCompassInEveryKey) {
       resolveFixtureOrnamentContext(fixture, request.form, total, &ornament);
       applyOrnamentPass(result, ornament, fixture.material.suspension_patterns);
       const auto placement = placeInOutputCompass(
-          &result, fixture.material, fixture.harmony, key, InstrumentType::Violin,
+          &result, &fixture.material, fixture.harmony, key, InstrumentType::Violin,
           fixture.harmony.ticksPerBar(), [&](const ComposeResult& placed) {
             ValidationReport report =
                 Validator{}.validate(placed.notes, placed.provenance, fixture.harmony,
@@ -448,27 +719,80 @@ void countLeaps(const std::vector<NoteEvent>& notes, VoiceId voice, LineLeaps* l
   }
 }
 
-// Every shipped fugue-form request. No note a declaration pins and none inside a declared doubling
-// changes its octave, and the bass of the placed pieces leaps by the pinned number of sixths.
-TEST(CompassPlacementTest, ShippedPiecesMoveNoDeclaredToneAndKeepTheBassLeapCounts) {
+struct MovedSuspensions {
+  std::size_t count = 0;
+  std::size_t notes = 0;
+};
+
+// The suspensions whose declared pitches stand off the line as it was composed.
+MovedSuspensions movedSuspensions(const test::ProductGateResult& gate) {
+  MovedSuspensions result;
+  std::set<std::size_t> moved;
+  for (const SuspensionPattern& held : gate.fixture.material.suspension_patterns) {
+    const bool as_composed = std::any_of(
+        gate.composed.notes.begin(), gate.composed.notes.end(), [&](const NoteEvent& note) {
+          return note.voice == held.voice && note.start_tick <= held.preparation_tick &&
+                 held.preparation_tick < note.start_tick + note.duration &&
+                 note.pitch == held.preparation_pitch;
+        });
+    result.count += as_composed ? 0 : 1;
+    for (std::size_t idx = 0; idx < gate.shipped.notes.size(); ++idx) {
+      const NoteEvent& note = gate.shipped.notes[idx];
+      if (!as_composed && note.voice == held.voice && note.start_tick >= held.preparation_tick &&
+          note.start_tick <= held.resolution_tick)
+        moved.insert(idx);
+    }
+  }
+  result.notes = moved.size();
+  return result;
+}
+
+// The declared suspension tones that `gate`'s piece does not sound at their ticks, as written.
+int unsoundedSuspensionTones(const test::ProductGateResult& gate) {
+  int unsounded = 0;
+  for (const SuspensionPattern& held : gate.fixture.material.suspension_patterns) {
+    for (const auto& [tick, pitch] : {std::pair{held.preparation_tick, held.preparation_pitch},
+                                      std::pair{held.suspension_tick, held.suspension_pitch},
+                                      std::pair{held.resolution_tick, held.resolution_pitch}}) {
+      bool sounds = false;
+      for (std::size_t idx = 0; idx < gate.shipped.notes.size(); ++idx) {
+        const NoteEvent& note = gate.shipped.notes[idx];
+        const NoteProvenance& prov = gate.shipped.provenance[idx];
+        const Tick start = prov.has_authored_note ? prov.authored_start_tick : note.start_tick;
+        const Tick length = prov.has_authored_note ? prov.authored_duration : note.duration;
+        sounds = sounds || (note.voice == held.voice && start <= tick && tick < start + length &&
+                            (prov.has_authored_note ? prov.authored_pitch : note.pitch) == pitch);
+      }
+      unsounded += sounds ? 0 : 1;
+    }
+  }
+  return unsounded;
+}
+
+// Every shipped fugue-form request. Of the notes a declaration pins, only those of a suspension
+// moved whole change their octave, none inside a declared doubling does, and the bass of the
+// placed pieces leaps by the pinned number of sixths.
+TEST(CompassPlacementTest, ShippedPiecesMoveOnlyWholeSuspensionsAndKeepTheBassLeapCounts) {
   struct Pin {
     FormType form;
     std::size_t placed;
+    std::size_t suspensions;
     LineLeaps bass;
   };
   // Every shipped request is read, so these rows bind by themselves. Sixths move with the tones the
-  // bass is given and with the pieces placed: fugue 329 to 337 over one piece more, F&F 181 to 161
-  // over two fewer.
+  // bass is given and with the pieces placed: fugue 337 to 412 over six pieces more, prelude and
+  // fugue 341 to 359 over four, all of which stand on the whole compass.
   const Pin pins[] = {
-      {FormType::Fugue, 68, {32064, 3031, 337}},
-      {FormType::PreludeAndFugue, 73, {22854, 3925, 341}},
-      {FormType::FantasiaAndFugue, 32, {3696, 1330, 161}},
-      {FormType::ToccataAndFugue, 25, {2053, 603, 39}},
+      {FormType::Fugue, 74, 10, {35825, 3405, 412}},
+      {FormType::PreludeAndFugue, 77, 4, {24748, 4237, 359}},
+      {FormType::FantasiaAndFugue, 32, 0, {3696, 1330, 161}},
+      {FormType::ToccataAndFugue, 25, 0, {2053, 603, 39}},
   };
   constexpr VoiceId kBass = 2;
   for (const Pin& pin : pins) {
     SCOPED_TRACE(formTypeToString(pin.form));
     std::size_t placed = 0;
+    std::size_t suspensions = 0;
     LineLeaps bass;
     test::ShippedSurface slice;
     slice.forms = {pin.form};
@@ -477,7 +801,10 @@ TEST(CompassPlacementTest, ShippedPiecesMoveNoDeclaredToneAndKeepTheBassLeapCoun
       if (gate.placement.displaced_notes == 0)
         return;
       ++placed;
-      EXPECT_EQ(gate.placement.pinned_notes, 0u) << test::cellName(cell);
+      const MovedSuspensions moved = movedSuspensions(gate);
+      suspensions += moved.count;
+      EXPECT_EQ(gate.placement.pinned_notes, moved.notes) << test::cellName(cell);
+      EXPECT_EQ(unsoundedSuspensionTones(gate), 0) << test::cellName(cell);
       countLeaps(gate.shipped.notes, kBass, &bass);
       std::set<std::tuple<VoiceId, Tick, int>> composed;
       for (const NoteEvent& note : gate.composed.notes)
@@ -499,6 +826,7 @@ TEST(CompassPlacementTest, ShippedPiecesMoveNoDeclaredToneAndKeepTheBassLeapCoun
       }
     });
     EXPECT_EQ(placed, pin.placed);
+    EXPECT_EQ(suspensions, pin.suspensions);
     EXPECT_EQ(bass.successions, pin.bass.successions);
     EXPECT_EQ(bass.wide, pin.bass.wide);
     EXPECT_EQ(bass.sixths, pin.bass.sixths);

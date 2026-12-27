@@ -263,7 +263,7 @@ CompositionStatus compose(const CompositionRequest& request, CompositionProduct*
   // the validator reads, and the report must describe the notes that sound.
   std::optional<composer::ValidationReport> placed_validation;
   const auto placement = composer::placeInOutputCompass(
-      &out->composition, fixture.material, fixture.harmony, effective.key.tonic, out->instrument,
+      &out->composition, &fixture.material, fixture.harmony, effective.key.tonic, out->instrument,
       ticks_per_bar, [&](const composer::ComposeResult& placed) {
         composer::ValidationReport report = validateFinal(placed);
         if (!report.failures.empty())
@@ -278,6 +278,10 @@ CompositionStatus compose(const CompositionRequest& request, CompositionProduct*
   out->output_octave_shift = placement->octave_shift;
   out->final_validation = placement->displaced_notes > 0 ? std::move(*placed_validation)
                                                          : validateFinal(out->composition);
+  const int sounding_shift =
+      keyTranspositionSemitones(effective.key.tonic) + out->output_octave_shift;
+  composer::requireInsideCompass(out->composition.notes, out->instrument, sounding_shift,
+                                 &out->final_validation);
   if (!out->final_validation.failures.empty()) {
     out->final_validation.status = composer::ValidationStatus::FailedSpan;
   }
@@ -295,9 +299,8 @@ CompositionStatus compose(const CompositionRequest& request, CompositionProduct*
   // The figure is only meaningful against the compass the output is placed in, which is
   // judged on sounding pitches: key transposition plus the output octave displacement.
   for (auto& metrics : out->final_validation.texture_metrics) {
-    metrics.compass_violation_count = composer::countCompassViolations(
-        out->composition.notes, out->instrument,
-        keyTranspositionSemitones(effective.key.tonic) + out->output_octave_shift);
+    metrics.compass_violation_count =
+        composer::countCompassViolations(out->composition.notes, out->instrument, sounding_shift);
   }
   if (out->final_validation.status != composer::ValidationStatus::Ok) {
     out->generated_json =

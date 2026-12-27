@@ -4,10 +4,12 @@
 #include <cstddef>
 #include <functional>
 #include <optional>
+#include <vector>
 
 #include "composer/composer.h"
 #include "composer/harmonic_plan.h"
 #include "composer/material.h"
+#include "composer/validation.h"
 #include "core/basic_types.h"
 #include "harmony/key.h"
 
@@ -32,8 +34,10 @@ namespace bach::composer {
 // pitch -- a sequence step, a suspension, a cadence formula -- are moved only
 // when nothing else places the score. Within that plan a moved stretch of a line
 // may begin and end up to a bar from the bar line, where the line and its pairs
-// with the other voices read best. A moved note's authored pitch moves with
-// it: the displacement is part of what the piece declares.
+// with the other voices read best, but never between a suspension's preparation
+// and its resolution. A moved note's authored pitch moves with it, and so do the
+// declared pitches of a suspension moved whole: the displacement is part of what
+// the piece declares.
 
 /// Result of placing a composed score in its output compass.
 struct CompassPlacement {
@@ -51,17 +55,30 @@ struct CompassPlacement {
 /// is the nearest whole-octave displacement with nothing moved.
 ///
 /// @param result Composed notes and their index-parallel provenance; moved in place.
-/// @param material The material, read for the declarations it pins.
-/// @param harmony The harmonic plan, read for its cadences.
+/// @param material The material, read for the declarations it pins. While `accept` runs and once a
+///        plan is taken, its suspensions stand where the plan moved them; else as given.
+/// @param harmony The harmonic plan, read for its cadences and chords.
 /// @param key The output key the MIDI writer transposes to.
 /// @param instrument The instrument whose compass applies.
 /// @param ticks_per_bar Bar length: plans are made in bars, and their seams set within one.
 /// @param accept Judges a score with moved notes; called on the placed result.
 /// @return The placement taken, or nullopt when no displacement keeps the score inside MIDI.
 std::optional<CompassPlacement> placeInOutputCompass(
-    ComposeResult* result, const Material& material, const HarmonicPlan& harmony, Key key,
+    ComposeResult* result, Material* material, const HarmonicPlan& harmony, Key key,
     InstrumentType instrument, Tick ticks_per_bar,
     const std::function<bool(const ComposeResult&)>& accept);
+
+/// @brief Fail a report whose piece sounds outside the instrument's compass.
+///
+/// Appends one piece-level `outside_instrument_compass` failure, as a closed counterpoint rule
+/// does, and leaves `status` to the caller.
+///
+/// @param notes The placed notes, in the composed frame.
+/// @param instrument The instrument whose compass applies.
+/// @param sounding_shift Key transposition plus the output octave displacement, in semitones.
+/// @param report The FinalScore report to gate.
+void requireInsideCompass(const std::vector<NoteEvent>& notes, InstrumentType instrument,
+                          int sounding_shift, ValidationReport* report);
 
 }  // namespace bach::composer
 

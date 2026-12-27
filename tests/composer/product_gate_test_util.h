@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 // For kDefaultBpm and CompositionRequest alone, both header-only: trill pacing
@@ -35,6 +36,7 @@
 #include "composer/harness_fixture.h"
 #include "composer/ornament_pass.h"
 #include "composer/validator.h"
+#include "core/pitch_utils.h"
 
 namespace bach::composer::test {
 
@@ -182,7 +184,7 @@ struct ProductGateResult {
   HarnessFixture fixture;  ///< The fixture both arrays were built from.
   /// What placement did; meaningful when `placed`.
   CompassPlacement placement;
-  /// FinalScore validation plus the counterpoint budget over `shipped`.
+  /// FinalScore validation, the counterpoint budget and the compass over `shipped`.
   std::vector<ValidationFailure> failures;
 
   /// True exactly when application::compose would return Ok for the request.
@@ -221,13 +223,17 @@ inline ProductGateResult runProductGate(const ComposeRequest& request) {
     return report;
   };
   const auto placement = placeInOutputCompass(
-      &out.shipped, out.fixture.material, out.fixture.harmony, request.tonic, ornament.instrument,
+      &out.shipped, &out.fixture.material, out.fixture.harmony, request.tonic, ornament.instrument,
       out.fixture.harmony.ticksPerBar(),
       [&](const ComposeResult& placed) { return validate(placed).failures.empty(); });
   out.placed = placement.has_value();
   if (placement)
     out.placement = *placement;
-  out.failures = validate(out.shipped).failures;
+  ValidationReport final_report = validate(out.shipped);
+  requireInsideCompass(out.shipped.notes, ornament.instrument,
+                       keyTranspositionSemitones(request.tonic) + out.placement.octave_shift,
+                       &final_report);
+  out.failures = std::move(final_report.failures);
   return out;
 }
 
