@@ -64,7 +64,8 @@ enum class HeldToneReading {
 ///   - no other voice moves on the beat;
 ///   - at any point of the hold another voice doubles the held pitch class or sounds a cross
 ///     relation against it;
-///   - the resolution is dissonant with any voice, or is a leading tone another voice doubles;
+///   - the resolution is dissonant with any voice, or is a leading tone another voice sounds at
+///     the moment it arrives;
 ///   - the step it masks is a true parallel, or one stands around the figure.
 /// A crossing is not read here: only a caller knows whether its lines are ordered.
 ///
@@ -84,11 +85,11 @@ bool overlapsDeclaredSuspension(const std::vector<SuspensionPattern>& declared,
 
 /// @brief Admit the delayed resolution one voice offers at a strong beat.
 ///
-/// The site is the voice's step down onto `suspension_tick`, held a quarter where both
-/// notes allow it, else an eighth. It is refused when one replay span does not contain it,
-/// an installed carrier sounds in it, readHeldTone does not find a suspension, the held tone
-/// crosses another voice, or, with the arrival late, the motion into some onset ranks worse
-/// against some voice than it did undelayed.
+/// The site is the voice's step down onto `suspension_tick`, held for `delay`, or, where none is
+/// named, a quarter where both notes allow it, else an eighth. It is refused when one replay span
+/// does not contain it, an installed carrier sounds in it, readHeldTone does not find a suspension,
+/// the held tone crosses another voice, or, with the arrival late, the motion into some onset ranks
+/// worse against some voice than it did undelayed.
 ///
 /// @param voice_plan Its spans bound what one replay can hold.
 /// @param plan The harmony, its metre already stamped.
@@ -96,10 +97,11 @@ bool overlapsDeclaredSuspension(const std::vector<SuspensionPattern>& declared,
 /// @param held Index into `texture` of the voice offering the site.
 /// @param suspension_tick The strong beat the preparation is held over.
 /// @param[out] site The two notes and the pattern declaring them; untouched on refusal.
+/// @param delay The one delay to read; 0 to let the two notes choose it.
 /// @return True when the site is admitted; the material is left unchanged either way.
 bool admitDelayedResolution(const VoicePlan& voice_plan, const HarmonicPlan& plan,
                             const std::vector<TextureVoice>& texture, std::size_t held,
-                            Tick suspension_tick, DelayedResolutionSite* site);
+                            Tick suspension_tick, DelayedResolutionSite* site, Tick delay = 0);
 
 /// @brief Whether a line may rest a beat after its resolution, in the order callers offer it.
 enum class RestOffer {

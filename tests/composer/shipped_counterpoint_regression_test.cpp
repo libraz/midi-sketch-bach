@@ -2387,7 +2387,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // 1 -> 0.
     // A turn keeps its auxiliaries off a tritone with the bass:
     // successions 30592 -> 30580.
-    {FormType::GoldbergVariations, 0, 0, 12, 12, 0, 0, 2, 1, 0, 30580, {0, 0, 0, 0}},
+    // The middle line holds over bar heads and resolves between the other voices' strokes:
+    // successions 30580 -> 30589.
+    {FormType::GoldbergVariations, 0, 0, 12, 12, 0, 0, 2, 1, 0, 30589, {0, 0, 0, 0}},
 }};
 
 TEST(ShippedCounterpointRatchet, PerfectMotionMatchesPinnedCountsPerForm) {

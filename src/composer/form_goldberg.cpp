@@ -1298,6 +1298,36 @@ void tieCanonRestrikes(HarnessFixture& out, int blk) {
   }
 }
 
+// Hold the middle line of a free block over the first bar head it steps down into where that makes
+// a 4-3; returns whether it did.
+bool tieMiddleStep(HarnessFixture& out, int blk) {
+  const std::size_t block = static_cast<std::size_t>(blk);
+  std::vector<PassacagliaVariation>& variations = out.material.goldberg_variations;
+  std::vector<MaterialNote>& upper = variations[block].notes;
+  TextureVoice upper_voice = {0, {&upper}};
+  if (block > 0)
+    upper_voice.parts.push_back(&variations[block - 1].notes);
+  if (block + 1 < variations.size())
+    upper_voice.parts.push_back(&variations[block + 1].notes);
+  const std::vector<TextureVoice> texture = {
+      upper_voice,
+      {1, {&out.material.goldberg_inner_voice}},
+      {2, {&out.material.goldberg_aria_bass, &out.material.coda_extensions.back().notes}}};
+  for (int local = 1; local < 4; ++local) {
+    const Tick beat = barTick(blk * 4 + local);
+    for (const Tick delay : {kTicksPerBeat / 2, kTicksPerBeat / 4}) {
+      DelayedResolutionSite site;
+      if (!admitDelayedResolution(out.voice_plan, out.harmony, texture, 1, beat, &site, delay) ||
+          site.pattern.type != SuspensionType::Sus4_3)
+        continue;
+      holdOverStrongBeat(site);
+      out.material.suspension_patterns.push_back(site.pattern);
+      return true;
+    }
+  }
+  return false;
+}
+
 // The kind a variation block is written as. A set too short for the da capo
 // ends on its last variation, which carries the closing cadence over the coda
 // bass; an imitative block cannot take it, because its comes would have to
@@ -1991,6 +2021,12 @@ HarnessFixture buildGoldbergVariationsForm(const ResolvedRequest& req) {
   // Last, on the texture as it sounds: a tie moves no pitch, so nothing above reads otherwise.
   for (int blk : canon_blocks)
     tieCanonRestrikes(out, blk);
+  // The held tone marks single free variations: the one after a block that has it goes without.
+  bool last_free_block_tied = false;
+  for (int blk : inner_blocks) {
+    if (blockVariationKind(blk, num_blocks, da_capo_block) == GoldbergVariationKind::Figuration)
+      last_free_block_tied = !last_free_block_tied && tieMiddleStep(out, blk);
+  }
 
   return out;
 }

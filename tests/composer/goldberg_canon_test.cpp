@@ -17,6 +17,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
@@ -28,6 +29,7 @@
 #include "composer/form_builders.h"
 #include "composer/form_director.h"
 #include "composer/rule_helpers.h"
+#include "composer/texture_helpers.h"
 #include "composer/validator.h"
 #include "core/basic_types.h"
 #include "declared_suspension_test_util.h"
@@ -76,6 +78,11 @@ detail::ChordSpec chordAt(const HarmonicPlan& plan, Tick tick) {
 constexpr int kCycleBars = 4;
 Tick blockStart(int blk) {
   return static_cast<Tick>(blk * kCycleBars) * kTicksPerBar;
+}
+
+bool isCanonBlock(std::size_t blk, std::size_t num_blocks) {
+  return blk >= 1 && blk + 1 < num_blocks &&
+         goldbergVariationKind(blk - 1) == GoldbergVariationKind::Canon;
 }
 
 // The aria's half-note layout as the da capo restates it. The coda's dominant
@@ -374,7 +381,15 @@ TEST(GoldbergCanon, TiedTonesComeInPairsAroundADeclaredSuspension) {
       EXPECT_EQ(test::holdingSuspensions(fx.harmony, result.notes, patterns).size(),
                 patterns.size())
           << where;
-      declared += patterns.size();
+      // A free block between the canons holds single tones; they have no answer to pair with.
+      std::vector<SuspensionPattern> canonic;
+      std::copy_if(patterns.begin(), patterns.end(), std::back_inserter(canonic),
+                   [&](const SuspensionPattern& pattern) {
+                     return isCanonBlock(
+                         static_cast<std::size_t>(pattern.suspension_tick / blockStart(1)),
+                         fx.material.goldberg_variations.size());
+                   });
+      declared += canonic.size();
 
       const VoiceOnsetIndex sounding(result.notes);
       std::set<std::pair<int, Tick>> tied;
@@ -393,7 +408,7 @@ TEST(GoldbergCanon, TiedTonesComeInPairsAroundADeclaredSuspension) {
           }
         }
       }
-      for (const SuspensionPattern& pattern : patterns) {
+      for (const SuspensionPattern& pattern : canonic) {
         EXPECT_EQ(tied.count({static_cast<int>(pattern.voice), pattern.suspension_tick}), 1u)
             << where << " tick " << pattern.suspension_tick;
       }
@@ -427,6 +442,98 @@ TEST(GoldbergCanon, TiedTonesComeInPairsAroundADeclaredSuspension) {
     }
   }
   EXPECT_GT(declared, 0u);
+}
+
+// Outside the canons the declared suspensions are the tones the middle line of a free block holds
+// over a bar head, each for each: a 4-3 that holds as composed and resolves by step, before the
+// coda's approach, into no perfect-motion fault. A block holds one such tone at most, and the next
+// free block with a middle line none.
+TEST(GoldbergCanon, FreeBlocksHoldTheMiddleLineOverBarHeadsAsDeclaredFourThrees) {
+  std::array<int, 2> ties{};  // major, minor
+  int closing_block_ties = 0;
+  int blocks_after_a_tie = 0;
+  for (bool minor : {false, true}) {
+    for (std::uint16_t bars : {20, 128}) {
+      for (std::uint32_t seed = 1; seed <= 12; ++seed) {
+        const HarnessFixture fx = build(minor, bars, seed);
+        const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+        const auto& blocks = fx.material.goldberg_variations;
+        const std::vector<SuspensionPattern> holding =
+            test::holdingSuspensions(fx.harmony, result.notes, fx.material.suspension_patterns);
+        const Tick approach = static_cast<Tick>(bars - 1) * kTicksPerBar - kTicksPerBeat;
+        std::ptrdiff_t tied = 0;
+        std::map<std::size_t, int> ties_of_block;
+        for (const MaterialNote& note : fx.material.goldberg_inner_voice) {
+          const std::size_t blk = static_cast<std::size_t>(note.start_tick / blockStart(1));
+          if (!isCanonBlock(blk, blocks.size()))
+            ties_of_block.try_emplace(blk, 0);
+          const Tick bar_head = (note.start_tick / kTicksPerBar + 1) * kTicksPerBar;
+          if (isCanonBlock(blk, blocks.size()) || note.start_tick + note.duration <= bar_head)
+            continue;
+          const std::string where =
+              "minor=" + std::to_string(minor) + " bars=" + std::to_string(bars) +
+              " seed=" + std::to_string(seed) + " tick " + std::to_string(bar_head);
+          const auto held =
+              std::find_if(holding.begin(), holding.end(), [&](const SuspensionPattern& pattern) {
+                return pattern.voice == 1 && pattern.suspension_tick == bar_head;
+              });
+          if (held == holding.end()) {
+            ADD_FAILURE() << where << " holds a tone no suspension declares";
+            continue;
+          }
+          ++tied;
+          ++ties_of_block[blk];
+          ++ties[minor ? 1 : 0];
+          closing_block_ties += blk + 1 == blocks.size() ? 1 : 0;
+          EXPECT_EQ(held->type, SuspensionType::Sus4_3) << where;
+          EXPECT_NE(bar_head % blockStart(1), 0u) << where;
+          EXPECT_EQ(held->resolution_tick, note.start_tick + note.duration) << where;
+          EXPECT_LE(held->resolution_tick - bar_head, static_cast<Tick>(kTicksPerBeat / 2))
+              << where;
+          EXPECT_LT(held->resolution_tick, approach) << where;
+          const Tick arrival = held->resolution_tick;
+          const auto& top = blocks[blk].notes;
+          const auto& bass = fx.material.goldberg_aria_bass;
+          EXPECT_EQ(perfectMotionRank(soundingMaterialPitch(top, arrival - 1),
+                                      soundingMaterialPitch(top, arrival), held->suspension_pitch,
+                                      held->resolution_pitch),
+                    kMotionRankClean)
+              << where << " with the top";
+          EXPECT_EQ(perfectMotionRank(held->suspension_pitch, held->resolution_pitch,
+                                      soundingMaterialPitch(bass, arrival - 1),
+                                      soundingMaterialPitch(bass, arrival)),
+                    kMotionRankClean)
+              << where << " with the bass";
+          const int step = held->suspension_pitch - held->resolution_pitch;
+          EXPECT_TRUE(step == 1 || step == 2) << where;
+        }
+        int before = 0;
+        for (const auto& [blk, count] : ties_of_block) {
+          EXPECT_LE(count, before > 0 ? 0 : 1)
+              << "minor=" << minor << " bars=" << bars << " seed=" << seed << " block " << blk;
+          blocks_after_a_tie += before > 0 ? 1 : 0;
+          before = count;
+        }
+        const auto& patterns = fx.material.suspension_patterns;
+        EXPECT_EQ(std::count_if(patterns.begin(), patterns.end(),
+                                [&](const SuspensionPattern& pattern) {
+                                  return !isCanonBlock(static_cast<std::size_t>(
+                                                           pattern.suspension_tick / blockStart(1)),
+                                                       blocks.size());
+                                }),
+                  tied)
+            << "minor=" << minor << " bars=" << bars << " seed=" << seed
+            << " declares a suspension outside the canons that no middle tone is tied into";
+      }
+    }
+  }
+  RecordProperty("major_ties", ties[0]);
+  RecordProperty("minor_ties", ties[1]);
+  RecordProperty("closing_block_ties", closing_block_ties);
+  EXPECT_GT(ties[0], 0);
+  EXPECT_GT(ties[1], 0);
+  EXPECT_GT(closing_block_ties, 0);
+  EXPECT_GT(blocks_after_a_tie, 0);
 }
 
 TEST(GoldbergCanon, EveryCanonHasADistinctPitchSequence) {

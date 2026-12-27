@@ -200,7 +200,7 @@ HeldToneReading readHeldTone(const HarmonicPlan& plan, const std::vector<Texture
     const int at_beat = soundingTexturePitch(other, suspension_tick);
     another_moves = another_moves || (at_beat >= 0 && at_beat != before_beat);
     if (rule_helpers::isLeadingTone(resolved_pitch, plan) &&
-        soundsAny(other, resolution_tick, figure.end_tick,
+        soundsAny(other, resolution_tick, resolution_tick + 1,
                   [&](std::uint8_t pitch) { return pitch % 12 == resolved_pitch % 12; }))
       return HeldToneReading::kIllegal;
     // The step the suspension masks is itself no true parallel with this voice.
@@ -228,7 +228,7 @@ HeldToneReading readHeldTone(const HarmonicPlan& plan, const std::vector<Texture
 
 bool admitDelayedResolution(const VoicePlan& voice_plan, const HarmonicPlan& plan,
                             const std::vector<TextureVoice>& texture, std::size_t held,
-                            Tick suspension_tick, DelayedResolutionSite* site) {
+                            Tick suspension_tick, DelayedResolutionSite* site, Tick delay) {
   const TextureVoice& line = texture[held];
   // A resolution already delayed at an earlier beat may prepare this one.
   MaterialNote* preparation = nullptr;
@@ -249,15 +249,12 @@ bool admitDelayedResolution(const VoicePlan& voice_plan, const HarmonicPlan& pla
   }
   if (preparation == nullptr)
     return false;
-  // The longest hold the preparation can carry and the resolution outlasts.
-  Tick hold = 0;
-  for (const Tick value : {kTicksPerBeat, kTicksPerBeat / 2}) {
-    if (value <= preparation->duration && value < resolution->duration) {
-      hold = value;
-      break;
-    }
-  }
-  if (hold == 0)
+  const auto fits = [&](Tick value) {
+    return value <= preparation->duration && value < resolution->duration;
+  };
+  // Unless one is named, the longest hold the preparation can carry and the resolution outlasts.
+  const Tick hold = delay != 0 ? delay : fits(kTicksPerBeat) ? kTicksPerBeat : kTicksPerBeat / 2;
+  if (!fits(hold))
     return false;
   const Tick preparation_tick = preparation->start_tick;
   const Tick resolution_tick = suspension_tick + hold;

@@ -52,9 +52,9 @@ struct Texture {
     voices.spans.push_back(span);
   }
 
-  bool admit(DelayedResolutionSite* site) {
+  bool admit(DelayedResolutionSite* site, Tick delay = 0) {
     const std::vector<TextureVoice> texture = {{0, {&top}}, {1, {&middle}}, {2, {&bass}}};
-    return admitDelayedResolution(voices, plan, texture, 0, kBar, site);
+    return admitDelayedResolution(voices, plan, texture, 0, kBar, site, delay);
   }
   bool admits() {
     DelayedResolutionSite site;
@@ -111,6 +111,14 @@ TEST(DelayedResolutionTest, HoldsAnEighthWhereAQuarterDoesNotFitAndNeverLess) {
   EXPECT_EQ(site.pattern.resolution_tick, kBar + kBeat / 2);
   texture.top[1].duration = kBeat / 2;
   EXPECT_FALSE(texture.admits());
+}
+
+TEST(DelayedResolutionTest, ReadsOnlyTheDelayACallerNames) {
+  Texture texture;
+  DelayedResolutionSite site;
+  ASSERT_TRUE(texture.admit(&site, kBeat / 4));
+  EXPECT_EQ(site.pattern.resolution_tick, kBar + kBeat / 4);
+  EXPECT_FALSE(texture.admit(&site, 2 * kBeat)) << "the resolution does not outlast it";
 }
 
 TEST(DelayedResolutionTest, RefusesALineThatDoesNotStepDown) {
@@ -177,7 +185,7 @@ TEST(DelayedResolutionTest, RefusesALeadingToneHeldWhileAnotherVoiceDoublesIt) {
   EXPECT_FALSE(texture.admits());
 }
 
-TEST(DelayedResolutionTest, RefusesALeadingToneResolutionThatAnotherVoiceDoubles) {
+TEST(DelayedResolutionTest, RefusesALeadingToneResolutionThatAnotherVoiceSoundsAsItArrives) {
   // C major then G major: the C is a 4-3 over the G and resolves to the leading tone.
   Texture texture;
   texture.plan.chords[0].root_pc = 0;
@@ -190,7 +198,12 @@ TEST(DelayedResolutionTest, RefusesALeadingToneResolutionThatAnotherVoiceDoubles
   EXPECT_TRUE(texture.admits()) << "the other voice reaches the B after the figure ends";
   texture.middle[1].duration = kBeat + kBeat / 2;
   texture.middle[2].start_tick = kBar + kBeat + kBeat / 2;
-  EXPECT_FALSE(texture.admits());
+  EXPECT_TRUE(texture.admits()) << "the other voice reaches the B while the resolution lasts";
+  texture.middle = {makeNote(0, kBar, 64), makeNote(kBar, kBeat, 59),
+                    makeNote(kBar + kBeat, 3 * kBeat, 62)};
+  EXPECT_TRUE(texture.admits()) << "the other voice leaves the B as the resolution arrives";
+  texture.middle = {makeNote(0, kBar, 64), makeNote(kBar, kBar, 59)};
+  EXPECT_FALSE(texture.admits()) << "the resolution arrives on a B that sounds";
 }
 
 TEST(DelayedResolutionTest, RefusesAStepThatWouldBeATrueParallelWithoutTheHold) {
