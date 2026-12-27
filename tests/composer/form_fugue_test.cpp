@@ -3073,13 +3073,15 @@ TEST(FormFugueTest, CountersubjectIsDrawnWhereTheThirdEntryCanReturnIt) {
 
 /// @brief The composed notes of one shipped request in the key its seed rotates to.
 std::vector<NoteEvent> composedNotesOf(FormType form, SubjectCharacter character,
-                                       std::uint16_t bars, std::uint32_t seed) {
+                                       std::uint16_t bars, std::uint32_t seed,
+                                       bool is_minor = false) {
   ComposeRequest request;
   request.form = form;
   request.character = character;
   request.target_bars = bars;
   request.seed = seed;
   request.tonic = test::shippedTonic(seed);
+  request.is_minor = is_minor;
   return test::runProductGate(request).composed.notes;
 }
 
@@ -3177,6 +3179,78 @@ TEST(FormFugueTest, BassKeepsTheLoweredSeventhWhereNoToneServes) {
         composedNotesOf(place.form, place.character, place.bars, place.seed);
     EXPECT_EQ(VoiceOnsetIndex(notes).pitchAt(2, place.tick), 41) << place.bars << " " << place.seed;
   }
+}
+
+/// @brief The top voice's composed pitches over the four bars from `first_bar`, in onset order.
+std::vector<int> topLineOverFourBars(const std::vector<NoteEvent>& notes, int first_bar) {
+  std::vector<std::pair<Tick, int>> timed;
+  for (const NoteEvent& note : notes) {
+    if (note.voice == 0 && note.start_tick >= first_bar * kBar &&
+        note.start_tick < (first_bar + 4) * kBar)
+      timed.emplace_back(note.start_tick, note.pitch);
+  }
+  std::sort(timed.begin(), timed.end());
+  std::vector<int> pitches;
+  for (const auto& [tick, pitch] : timed)
+    pitches.push_back(pitch);
+  EXPECT_FALSE(pitches.empty());
+  return pitches;
+}
+
+// The line over the answer goes below what the third entry's restatement reaches. A line kept
+// higher would not come back there either, so the line stays as first drawn, low tone and all.
+TEST(FormFugueTest, CountersubjectIsNotRedrawnHigherWithoutGainingItsReturn) {
+  const std::vector<int> line = topLineOverFourBars(
+      composedNotesOf(FormType::Fugue, SubjectCharacter::Noble, 44, 8, /*is_minor=*/true), 4);
+  ASSERT_FALSE(line.empty());
+  EXPECT_LT(*std::min_element(line.begin(), line.end()), 70);
+}
+
+// A higher line that would return is still refused where it sings worse than the first one: by one
+// more leap of a fifth, by a tritone, or by one more repeated tone.
+TEST(FormFugueTest, CountersubjectIsNotRedrawnIntoAWorseLine) {
+  const auto count = [](const std::vector<int>& line, auto matches) {
+    int found = 0;
+    for (std::size_t idx = 1; idx < line.size(); ++idx)
+      found += matches(std::abs(line[idx] - line[idx - 1])) ? 1 : 0;
+    return found;
+  };
+  const auto over_answer = [](std::uint16_t bars, std::uint32_t seed, int first_bar,
+                              bool is_minor) {
+    return topLineOverFourBars(
+        composedNotesOf(FormType::PreludeAndFugue, SubjectCharacter::Noble, bars, seed, is_minor),
+        first_bar);
+  };
+  EXPECT_LE(count(over_answer(24, 3, 8, false), [](int size) { return size >= 7; }), 1);
+  EXPECT_EQ(count(over_answer(96, 3, 36, false), [](int size) { return size == 6; }), 0);
+  EXPECT_LE(count(over_answer(24, 3, 8, true), [](int size) { return size == 0; }), 3);
+}
+
+// A middle entry's inflections can open an augmented second in the restated countersubject.
+// One tone of the A flat to B is still there, so the place has not moved from under the test.
+TEST(FormFugueTest, RestatedCountersubjectStatesNoAugmentedSecond) {
+  const std::vector<NoteEvent> notes =
+      composedNotesOf(FormType::PreludeAndFugue, SubjectCharacter::Noble, 96, 4, /*is_minor=*/true);
+  const VoiceOnsetIndex index(notes);
+  const int from = index.pitchAt(1, 41 * kBar + 15 * kTicksPerBeat / 4);
+  const int onto = index.pitchAt(1, 42 * kBar);
+  ASSERT_GE(from, 0);
+  ASSERT_GE(onto, 0);
+  EXPECT_NE(from % 12 == 8, onto % 12 == 11) << from << " to " << onto;
+}
+
+// The restatement keeps the rising third the countersubject had over the answer: no tone of it is
+// moved merely because it doubles the entry's leading tone.
+TEST(FormFugueTest, RestatedCountersubjectKeepsItsFigureBesideADoubling) {
+  const std::vector<NoteEvent> notes =
+      composedNotesOf(FormType::Fugue, SubjectCharacter::Restless, 44, 16, /*is_minor=*/true);
+  const VoiceOnsetIndex index(notes);
+  const auto rise = [&](VoiceId voice, int bar) {
+    return index.pitchAt(voice, bar * kBar + 3 * kTicksPerBeat) -
+           index.pitchAt(voice, bar * kBar + 5 * kTicksPerBeat / 2);
+  };
+  EXPECT_TRUE(rise(0, 6) == 3 || rise(0, 6) == 4) << rise(0, 6);
+  EXPECT_TRUE(rise(1, 10) == 3 || rise(1, 10) == 4) << rise(1, 10);
 }
 
 // The canonical countersubject is derived against the ANSWER -- the subject a

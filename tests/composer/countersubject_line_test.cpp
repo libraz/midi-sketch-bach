@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <utility>
 #include <vector>
 
@@ -26,16 +27,22 @@ struct Scene {
   bool move_doublings = true;
   int minor_chord_root = -1;  // one minor chord under the line when set.
   bool bass_to_come = false;  // the lowest voice rests here and is written after the line.
+  int local_tonic = 0;        // the minor or major key the whole passage has moved to.
+  int tone_before = -1;  // the line voice's tone just before the line, which then starts later.
+  Tick unit = kTicksPerBeat;  // the length of each line tone.
 };
 
 std::vector<int> settled(const Scene& scene) {
   std::vector<MaterialNote> line;
   std::vector<MaterialNote> source;
   ThemeToneRegistry registry;
+  const Tick start = scene.tone_before >= 0 ? kTicksPerBar : 0;
+  if (scene.tone_before >= 0)
+    registry.record(start - kTicksPerBeat, /*voice=*/0, scene.tone_before, kTicksPerBeat);
   for (const int pitch : scene.line)
-    line.push_back({static_cast<Tick>(line.size()) * kTicksPerBeat, kTicksPerBeat,
+    line.push_back({start + static_cast<Tick>(line.size()) * scene.unit, scene.unit,
                     static_cast<std::uint8_t>(pitch)});
-  Tick cursor = 0;
+  Tick cursor = start;
   for (const auto& [quarters, pitch] : scene.source) {
     const Tick duration = static_cast<Tick>(quarters) * kTicksPerBeat;
     source.push_back({cursor, duration, static_cast<std::uint8_t>(pitch)});
@@ -43,7 +50,7 @@ std::vector<int> settled(const Scene& scene) {
     cursor += duration;
   }
   if (scene.third_voice >= 0)
-    registry.record(0, /*voice=*/2, scene.third_voice, cursor);
+    registry.record(start, /*voice=*/2, scene.third_voice, cursor - start);
 
   CountersubjectSetting setting;
   setting.source = &source;
@@ -56,6 +63,12 @@ std::vector<int> settled(const Scene& scene) {
   chord.quality = ChordQuality::Minor;
   plan.chords.push_back(chord);
   plan.is_minor = scene.mode == detail::Mode::Minor;
+  if (scene.local_tonic != 0) {
+    ModulationEvent modulation;
+    modulation.to_tonic_pc = static_cast<std::uint8_t>(scene.local_tonic);
+    modulation.to_is_minor = plan.is_minor;
+    plan.modulations.push_back(modulation);
+  }
   if (scene.minor_chord_root >= 0)
     setting.harmony = &plan;
   setting.source_is_lowest = scene.third_voice < 0 && !scene.bass_to_come;
@@ -228,6 +241,153 @@ TEST(CountersubjectLineTest, DoublingMovesWhereNoBassToneIsStillToCome) {
 TEST(CountersubjectLineTest, LineNeverLeavesTheRangeItSpans) {
   EXPECT_EQ(settled({{71, 71, 71}, {{1, 55}, {1, 59}, {1, 60}}, detail::Mode::Major}),
             (std::vector<int>{71, 71, 71}));
+}
+
+// The statement's tone sounding at each quarter of the line, from the line's first tone.
+int statementAt(const Scene& scene, std::size_t quarter) {
+  std::size_t end = 0;
+  for (const auto& [quarters, pitch] : scene.source) {
+    end += static_cast<std::size_t>(quarters);
+    if (quarter < end)
+      return pitch;
+  }
+  return -1;
+}
+
+bool hasAugmentedSecond(const std::vector<int>& line) {
+  for (std::size_t idx = 1; idx < line.size(); ++idx) {
+    if (detail::isAugmentedSecond(line[idx - 1], line[idx], 0, detail::Mode::Minor))
+      return true;
+  }
+  return false;
+}
+
+// Whether any tone takes the leading tone's B while the statement holds it over the first half bar.
+bool doublesStatementB(const std::vector<int>& line) {
+  return line[0] % 12 == 11 || line[1] % 12 == 11;
+}
+
+// The augmented second is broken from above: raising the sixth to A would rub against the held B
+// flat, so B gives way to B flat.
+TEST(CountersubjectLineTest, BrokenSecondAddsNoSemitoneAgainstTheStatement) {
+  const Scene scene{{65, 68, 71}, {{3, 58}}};
+  const std::vector<int> line = settled(scene);
+  EXPECT_FALSE(hasAugmentedSecond(line));
+  for (std::size_t idx = 0; idx < line.size(); ++idx) {
+    const int interval = std::abs(line[idx] - statementAt(scene, idx)) % 12;
+    EXPECT_TRUE(interval != 1 && interval != 11) << "tone " << idx;
+  }
+}
+
+TEST(CountersubjectLineTest, MoveOpensNoParallelFifthOrOctaveWithTheStatement) {
+  const Scene scene{{71, 68, 67}, {{2, 62}, {1, 60}}};
+  const std::vector<int> line = settled(scene);
+  EXPECT_FALSE(hasAugmentedSecond(line));
+  for (std::size_t idx = 1; idx < line.size(); ++idx) {
+    const int before = (line[idx - 1] - statementAt(scene, idx - 1)) % 12;
+    const int after = (line[idx] - statementAt(scene, idx)) % 12;
+    const bool both_move = statementAt(scene, idx) != statementAt(scene, idx - 1);
+    EXPECT_FALSE(both_move && before == after && (after == 0 || after == 7)) << "tone " << idx;
+  }
+}
+
+// The doubled B moves, but not so that the line leaps into an octave with the rising statement.
+TEST(CountersubjectLineTest, MoveOpensNoHiddenOctaveWithTheStatement) {
+  const Scene scene{{67, 71, 72}, {{2, 59}, {1, 60}}};
+  const std::vector<int> line = settled(scene);
+  EXPECT_FALSE(doublesStatementB(line));
+  EXPECT_FALSE(line[2] % 12 == 0 && line[2] - line[1] > 2)
+      << line[1] << " leaps to " << line[2] << " as B rises to C below";
+}
+
+TEST(CountersubjectLineTest, BrokenSecondOpensNoTritoneOrSeventhLeap) {
+  const std::vector<int> line = settled({{68, 71, 75}, {{3, 59}}});
+  EXPECT_FALSE(hasAugmentedSecond(line));
+  for (std::size_t idx = 1; idx < line.size(); ++idx) {
+    const int size = std::abs(line[idx] - line[idx - 1]);
+    EXPECT_TRUE(size != 6 && size != 10 && size != 11) << "into tone " << idx;
+  }
+}
+
+TEST(CountersubjectLineTest, BrokenSecondOpensNoLeapOfASixth) {
+  Scene scene{{68, 71, 79}, {{1, 59}, {2, 60}}};
+  scene.bass_to_come = true;
+  const std::vector<int> line = settled(scene);
+  EXPECT_FALSE(hasAugmentedSecond(line));
+  for (std::size_t idx = 1; idx < line.size(); ++idx)
+    EXPECT_LT(std::abs(line[idx] - line[idx - 1]), 9) << "into tone " << idx;
+}
+
+// The voice's last tone before the line counts: no leap of a sixth from it into the new opening.
+TEST(CountersubjectLineTest, MoveReadsTheToneTheVoiceSoundedBeforeTheLine) {
+  Scene scene{{71, 68, 69}, {{3, 62}}};
+  scene.tone_before = 79;
+  const std::vector<int> line = settled(scene);
+  EXPECT_FALSE(hasAugmentedSecond(line));
+  EXPECT_LT(std::abs(line.front() - scene.tone_before), 9);
+}
+
+// A natural belongs to the minor key only where the chord has it, and there it breaks the second.
+TEST(CountersubjectLineTest, ToneOfTheChordOutsideTheScaleBreaksTheSecond) {
+  Scene scene{{68, 71, 70}, {{3, 58}}};
+  scene.minor_chord_root = 9;
+  EXPECT_FALSE(hasAugmentedSecond(settled(scene)));
+}
+
+// The key of the passage is F minor, yet the statement's B still rises to the home tonic.
+TEST(CountersubjectLineTest, LeadingToneOfTheHomeKeyIsNotDoubledInAnotherKey) {
+  Scene scene{{68, 71, 75}, {{2, 59}, {1, 60}}};
+  scene.minor_chord_root = 2;
+  scene.local_tonic = 5;
+  EXPECT_FALSE(doublesStatementB(settled(scene)));
+}
+
+// Over the lowest voice's statement no bass is still to come, so the bar head asks nothing of it.
+TEST(CountersubjectLineTest, DoublingMovesAtABarHeadOverTheStatementInTheBass) {
+  Scene scene{{67, 71, 68}, {{2, 59}, {1, 60}}};
+  scene.minor_chord_root = 9;
+  EXPECT_FALSE(doublesStatementB(settled(scene)));
+}
+
+// An opening tone has nothing to move from, so a bass may still take the fifth under it.
+TEST(CountersubjectLineTest, OpeningToneMayStandAFifthOverTheBassToCome) {
+  Scene scene{{68, 71, 75}, {{2, 59}, {1, 60}}};
+  scene.minor_chord_root = 5;
+  scene.bass_to_come = true;
+  EXPECT_FALSE(doublesStatementB(settled(scene)));
+}
+
+// G at the bar head would leave D, F and A only a fourth under it for the bass to come.
+TEST(CountersubjectLineTest, BarHeadToneLeavesTheBassMoreThanAFourth) {
+  Scene scene{{71, 67, 62}, {{1, 59}, {2, 60}}, detail::Mode::Major};
+  scene.minor_chord_root = 2;
+  scene.bass_to_come = true;
+  const std::vector<int> line = settled(scene);
+  EXPECT_FALSE(doublesStatementB(line));
+  EXPECT_NE(line.front(), 67);
+}
+
+// The line keeps the chord's F on the bar head and breaks the second further on.
+TEST(CountersubjectLineTest, MoveKeepsTheChordToneOnABeat) {
+  Scene scene{{65, 68, 64}, {{2, 59}}, detail::Mode::Major};
+  scene.minor_chord_root = 2;
+  const std::vector<int> line = settled(scene);
+  EXPECT_EQ(line.front() % 12, 5);
+}
+
+// The eighth between the beats leaps on to B, so it stays A flat, the third of the chord.
+TEST(CountersubjectLineTest, MoveKeepsTheChordToneBesideALeapBetweenBeats) {
+  Scene scene{{65, 68, 71}, {{2, 59}}};
+  scene.minor_chord_root = 5;
+  scene.unit = kTicksPerBeat / 2;
+  EXPECT_EQ(settled(scene)[1], 68);
+}
+
+// B flat is dissonant over the held C, but taken by step it needs no consonance to excuse it.
+TEST(CountersubjectLineTest, DissonanceTakenByStepNeedsNoPreparation) {
+  Scene scene{{68, 68, 71}, {{3, 60}}};
+  scene.minor_chord_root = 8;
+  EXPECT_FALSE(hasAugmentedSecond(settled(scene)));
 }
 
 TEST(CountersubjectLineTest, EmptyLineIsLeftAlone) {

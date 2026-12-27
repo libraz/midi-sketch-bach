@@ -590,6 +590,158 @@ TEST(FigurationPaletteFigurationWave, BassDiveKeepsATritoneOntoTheChordAndInMino
   EXPECT_EQ(diveOf(bassWaveUnder(60, {0, false}, detail::Mode::Minor, 4, 2)), 6);
 }
 
+// Where the bass figuration sounds: the upper voices' held tones, the chord and the passage's key.
+struct WaveScene {
+  detail::ChordSpec chord{0, false};
+  detail::Mode mode = detail::Mode::Major;
+  int top = 0;      // held by the top voice for the whole bar.
+  int middle = -1;  // held by the middle voice when set.
+  int bar = 0;
+  int local_tonic = -1;  // the key the passage has moved to, when set.
+  detail::Mode local_mode = detail::Mode::Major;
+  int offset = 0;      // where in its figure the bar starts.
+  int top_after = -1;  // the top voice's tone from `change` on, when set.
+  int change = 0;      // the eighth at which the top voice moves.
+  int voice = 2;       // the line's own voice.
+};
+
+/// @brief One bar of the bass figuration in eighths.
+std::vector<int> bassWaveIn(const WaveScene& scene) {
+  HarmonicPlan plan;
+  plan.is_minor = scene.mode == detail::Mode::Minor;
+  ChordEvent event;
+  event.root_pc = scene.chord.root_pc;
+  event.quality = scene.chord.minor ? composer::ChordQuality::Minor : composer::ChordQuality::Major;
+  plan.chords.push_back(event);
+  if (scene.local_tonic >= 0) {
+    ModulationEvent modulation;
+    modulation.to_tonic_pc = static_cast<std::uint8_t>(scene.local_tonic);
+    modulation.to_is_minor = scene.local_mode == detail::Mode::Minor;
+    plan.modulations.push_back(modulation);
+  }
+  ThemeToneRegistry registry;
+  const Tick head = scene.bar * kTicksPerBar;
+  const Tick held = scene.top_after < 0 ? kTicksPerBar : scene.change * kTicksPerBeat / 2;
+  registry.record(head, /*voice=*/0, scene.top, held);
+  if (scene.top_after >= 0)
+    registry.record(head + held, /*voice=*/0, scene.top_after, kTicksPerBar - held);
+  if (scene.middle >= 0)
+    registry.record(scene.bar * kTicksPerBar, /*voice=*/1, scene.middle, kTicksPerBar);
+  FigurationSection section;
+  int prev_anchor = 0;
+  appendFigurationWaveBar(registry, section, scene.bar, scene.voice, scene.chord, scene.mode,
+                          /*notes_per_beat=*/2, scene.offset, prev_anchor, 33, 50,
+                          /*num_voices=*/3, /*cadential_close=*/false, &plan,
+                          /*head_on_chord=*/true);
+  std::vector<int> pitches;
+  for (const MaterialNote& note : section.notes)
+    pitches.push_back(static_cast<int>(note.pitch));
+  EXPECT_EQ(pitches.size(), 8u);
+  return pitches;
+}
+
+// Each scene below makes a step sound a letter the top voice holds in another inflection, so the
+// bass has to take another tone there.
+TEST(FigurationPaletteFigurationWave, ToneReplacingACrossRelationStaysUnderTheMiddleVoice) {
+  const std::vector<int> bass = bassWaveIn({{5, true}, detail::Mode::Major, 66, 46});
+  EXPECT_LE(*std::max_element(bass.begin() + 1, bass.end()), 46);
+}
+
+TEST(FigurationPaletteFigurationWave, ToneReplacingACrossRelationMayLieAFourthAway) {
+  // E flat is held: the step's E natural gives way to F, a fourth above the C before it.
+  const std::vector<int> bass = bassWaveIn({{0, false}, detail::Mode::Minor, 75});
+  EXPECT_FALSE(soundsClass(bass, 4));
+  EXPECT_EQ(bass.at(3) % 12, 5);
+}
+
+TEST(FigurationPaletteFigurationWave, CrossRelationIsJudgedOnTheToneAsWritten) {
+  // D natural against the held D flat, though the passage's key would respell it.
+  WaveScene scene{{5, true}, detail::Mode::Major, 73};
+  scene.local_tonic = 10;
+  scene.local_mode = detail::Mode::Minor;
+  EXPECT_FALSE(soundsClass(bassWaveIn(scene), 2));
+}
+
+TEST(FigurationPaletteFigurationWave, ToneReplacingACrossRelationCompletesNoShake) {
+  const std::vector<int> bass = bassWaveIn({{0, true}, detail::Mode::Minor, 64});
+  for (std::size_t idx = 3; idx < bass.size(); ++idx) {
+    EXPECT_FALSE(bass[idx] == bass[idx - 2] && bass[idx - 1] == bass[idx - 3] &&
+                 bass[idx] != bass[idx - 1])
+        << "tone " << idx;
+  }
+}
+
+TEST(FigurationPaletteFigurationWave, ToneReplacingACrossRelationClashesOnlyAsAChordTone) {
+  // B flat would stand a tritone from the held E and is no tone of C minor.
+  EXPECT_FALSE(soundsClass(bassWaveIn({{0, true}, detail::Mode::Minor, 64}), 10));
+}
+
+TEST(FigurationPaletteFigurationWave, ToneReplacingACrossRelationPrefersOneWithoutAClash) {
+  // C is the chord's fifth, but a semitone over the held B; D is taken.
+  const std::vector<int> bass = bassWaveIn({{5, false}, detail::Mode::Minor, 71, -1, 1});
+  for (const int pitch : bass)
+    EXPECT_NE((71 - pitch) % 12, 11) << pitch;
+}
+
+TEST(FigurationPaletteFigurationWave, ToneReplacingACrossRelationIsTheNearest) {
+  const std::vector<int> bass = bassWaveIn({{5, false}, detail::Mode::Major, 66});
+  EXPECT_LE(std::abs(bass.at(7) - bass.at(6)), 2);
+}
+
+TEST(FigurationPaletteFigurationWave, ToneReplacingACrossRelationKeepsTheStepsDirection) {
+  // The step it replaces was rising, and of two tones equally far the upper one is taken.
+  const std::vector<int> bass = bassWaveIn(
+      {{5, false}, detail::Mode::Minor, 68, -1, 0, -1, detail::Mode::Major, /*offset=*/3});
+  EXPECT_GT(bass.at(3), bass.at(2));
+}
+
+TEST(FigurationPaletteFigurationWave, ToneReplacingACrossRelationIsAMovingScaleTone) {
+  // Over the held D flat the step gives way: not back onto the E it left, nor to the E flat that
+  // C major lacks.
+  const std::vector<int> bass = bassWaveIn({{0, false}, detail::Mode::Major, 61});
+  EXPECT_NE(bass.at(1), bass.at(0));
+  EXPECT_FALSE(soundsClass(bass, 3));
+}
+
+TEST(FigurationPaletteFigurationWave, ToneReplacingACrossRelationMayClashAsAChordTone) {
+  // F is a semitone from the held E, but the chord's root; E flat would cross the E.
+  const std::vector<int> bass = bassWaveIn({{5, true}, detail::Mode::Minor, 64});
+  EXPECT_FALSE(soundsClass(bass, 3));
+  EXPECT_EQ(bass.at(3) % 12, 5);
+}
+
+TEST(FigurationPaletteFigurationWave, CrossRelationIsJudgedOnTheToneAsRespelled) {
+  // The passage is in D flat minor, which writes A as A flat: heard against the top voice's A.
+  WaveScene scene{{0, false}, detail::Mode::Major, 69};
+  scene.local_tonic = 1;
+  scene.local_mode = detail::Mode::Minor;
+  EXPECT_NE(bassWaveIn(scene).back() % 12, 9);
+}
+
+TEST(FigurationPaletteFigurationWave, ToneReplacingACrossRelationOpensNoWorsePerfectMotion) {
+  // F rises to F sharp with the fifth eighth: the bass must not rise into a fifth under it.
+  WaveScene scene{{0, true}, detail::Mode::Major, 65};
+  scene.offset = 2;
+  scene.top_after = 78;
+  scene.change = 5;
+  const std::vector<int> bass = bassWaveIn(scene);
+  EXPECT_FALSE(bass.at(5) > bass.at(4) && (78 - bass.at(5)) % 12 == 7)
+      << bass.at(4) << " to " << bass.at(5);
+}
+
+TEST(FigurationPaletteFigurationWave, BassDiveKeepsATritoneWhereTheFifthWouldClash) {
+  // The fifth down to E would rub against the held E flat, where the tritone to F does not.
+  const std::vector<int> bass = bassWaveIn({{7, false}, detail::Mode::Major, 68, 51, 1});
+  EXPECT_EQ(diveOf(bass), 6);
+}
+
+TEST(FigurationPaletteFigurationWave, UpperVoiceDiveKeepsItsTritone) {
+  // Only the lowest voice trades its tritone for a fourth or fifth.
+  WaveScene scene{{7, false}, detail::Mode::Major, 68, -1, 1};
+  scene.voice = 1;
+  EXPECT_EQ(diveOf(bassWaveIn(scene)), 6);
+}
+
 // --- kArpeggio ----------------------------------------------------------------
 
 TEST(FigurationPaletteArpeggio, AllNotesAreTriadTonesInsideBand) {
