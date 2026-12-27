@@ -1060,6 +1060,29 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
            });
   };
 
+  // Bach holds a lean onto a beat over its resolution or a diminished fifth. An augmented fourth he
+  // holds only over the tone the lean was struck on; no other bass tone comes in under it there.
+  const auto held_over_augmented_fourth = [&](const Expansion& figure, const NoteEvent& base) {
+    for (const NoteEvent& tone : figure.notes) {
+      if (tone.pitch == base.pitch)
+        continue;
+      const Tick end = tone.start_tick + tone.duration;
+      for (Tick beat = (tone.start_tick / kTicksPerBeat + 1) * kTicksPerBeat; beat < end;
+           beat += kTicksPerBeat) {
+        const int under = lowest_at(beat).pitch;
+        if (under == lowest_at(tone.start_tick).pitch)
+          continue;
+        const AuxiliarySpelling key =
+            auxiliarySpellingAt(params.mode, /*cadence_context=*/false, params.harmonic_plan, beat);
+        const detail::SpelledInterval over =
+            detail::spelledInterval(under, static_cast<int>(tone.pitch), key.tonic_pc, key.mode);
+        if (over.number == 4 && over.quality == detail::SpelledQuality::Augmented)
+          return true;
+      }
+    }
+    return false;
+  };
+
   // Declared-suspension guard. The final validation measures each declared suspension
   // against the lowest other voice at its three ticks; a figure that changes that tone
   // (decorating it, or dropping below it) voids the declaration, so it stays plain.
@@ -1105,7 +1128,8 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     }
     return expansion_adds_heard_fault(figure, base) ||
            expansion_sustains_dissonance(figure, base) || expansion_crosses_voice(figure, base) ||
-           expansion_moves_suspension_read(figure, base);
+           expansion_moves_suspension_read(figure, base) ||
+           held_over_augmented_fourth(figure, base);
   };
 
   // The figure of each note, empty where the note stays plain.

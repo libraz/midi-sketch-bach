@@ -3055,6 +3055,122 @@ TEST(OrnamentPassTest, LeanLeftWithTheBassStepsOnFromItsDissonance) {
   EXPECT_GT(leansLeftTogether(72, 71, 50, 52), 0);
 }
 
+namespace {
+
+struct Stroke {
+  std::uint8_t pitch;
+  Tick duration;
+};
+using RepeatedBars = std::array<std::vector<Stroke>, 3>;  // From the top voice down.
+
+// The leans on a whole note `written` of `voice` between the bars the two other voices repeat.
+int leansOnWholeNote(VoiceId voice, std::uint8_t written, RepeatedBars lines, detail::Mode mode,
+                     const HarmonicPlan* plan) {
+  lines[voice].assign(1, Stroke{written, kTicksPerBar});
+  int leans = 0;
+  for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+    ComposeResult r;
+    OrnamentParams p = baseParams();
+    p.character = SubjectCharacter::Severe;
+    p.mode = mode;
+    p.harmonic_plan = plan;
+    p.seed = seed;
+    for (VoiceId line = 0; line < lines.size(); ++line) {
+      if (line != voice)
+        p.exempt_voices.push_back(line);
+      for (int bar = 0; bar < 16; ++bar) {
+        Tick start = barToTick(bar);
+        for (const Stroke& stroke : lines[line]) {
+          r.notes.push_back(makeNote(start, stroke.duration, stroke.pitch, line));
+          r.provenance.push_back(composeProv(line));
+          start += stroke.duration;
+        }
+        EXPECT_EQ(start, barToTick(bar + 1));
+      }
+    }
+    r.tracks = Renderer{}.render(r.notes);
+    applyOrnamentPass(r, p, kNoSuspensions);
+    for (const OrnamentFigure& figure : ornamentFigures(r)) {
+      if (figure.voice == voice && figure.notes.size() == kLeanTones &&
+          figure.notes.front().duration == duration::kHalfNote)
+        ++leans;
+    }
+  }
+  return leans;
+}
+
+}  // namespace
+
+// A lean held through the second beat is refused where another bass tone has come in an augmented
+// fourth below it by that beat, however short it is. It stays over the tone it was struck on, over
+// its own resolution, over a diminished fifth, over a tone between the beats and against a voice
+// that is not the lowest.
+TEST(OrnamentPassTest, LeanIsNotHeldOntoABeatOverAnAugmentedFourth) {
+  constexpr Tick kSixteenth = duration::kSixteenthNote;
+  constexpr Tick kEighth = duration::kEighthNote;
+  constexpr Tick kDotted = kEighth + kSixteenth;
+  constexpr Tick kQuarter = duration::kQuarterNote;
+  constexpr Tick kHalf = duration::kHalfNote;
+  const std::vector<Stroke> still = {{79, kTicksPerBar}};
+  const std::vector<Stroke> leaning;
+  const std::vector<Stroke> onto_b = {
+      {43, kDotted}, {45, kSixteenth}, {47, kDotted}, {45, kSixteenth}, {43, kHalf}};
+  const std::vector<Stroke> onto_a_flat = {
+      {43, kDotted}, {41, kSixteenth}, {44, kDotted}, {41, kSixteenth}, {43, kHalf}};
+  const std::vector<Stroke> onto_b_flat = {
+      {48, kDotted}, {45, kSixteenth}, {46, kDotted}, {48, kSixteenth}, {46, kHalf}};
+  const std::vector<Stroke> moving_top = {{76, kEighth}, {77, kEighth}, {81, kEighth},
+                                          {83, kEighth}, {84, kEighth}, {83, kEighth},
+                                          {81, kEighth}, {79, kEighth}};
+  const std::vector<Stroke> walking_onto_f = {{45, kDotted},    {43, kSixteenth}, {41, kDotted},
+                                              {43, kSixteenth}, {45, kDotted},    {52, kSixteenth},
+                                              {48, kDotted},    {45, kSixteenth}};
+  HarmonicPlan in_f;
+  in_f.modulations.push_back({0, 0, 5, false, false, ModulationType::Phrase});
+  HarmonicPlan in_g;
+  in_g.modulations.push_back({0, 0, 7, false, false, ModulationType::Phrase});
+  const auto leans = [&](std::uint8_t written, const std::vector<Stroke>& bass,
+                         detail::Mode mode = detail::Mode::Major,
+                         const HarmonicPlan* plan = nullptr) {
+    return leansOnWholeNote(1, written, {{still, leaning, bass}}, mode, plan);
+  };
+
+  // B held over F2, going down to A.
+  EXPECT_EQ(leansOnWholeNote(1, 57, {{moving_top, leaning, walking_onto_f}}, detail::Mode::Major,
+                             nullptr),
+            0);
+  // F2 for a quarter, which the guard against a sustained dissonance refuses as well.
+  EXPECT_EQ(leans(57, {{45, kQuarter}, {41, kQuarter}, {45, kHalf}}), 0);
+  EXPECT_EQ(leans(57, {{45, kDotted}, {41, kEighth}, {45, kTicksPerBar - kDotted - kEighth}}), 0);
+  // Struck over F2, which comes again on the second beat.
+  EXPECT_GT(leans(57, {{41, kEighth}, {45, kEighth}, {41, kEighth}, {45, kHalf + kEighth}}), 0);
+  // Between the beats, on the lean's own beat, and where the lean has gone down to A.
+  EXPECT_GT(leans(57, {{45, kSixteenth}, {41, kEighth}, {45, kTicksPerBar - kDotted}}), 0);
+  EXPECT_GT(leans(57, {{41, kDotted}, {45, kTicksPerBar - kDotted}}), 0);
+  EXPECT_GT(leans(57, {{45, kHalf}, {41, kDotted}, {45, kHalf - kDotted}}), 0);
+  // C over B2, its resolution, B then standing over F2; F over B2, a diminished fifth.
+  EXPECT_GT(leans(59, onto_b), 0);
+  EXPECT_GT(leans(59, {{43, kHalf + kQuarter}, {41, kDotted}, {43, kSixteenth}}), 0);
+  EXPECT_GT(leans(64, onto_b), 0);
+  // The same tones by the key: D over A flat or G sharp, E over B flat or A sharp.
+  EXPECT_EQ(leans(60, onto_a_flat, detail::Mode::Minor), 0);
+  EXPECT_GT(leans(60, onto_a_flat), 0);
+  EXPECT_EQ(leans(62, onto_b_flat, detail::Mode::Major, &in_f), 0);
+  EXPECT_GT(leans(62, onto_b_flat), 0);
+  // A bass tone foreign to the key is spelled raised: F2 below B in G major is E sharp.
+  EXPECT_GT(
+      leans(57, {{45, kDotted}, {43, kSixteenth}, {41, kDotted}, {43, kSixteenth}, {45, kHalf}},
+            detail::Mode::Major, &in_g),
+      0);
+  // B in the top voice over a middle F, D2 being the lowest.
+  EXPECT_GT(leansOnWholeNote(0, 69,
+                             {{leaning,
+                               {{55, kQuarter}, {53, kDotted}, {55, kHalf + kSixteenth}},
+                               {{38, kTicksPerBar}}}},
+                             detail::Mode::Major, nullptr),
+            0);
+}
+
 // No trill that ships opens on a dissonance its written tone leaves unresolved, and no shorter
 // figure does where the lines do not go on to resolve it. The forms whose bass moves under such an
 // opening are named by kind, so that none of them passes unread.
