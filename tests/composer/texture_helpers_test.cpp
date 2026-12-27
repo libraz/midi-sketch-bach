@@ -15,6 +15,7 @@
 #include "composer/bar_material.h"
 #include "composer/figuration.h"
 #include "composer/harmonic_plan.h"
+#include "composer/leading_tone_exits.h"
 #include "composer/material.h"
 #include "composer/subject_catalog.h"
 #include "core/basic_types.h"
@@ -173,6 +174,36 @@ TEST(TextureHelpersTest, SharedCountersubjectUsesScoredAnchorsAndPassTwoRhythm) 
     ASSERT_GE(counter_pitch, 0);
     EXPECT_TRUE(isConsonantPair(counter_pitch, note.pitch));
   }
+}
+
+// The line stops with its source a beat before the bar line, and what follows it sets out from
+// there.
+TEST(TextureHelpersTest, MovedCountersubjectReachesToTheEndOfItsPassage) {
+  const std::vector<MaterialNote> source = {
+      {0, kTicksPerBeat, 56},
+      {kTicksPerBeat, kTicksPerBeat, 55},
+      {2 * kTicksPerBeat, kTicksPerBeat, 58},
+  };
+  HarmonicPlan plan;
+  ChordEvent dominant;
+  dominant.root_pc = 7;
+  dominant.quality = ChordQuality::Dominant7;
+  plan.chords.push_back(dominant);
+  plan.is_minor = true;
+  std::vector<MaterialNote> countersubject;
+  ThemeToneRegistry registry;
+  for (const MaterialNote& note : source)
+    registry.record(note.start_tick, /*voice=*/1, note.pitch, note.duration);
+  LeadingToneExits exits;
+  appendScoredCountersubject(source, /*voice=*/0, /*start=*/0, /*end=*/kTicksPerBar,
+                             /*band_lo=*/62, /*band_hi=*/79, detail::Mode::Minor, countersubject,
+                             registry, &plan, /*avoid_battuta=*/true, /*source_is_lowest=*/true,
+                             &exits);
+  EXPECT_EQ(countersubject.back().start_tick + countersubject.back().duration, 3 * kTicksPerBeat);
+  ASSERT_EQ(exits.moved.size(), 1U);
+  EXPECT_EQ(exits.moved.front().voice, 0);
+  EXPECT_EQ(exits.moved.front().start, 0U);
+  EXPECT_EQ(exits.moved.front().end, kTicksPerBar);
 }
 
 TEST(TextureHelpersTest, CompactCadentialLandingInTripleMeterResolvesOnSecondBeat) {

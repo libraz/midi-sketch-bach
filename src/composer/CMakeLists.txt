@@ -21,6 +21,7 @@ set(BACH_COMPOSER_SOURCES
   free_counterpoint_search.cpp
   texture_helpers.cpp
   countersubject_line.cpp
+  leading_tone_exits.cpp
   material_pair_guard.cpp
   rule_helpers.cpp
   stream_segregation.cpp

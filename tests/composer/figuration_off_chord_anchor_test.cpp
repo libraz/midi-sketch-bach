@@ -417,7 +417,7 @@ TEST(FigurationOffChordAnchor, EntersNoMovedHeadByATritoneInTheBass) {
   // The bass's melodic tritones at the natural length, seeds 1 to 8. Fugue major rose from 39 by F
   // B D in bar 14, P&F minor from 13 by D A flat B flat in bar 20. Few subjects fall here: over
   // every request the first falls from 738 to 659 and the second from 679 to 669.
-  constexpr PinnedForm kPinned[] = {{FormType::Fugue, 42, 41},
+  constexpr PinnedForm kPinned[] = {{FormType::Fugue, 42, 36},
                                     {FormType::PreludeAndFugue, 14, 15},
                                     {FormType::ToccataAndFugue, 3, 2},
                                     {FormType::FantasiaAndFugue, 6, 10}};

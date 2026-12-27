@@ -21,6 +21,7 @@
 #include "composer/figuration.h"
 #include "composer/figuration_palette.h"
 #include "composer/form_builders.h"
+#include "composer/leading_tone_exits.h"
 #include "composer/material.h"
 #include "composer/material_pair_guard.h"
 #include "composer/minor_material.h"
@@ -1275,7 +1276,8 @@ void appendFugueSection(FugueAssembly& asm_ctx, int first_bar, int bars,
     appendScoredCountersubject(source, static_cast<VoiceId>(voice), start, end, band_lo, band_hi,
                                mode, out.material.countersubject, asm_ctx.theme_tones, &out.harmony,
                                /*avoid_battuta=*/false,
-                               /*source_is_lowest=*/source_voice == kFugueVoices - 1);
+                               /*source_is_lowest=*/source_voice == kFugueVoices - 1,
+                               &asm_ctx.exits);
   };
   // The piece's ONE canonical countersubject, snapshotted from the exposition
   // (re-based to tick 0) once the answer counterline is derived. Every later
@@ -1285,6 +1287,7 @@ void appendFugueSection(FugueAssembly& asm_ctx, int first_bar, int bars,
   // counterline per entry. The octave move is not vetted for double
   // counterpoint; the restatement-compatibility checks below gate it.
   std::vector<MaterialNote> canonical_cs;
+  bool canonical_exits_moved = false;
 
   // The whole-octave move that lays a line in a voice's band by its mean pitch, or none where the
   // line then leaves the band.
@@ -1523,6 +1526,8 @@ void appendFugueSection(FugueAssembly& asm_ctx, int first_bar, int bars,
             asm_ctx.theme_tones.record(note.start_tick, static_cast<VoiceId>(acc_voice),
                                        static_cast<int>(note.pitch), note.duration);
           }
+          if (canonical_exits_moved)
+            asm_ctx.exits.moved.push_back({win_start, win_end, static_cast<VoiceId>(acc_voice)});
         } else {
           append_countersubject_from(entry_line, acc_voice, entry_voice, win_start, win_end);
         }
@@ -1603,15 +1608,17 @@ void appendFugueSection(FugueAssembly& asm_ctx, int first_bar, int bars,
   struct DerivedLine {
     std::vector<MaterialNote> notes;
     ThemeToneRegistry tones;
+    LeadingToneExits exits;
   };
   // The answer is the only voice sounding under this line: the third voice has
   // not entered yet, and in an exposition it stays silent until it does.
   const auto derive = [&](int band_lo) {
     DerivedLine derived;
     derived.tones = asm_ctx.theme_tones;
+    derived.exits = asm_ctx.exits;
     appendScoredCountersubject(answer_source, 0, cs_start, cs_end, band_lo, kBandHi[0], mode,
                                derived.notes, derived.tones, &out.harmony, /*avoid_battuta=*/false,
-                               /*source_is_lowest=*/true);
+                               /*source_is_lowest=*/true, &derived.exits);
     return derived;
   };
   const auto rebased = [](const std::vector<MaterialNote>& notes) {
@@ -1670,6 +1677,8 @@ void appendFugueSection(FugueAssembly& asm_ctx, int first_bar, int bars,
   out.material.countersubject.insert(out.material.countersubject.end(), line.notes.begin(),
                                      line.notes.end());
   asm_ctx.theme_tones = line.tones;
+  canonical_exits_moved = line.exits.moved.size() > asm_ctx.exits.moved.size();
+  asm_ctx.exits = std::move(line.exits);
   pushSpan(asm_ctx, 0, first_bar + 4, first_bar + 7, VoiceIntent::CountersubjectCarrier);
   // V2 stays silent under the answer. In an exposition the voices accumulate:
   // a voice's first sound IS its statement of the subject, so the bass cannot
@@ -5420,75 +5429,21 @@ std::vector<PlacedTone> holdFigurationSteps(FugueAssembly& asm_ctx, Tick section
   return replaced;
 }
 
-/// @brief One tone of a voice as it sounds once every line has been settled.
-struct FinishedTone {
-  Tick start = 0;
-  Tick end = 0;
-  int pitch = 0;
-  MaterialNote* figure = nullptr;  ///< The figuration note sounding it, null for any other tone.
-  bool movable = false;            ///< A figuration tone no declaration or cure holds in place.
-};
-
-/// @brief The tones of each voice in onset order.
-using FinishedLines = std::array<std::vector<FinishedTone>, kFugueVoices>;
-
 /// @brief One tone of a line given a new pitch.
 struct Repitch {
   std::size_t index = 0;
   int pitch = 0;
 };
 
-/// @brief Read every voice as it sounds: the figuration note by note, the rest from the registry
-///        and `replaced`, where a repeated pitch reads as one tone.
+/// @brief Every voice as it sounds, the tones of `replaced` over those of the registry.
 FinishedLines finishedLines(FugueAssembly& asm_ctx, const std::vector<PlacedTone>& replaced) {
-  // The finest stride any voice of this form attacks on (a diminished entry).
-  constexpr Tick kAttackGrain = static_cast<Tick>(kTicksPerBeat) / 8;
-  HarnessFixture& out = *asm_ctx.out;
-  Tick piece_end = 0;
-  for (const Span& span : out.voice_plan.spans)
-    piece_end = std::max(piece_end, span.end_tick);
-  FinishedLines lines;
-  for (FigurationSection& section : out.material.figuration_sections) {
-    for (MaterialNote& note : section.notes) {
-      lines[section.voice].push_back(
-          {note.start_tick, note.start_tick + note.duration, static_cast<int>(note.pitch), &note});
+  return readFinishedLines(*asm_ctx.out, /*from=*/0, [&](VoiceId voice, Tick tick) {
+    for (auto rep = replaced.rbegin(); rep != replaced.rend(); ++rep) {
+      if (rep->voice == voice && tick >= rep->start && tick < rep->start + rep->duration)
+        return rep->pitch;
     }
-  }
-  const auto by_start = [](const FinishedTone& lhs, const FinishedTone& rhs) {
-    return lhs.start < rhs.start;
-  };
-  for (VoiceId voice = 0; voice < kFugueVoices; ++voice) {
-    std::vector<FinishedTone>& line = lines[voice];
-    std::sort(line.begin(), line.end(), by_start);
-    const auto sounding = [&](Tick tick) {
-      for (auto rep = replaced.rbegin(); rep != replaced.rend(); ++rep) {
-        if (rep->voice == voice && tick >= rep->start && tick < rep->start + rep->duration)
-          return rep->pitch;
-      }
-      return asm_ctx.theme_tones.soundingPitchInVoice(voice, tick);
-    };
-    std::vector<FinishedTone> rest;
-    Tick tick = 0;
-    const auto read_until = [&](Tick end) {
-      for (; tick < end; tick += kAttackGrain) {
-        const int pitch = sounding(tick);
-        if (pitch < 0)
-          continue;
-        if (!rest.empty() && rest.back().pitch == pitch && rest.back().end == tick)
-          rest.back().end += kAttackGrain;
-        else
-          rest.push_back({tick, tick + kAttackGrain, pitch});
-      }
-    };
-    for (const FinishedTone& tone : line) {
-      read_until(tone.start);
-      tick = std::max(tick, tone.end);
-    }
-    read_until(piece_end);
-    line.insert(line.end(), rest.begin(), rest.end());
-    std::sort(line.begin(), line.end(), by_start);
-  }
-  return lines;
+    return asm_ctx.theme_tones.soundingPitchInVoice(voice, tick);
+  });
 }
 
 /// @brief Index of the tone of `line` sounding at `tick`, or -1 when the voice is silent.
@@ -5897,14 +5852,10 @@ void settleBassSevenths(FugueAssembly& asm_ctx, Tick section_start,
 ///
 /// @param asm_ctx Assembly whose figuration is re-pitched in place.
 /// @param section_start Tones before this tick are left as their builder wrote them.
-/// @param replaced Tones already moved after their span was built.
-/// @param first_cure Index in `replaced` of the first tone moved to cure a fault.
-void settleBassInflections(FugueAssembly& asm_ctx, Tick section_start,
-                           const std::vector<PlacedTone>& replaced, std::size_t first_cure) {
+/// @param lines Every voice as it stands, its movable tones marked; re-pitched with the figuration.
+void settleBassInflections(const FugueAssembly& asm_ctx, Tick section_start, FinishedLines& lines) {
   constexpr VoiceId kBass = kFugueVoices - 1;
   const HarmonicPlan& plan = asm_ctx.out->harmony;
-  FinishedLines lines = finishedLines(asm_ctx, replaced);
-  markMovableTones(asm_ctx, replaced, first_cure, lines);
   // The other voices' tones over a bass tone, each with the tick it is first heard there.
   const auto heard_over = [&](const FinishedTone& tone) {
     std::vector<HeardTone> heard;
@@ -6065,7 +6016,10 @@ void settleFugueSection(FugueAssembly& asm_ctx, int first_bar) {
   replaced = chainEpisodeSuspensions(asm_ctx, section_start, std::move(replaced));
   replaced = holdFigurationSteps(asm_ctx, section_start, std::move(replaced));
   settleBassSevenths(asm_ctx, section_start, replaced, first_cure);
-  settleBassInflections(asm_ctx, section_start, replaced, first_cure);
+  FinishedLines lines = finishedLines(asm_ctx, replaced);
+  markMovableTones(asm_ctx, replaced, first_cure, lines);
+  settleBassInflections(asm_ctx, section_start, lines);
+  settleFigurationExits(*asm_ctx.out, kBandLo, kBandHi, lines, asm_ctx.exits.moved);
 }
 
 HarnessFixture buildFugueForm(const ResolvedRequest& req) {
@@ -6073,6 +6027,7 @@ HarnessFixture buildFugueForm(const ResolvedRequest& req) {
   out.voice_plan.num_voices = 3;
   SpanId next_id = 0;
   FugueAssembly asm_ctx{&out, &next_id, {}};
+  asm_ctx.exits.seed = req.seed;
   appendFugueSection(asm_ctx, /*first_bar=*/0, static_cast<int>(req.bars), req);
   settleFugueSection(asm_ctx, /*first_bar=*/0);
   return out;
@@ -6083,6 +6038,7 @@ HarnessFixture buildPreludeAndFugueForm(const ResolvedRequest& req) {
   out.voice_plan.num_voices = 3;
   SpanId next_id = 0;
   FugueAssembly asm_ctx{&out, &next_id, {}};
+  asm_ctx.exits.seed = req.seed;
 
   const int total = static_cast<int>(req.bars);
   // Prelude length = N/3 rounded to 4, clamped to [4, 32]; the rest is fugue

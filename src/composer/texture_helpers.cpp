@@ -5,6 +5,7 @@
 #include "composer/bar_material.h"
 #include "composer/chord_voicing.h"
 #include "composer/countersubject_line.h"
+#include "composer/leading_tone_exits.h"
 #include "composer/material_pair_guard.h"
 #include "composer/minor_material.h"
 #include "composer/rule_helpers.h"
@@ -482,11 +483,16 @@ bool formsCrossRelation(int pitch, const std::vector<HeardTone>& heard, const Ha
   });
 }
 
+bool isAwkwardLeap(int from, int onto) {
+  const int leap = std::abs(onto - from);
+  return leap == 6 || leap == 10 || leap == 11 || leap > 12;
+}
+
 void appendScoredCountersubject(const std::vector<MaterialNote>& source, VoiceId voice, Tick start,
                                 Tick end, int band_lo, int band_hi, detail::Mode mode,
                                 std::vector<MaterialNote>& destination, ThemeToneRegistry& registry,
                                 const HarmonicPlan* harmony, bool avoid_battuta,
-                                bool source_is_lowest) {
+                                bool source_is_lowest, LeadingToneExits* exits) {
   struct Anchor {
     Tick tick = 0;
     Tick duration = 0;
@@ -636,7 +642,8 @@ void appendScoredCountersubject(const std::vector<MaterialNote>& source, VoiceId
   // and the battuta among those clear of both. A repair never takes a tone that
   // ranks worse than the one it replaces, so when nothing ranks better the
   // proposed tone stands.
-  auto refineAgainstEmitted = [&](int proposed, Tick tick) {
+  // `onto` is the tone after, read where the line follows one an exit has moved.
+  auto refineAgainstEmitted = [&](int proposed, Tick tick, int onto = -1) {
     if (previous_emitted < 0)
       return proposed;
     // The other voices are read at the union onset just before this one, not at
@@ -672,8 +679,11 @@ void appendScoredCountersubject(const std::vector<MaterialNote>& source, VoiceId
     // as little as the fault allows.
     for (int accept = 0; accept < proposed_rank; ++accept) {
       for (int degrees = 1; degrees <= 4; ++degrees) {
-        for (int candidate :
-             {walk_at(proposed, degrees, tick), walk_at(proposed, -degrees, tick)}) {
+        std::array<int, 2> nearest{walk_at(proposed, degrees, tick),
+                                   walk_at(proposed, -degrees, tick)};
+        if (onto >= 0 && isAwkwardLeap(nearest[0], onto) && !isAwkwardLeap(nearest[1], onto))
+          std::swap(nearest[0], nearest[1]);
+        for (const int candidate : nearest) {
           if (candidate < band_lo || candidate > band_hi || fault_rank(candidate) > accept)
             continue;
           if (consonant_here(candidate))
@@ -697,13 +707,20 @@ void appendScoredCountersubject(const std::vector<MaterialNote>& source, VoiceId
     return chooser.best();
   };
 
+  const bool follows_moved_line =
+      exits != nullptr &&
+      std::any_of(exits->moved.begin(), exits->moved.end(), [&](const VoiceStretch& moved) {
+        return moved.voice == voice && moved.end == start;
+      });
   std::vector<MaterialNote> line;
   for (std::size_t index = 0; index < anchors.size(); ++index) {
     const Anchor& anchor = anchors[index];
     const bool has_next = index + 1 < anchors.size();
     const int figure = static_cast<int>((anchor.tick / kTicksPerBeat) % 3);
     if (anchor.duration != kTicksPerBeat || !has_next || figure == 0) {
-      const int pitch = refineAgainstEmitted(anchor.pitch, anchor.tick);
+      const bool follows_exit = index == 0 && has_next && follows_moved_line;
+      const int pitch = refineAgainstEmitted(anchor.pitch, anchor.tick,
+                                             follows_exit ? anchors[index + 1].pitch : -1);
       line.push_back({anchor.tick, anchor.duration, static_cast<std::uint8_t>(pitch)});
       previous_emitted = pitch;
       continue;
@@ -765,7 +782,12 @@ void appendScoredCountersubject(const std::vector<MaterialNote>& source, VoiceId
   setting.harmony = harmony;
   setting.mode = mode;
   setting.source_is_lowest = source_is_lowest;
+  setting.exits = exits;
+  const std::size_t moved_before = exits != nullptr ? exits->moved.size() : 0;
   settleCountersubjectLine(setting, line);
+  // The voice may rest before the bar line its line runs to.
+  for (std::size_t index = moved_before; exits != nullptr && index < exits->moved.size(); ++index)
+    exits->moved[index].end = end;
   for (const MaterialNote& note : line) {
     destination.push_back(note);
     registry.record(note.start_tick, voice, static_cast<int>(note.pitch), note.duration);

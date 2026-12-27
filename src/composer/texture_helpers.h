@@ -15,6 +15,11 @@
 
 namespace bach::composer {
 
+struct LeadingToneExits;
+
+/// @brief Whether a line leaps a tritone, a seventh, or past an octave between two pitches.
+bool isAwkwardLeap(int from, int onto);
+
 /// @brief Return the octave displacement that fits a transposed subject in a voice band.
 ///
 /// `base_semis` is applied before fitting (for example, -5 for a real answer).
@@ -484,11 +489,12 @@ class ThemeToneRegistry {
 ///        waits on. Ranked rather than vetoed, so the fourth is still reachable
 ///        when the band offers no consonance -- the alternative to a fourth
 ///        over the bass is a leap out of the line's own shape.
+/// @param exits The piece's leading-tone exits; nullptr leaves the line's as drawn.
 void appendScoredCountersubject(const std::vector<MaterialNote>& source, VoiceId voice, Tick start,
                                 Tick end, int band_lo, int band_hi, detail::Mode mode,
                                 std::vector<MaterialNote>& destination, ThemeToneRegistry& registry,
                                 const HarmonicPlan* harmony, bool avoid_battuta = false,
-                                bool source_is_lowest = false);
+                                bool source_is_lowest = false, LeadingToneExits* exits = nullptr);
 
 /// @brief Replace part of one carrier span with an explicit suspension carrier.
 ///

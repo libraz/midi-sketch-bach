@@ -11,6 +11,7 @@
 #include "composer/figuration_palette.h"
 #include "composer/form_builders.h"
 #include "composer/form_fugue.h"
+#include "composer/leading_tone_exits.h"
 #include "composer/material.h"
 #include "composer/minor_material.h"
 #include "composer/rule_helpers.h"
@@ -134,6 +135,8 @@ struct SectionalAssembly {
   // earlier voice (the cardinal Bach prohibition on parallel 5ths/8ths). The
   // free-section layers keep their own local registry; this one is the tail's.
   ThemeToneRegistry theme_tones;
+  /// Exits the countersubjects take from their leading tones, shared over the piece.
+  LeadingToneExits exits = {};
 };
 
 /// @brief Append a window-sliced verbatim carrier span.
@@ -1239,6 +1242,22 @@ void bendAccompanimentIntoLocalKeys(HarnessFixture& out, const std::vector<Chord
   }
 }
 
+/// @brief Settle the leading-tone exits of the fugue tail's finished voices.
+///
+/// @param asm_ctx Assembly whose figuration is re-pitched in place.
+/// @param first_bar First bar of the tail; the free section before it keeps its tones.
+void settleTailExits(SectionalAssembly& asm_ctx, int first_bar) {
+  FinishedLines lines =
+      readFinishedLines(*asm_ctx.out, barTick(first_bar), [&](VoiceId voice, Tick tick) {
+        return asm_ctx.theme_tones.soundingPitchInVoice(voice, tick);
+      });
+  for (std::vector<FinishedTone>& line : lines) {
+    for (FinishedTone& tone : line)
+      tone.movable = tone.figure != nullptr;
+  }
+  settleFigurationExits(*asm_ctx.out, kBandLo, kBandHi, lines, asm_ctx.exits.moved);
+}
+
 // ---------------------------------------------------------------------------
 // appendFugueTail: a self-contained 3-voice fugue from `first_bar` spanning
 // `bars` bars (>= 8). Built inline with the PreludeAndFugue idiom (no shared fugue
@@ -1514,7 +1533,8 @@ void appendFugueTail(SectionalAssembly& asm_ctx, int first_bar, int bars,
                                         Tick start, Tick end) {
     appendScoredCountersubject(source, static_cast<VoiceId>(voice), start, end, kBandLo[voice],
                                kBandHi[voice], mode, out.material.countersubject, registry,
-                               &out.harmony, /*avoid_battuta=*/true, /*source_is_lowest=*/true);
+                               &out.harmony, /*avoid_battuta=*/true, /*source_is_lowest=*/true,
+                               &asm_ctx.exits);
   };
   stamp_subject(first_bar + 0, v0_off, 0, subj_rhythm);
   out.material.canonical_subject_note_count = kSubjectNotes;
@@ -1950,6 +1970,7 @@ HarnessFixture buildToccataAndFugueForm(const ResolvedRequest& req) {
   out.voice_plan.num_voices = 3;
   SpanId next_id = 0;
   SectionalAssembly asm_ctx{&out, &next_id, {}};
+  asm_ctx.exits.seed = req.seed;
 
   const int total = static_cast<int>(req.bars);
   const Mode mode = req.mode;
@@ -2468,6 +2489,7 @@ HarnessFixture buildToccataAndFugueForm(const ResolvedRequest& req) {
   // support keep the home collection while the answer speaks the dominant, and
   // the piece sounds the two spellings of the same degree at once.
   bendAccompanimentIntoLocalKeys(out, plan);
+  settleTailExits(asm_ctx, free_bars);
 
   return out;
 }
@@ -2477,6 +2499,7 @@ HarnessFixture buildFantasiaAndFugueForm(const ResolvedRequest& req) {
   out.voice_plan.num_voices = 3;
   SpanId next_id = 0;
   SectionalAssembly asm_ctx{&out, &next_id, {}};
+  asm_ctx.exits.seed = req.seed;
 
   const int total = static_cast<int>(req.bars);
   const Mode mode = req.mode;
@@ -2652,6 +2675,7 @@ HarnessFixture buildFantasiaAndFugueForm(const ResolvedRequest& req) {
   // support keep the home collection while the answer speaks the dominant, and
   // the piece sounds the two spellings of the same degree at once.
   bendAccompanimentIntoLocalKeys(out, plan);
+  settleTailExits(asm_ctx, free_bars);
 
   return out;
 }

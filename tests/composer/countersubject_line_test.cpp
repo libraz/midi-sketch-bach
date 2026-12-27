@@ -11,6 +11,7 @@
 #include "composer/form_director.h"
 #include "composer/harmonic_plan.h"
 #include "composer/harness_fixture.h"
+#include "composer/leading_tone_exits.h"
 #include "composer/material.h"
 #include "composer/texture_helpers.h"
 #include "core/basic_types.h"
@@ -30,6 +31,7 @@ struct Scene {
   int local_tonic = 0;        // the minor or major key the whole passage has moved to.
   int tone_before = -1;  // the line voice's tone just before the line, which then starts later.
   Tick unit = kTicksPerBeat;  // the length of each line tone.
+  int exits_drawn_by = -1;    // seed; leading tones take their exits over a dominant when set.
 };
 
 std::vector<int> settled(const Scene& scene) {
@@ -69,7 +71,14 @@ std::vector<int> settled(const Scene& scene) {
     modulation.to_is_minor = plan.is_minor;
     plan.modulations.push_back(modulation);
   }
-  if (scene.minor_chord_root >= 0)
+  LeadingToneExits exits;
+  if (scene.exits_drawn_by >= 0) {
+    exits.seed = static_cast<std::uint32_t>(scene.exits_drawn_by);
+    plan.chords.front().root_pc = 7;
+    plan.chords.front().quality = ChordQuality::Dominant7;
+    setting.exits = &exits;
+  }
+  if (scene.minor_chord_root >= 0 || scene.exits_drawn_by >= 0)
     setting.harmony = &plan;
   setting.source_is_lowest = scene.third_voice < 0 && !scene.bass_to_come;
   setting.move_doublings = scene.move_doublings;
@@ -81,7 +90,7 @@ std::vector<int> settled(const Scene& scene) {
     pitches.push_back(static_cast<int>(line[idx].pitch));
     changed += pitches.back() != scene.line[idx] ? 1 : 0;
   }
-  EXPECT_EQ(moved > 0, changed > 0);
+  EXPECT_EQ(moved > 0 || !exits.moved.empty(), changed > 0);
   return pitches;
 }
 
@@ -388,6 +397,79 @@ TEST(CountersubjectLineTest, DissonanceTakenByStepNeedsNoPreparation) {
   Scene scene{{68, 68, 71}, {{3, 60}}};
   scene.minor_chord_root = 8;
   EXPECT_FALSE(hasAugmentedSecond(settled(scene)));
+}
+
+// The line over a dominant with its leading tones settled.
+std::vector<int> answered(Scene scene, int seed = 0) {
+  scene.exits_drawn_by = seed;
+  return settled(scene);
+}
+
+TEST(CountersubjectLineTest, LeadingToneIsAnsweredByTheTonicAboveIt) {
+  EXPECT_EQ(answered({{75, 71, 65}, {{5, 53}}}), (std::vector<int>{74, 71, 72}));
+  EXPECT_EQ(settled({{75, 71, 65}, {{5, 53}}}), (std::vector<int>{75, 71, 65}));
+}
+
+TEST(CountersubjectLineTest, MajorLeadingToneKeepsTheExitItHas) {
+  EXPECT_EQ(answered({{59, 63}, {{4, 48}}, detail::Mode::Major}), (std::vector<int>{59, 63}));
+  EXPECT_EQ(answered({{59, 63}, {{4, 48}}}), (std::vector<int>{59, 60}));
+}
+
+TEST(CountersubjectLineTest, RepeatedLeadingToneWaitsForItsLast) {
+  EXPECT_EQ(answered({{59, 63, 59}, {{1, 59}}}), (std::vector<int>{59, 63, 59}));
+}
+
+// B, B flat, C: the plain seventh takes the leading tone down, so the later C does not answer it.
+TEST(CountersubjectLineTest, PlainSeventhBeforeTheTonicLeavesTheLeadingToneUnanswered) {
+  EXPECT_EQ(answered({{59, 58, 60}, {{5, 60}}}), (std::vector<int>{59, 60, 58}));
+}
+
+TEST(CountersubjectLineTest, TonicWithinAWholeNoteAnswersTheLeadingTone) {
+  EXPECT_EQ(answered({{71, 68, 62, 68, 72}, {{6, 51}}}), (std::vector<int>{71, 67, 62, 68, 72}));
+}
+
+// C on the second beat would strike a second with the B flat under it.
+TEST(CountersubjectLineTest, ExitStrikesNoNewDissonanceOnABeat) {
+  Scene scene{{75, 71, 65, 60, 65}, {{3, 58}}};
+  scene.unit = kTicksPerBeat / 2;
+  EXPECT_EQ(answered(scene), (std::vector<int>{75, 71, 67, 72, 65}));
+}
+
+// E flat down to C against B flat up to C is an octave closed in contrary motion.
+TEST(CountersubjectLineTest, ExitClosesNoBattuta) {
+  EXPECT_EQ(answered({{71, 75, 68}, {{2, 58}, {3, 60}}}), (std::vector<int>{71, 74, 72}));
+}
+
+// Only a line of two neighbouring leaps brings the tonic, and it is taken.
+TEST(CountersubjectLineTest, ExitMayLeapAFifthTwiceWhereNoOtherLineServes) {
+  EXPECT_EQ(answered({{67, 60, 58, 59, 65}, {{4, 51}}}), (std::vector<int>{67, 60, 67, 59, 60}));
+}
+
+// Among such lines are those with a third tone moved, and the piece's seed draws from them all.
+TEST(CountersubjectLineTest, ExitOfTwoLeapsIsDrawnFromLinesOfUpToThreeOtherTones) {
+  const Scene scene{{59, 63, 68, 75, 77, 75}, {{9, 51}}};
+  EXPECT_EQ(answered(scene), (std::vector<int>{59, 67, 59, 60, 67, 75}));
+  EXPECT_NE(answered(scene, 1), answered(scene, 0));
+}
+
+// With the bass still to be written the exit keeps to tones of the chord.
+TEST(CountersubjectLineTest, ExitOverAnOpenBassStaysInTheChord) {
+  Scene scene{{71, 71, 75}, {{8, 60}}};
+  scene.third_voice = 46;
+  EXPECT_EQ(answered(scene), (std::vector<int>{71, 71, 75}));
+}
+
+// B, C, B would answer the first leading tone and leave another behind it.
+TEST(CountersubjectLineTest, ExitLeavesNoOtherLeadingToneWaiting) {
+  EXPECT_EQ(answered({{71, 70, 72}, {{5, 59}}}), (std::vector<int>{71, 72, 70}));
+}
+
+TEST(CountersubjectLineTest, ExitMovesTheLineLeast) {
+  EXPECT_EQ(answered({{75, 71, 65}, {{5, 53}}}).front(), 74);
+}
+
+TEST(CountersubjectLineTest, ExitStaysWithinTheCompassOfTheLine) {
+  EXPECT_EQ(answered({{71, 68}, {{1, 55}}}), (std::vector<int>{71, 69}));
 }
 
 TEST(CountersubjectLineTest, EmptyLineIsLeftAlone) {

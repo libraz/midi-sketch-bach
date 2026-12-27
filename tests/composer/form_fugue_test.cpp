@@ -3239,18 +3239,84 @@ TEST(FormFugueTest, RestatedCountersubjectStatesNoAugmentedSecond) {
   EXPECT_NE(from % 12 == 8, onto % 12 == 11) << from << " to " << onto;
 }
 
-// The restatement keeps the rising third the countersubject had over the answer: no tone of it is
-// moved merely because it doubles the entry's leading tone.
+// Where two lines bring a leading tone of the countersubject to its tonic equally well, they differ
+// in the order of D and the B flat above it, and the piece's seed draws one.
+TEST(FormFugueTest, SeedDrawsTheExitOfTheCountersubjectsLeadingTone) {
+  struct Place {
+    FormType form;
+    SubjectCharacter character;
+    std::uint16_t bars;
+    std::uint32_t rising_seed;
+    std::uint32_t falling_seed;
+    int answer_bar;
+    Tick into_answer;
+  };
+  constexpr Tick kSixteenth = kTicksPerBeat / 4;
+  for (const Place& place :
+       {Place{FormType::Fugue, SubjectCharacter::Noble, 44, 7, 5, 4, 41 * kSixteenth},
+        Place{FormType::PreludeAndFugue, SubjectCharacter::Noble, 72, 7, 5, 28, 41 * kSixteenth},
+        Place{FormType::FantasiaAndFugue, SubjectCharacter::Restless, 64, 3, 2, 28,
+              53 * kSixteenth},
+        Place{FormType::ToccataAndFugue, SubjectCharacter::Restless, 64, 3, 2, 28,
+              53 * kSixteenth}}) {
+    SCOPED_TRACE(static_cast<int>(place.form));
+    const auto pair_drawn_by = [&](std::uint32_t seed) {
+      const std::vector<NoteEvent> notes =
+          composedNotesOf(place.form, place.character, place.bars, seed, /*is_minor=*/true);
+      const VoiceOnsetIndex index(notes);
+      const Tick tick = place.answer_bar * kBar + place.into_answer;
+      return std::pair<int, int>{index.pitchAt(0, tick), index.pitchAt(0, tick + kSixteenth)};
+    };
+    EXPECT_EQ(pair_drawn_by(place.rising_seed), (std::pair{74, 82}));
+    EXPECT_EQ(pair_drawn_by(place.falling_seed), (std::pair{82, 74}));
+  }
+}
+
+// The line that goes on from a countersubject with a moved exit opens on the G nearest under its
+// own tone: the D as near above it would fall to the A flat by a tritone.
+TEST(FormFugueTest, LineAfterAMovedCountersubjectOpensOnNoAwkwardLeap) {
+  const std::vector<NoteEvent> notes =
+      composedNotesOf(FormType::Fugue, SubjectCharacter::Playful, 44, 4, /*is_minor=*/true);
+  const VoiceOnsetIndex index(notes);
+  EXPECT_EQ(index.pitchAt(1, 12 * kBar), 55);
+  EXPECT_EQ(index.pitchAt(1, 12 * kBar + 3 * kTicksPerBeat / 2), 56);
+}
+
+// Over the third entry the moved countersubject comes back, and the figuration beside it leaves
+// the leading tone B to that line.
+TEST(FormFugueTest, FigurationBesideARestatedMovedLineDoublesNoLeadingTone) {
+  const std::vector<NoteEvent> notes =
+      composedNotesOf(FormType::Fugue, SubjectCharacter::Noble, 44, 5, /*is_minor=*/true);
+  const VoiceOnsetIndex index(notes);
+  ASSERT_EQ(index.pitchAt(1, 10 * kBar) % 12, 11);
+  for (const int sixteenth : {1, 2, 3})
+    EXPECT_NE(index.pitchAt(0, 10 * kBar + sixteenth * kTicksPerBeat / 4) % 12, 11) << sixteenth;
+}
+
+// The free section before the tail keeps its tones: its last figure stands on the high C though a
+// tone of the tail beside it is settled.
+TEST(FormFugueTest, FreeSectionBeforeTheTailKeepsItsTones) {
+  const std::vector<NoteEvent> notes = composedNotesOf(
+      FormType::FantasiaAndFugue, SubjectCharacter::Noble, 96, 6, /*is_minor=*/true);
+  EXPECT_EQ(VoiceOnsetIndex(notes).pitchAt(0, 44 * kBar), 84);
+}
+
+// The restatement keeps the figure the countersubject had over the answer: no tone of it is moved
+// merely because it doubles the entry's leading tone.
 TEST(FormFugueTest, RestatedCountersubjectKeepsItsFigureBesideADoubling) {
   const std::vector<NoteEvent> notes =
       composedNotesOf(FormType::Fugue, SubjectCharacter::Restless, 44, 16, /*is_minor=*/true);
   const VoiceOnsetIndex index(notes);
-  const auto rise = [&](VoiceId voice, int bar) {
+  const auto step = [&](VoiceId voice, int bar) {
     return index.pitchAt(voice, bar * kBar + 3 * kTicksPerBeat) -
            index.pitchAt(voice, bar * kBar + 5 * kTicksPerBeat / 2);
   };
-  EXPECT_TRUE(rise(0, 6) == 3 || rise(0, 6) == 4) << rise(0, 6);
-  EXPECT_TRUE(rise(1, 10) == 3 || rise(1, 10) == 4) << rise(1, 10);
+  const int stated = step(0, 6);
+  const int restated = step(1, 10);
+  // A third of the scale is three semitones or four, by its place in the key.
+  EXPECT_TRUE(std::abs(stated) == 3 || std::abs(stated) == 4) << stated;
+  EXPECT_TRUE(std::abs(restated) == 3 || std::abs(restated) == 4) << restated;
+  EXPECT_EQ(stated > 0, restated > 0) << stated << " and " << restated;
 }
 
 // The canonical countersubject is derived against the ANSWER -- the subject a

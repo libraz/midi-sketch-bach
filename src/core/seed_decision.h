@@ -56,6 +56,7 @@ enum class SeedDecision : std::uint32_t {
   kLinearSpreadForm = 50,
   kLinearSpreadRate = 51,
   kLinearSpread = 52,
+  kLeadingToneExit = 53,
   kTrioBlockOrder = 43,
   kGoldbergBassLayout = 44,
   kTrioShapePhase = 46,

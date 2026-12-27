@@ -13,6 +13,7 @@
 #include "composer/figuration.h"
 #include "composer/form_builders.h"
 #include "composer/harness_fixture.h"
+#include "composer/leading_tone_exits.h"
 #include "composer/span.h"
 #include "composer/texture_helpers.h"
 #include "composer/validation.h"
@@ -82,6 +83,8 @@ struct FugueAssembly {
   std::vector<EpisodeChainSite> chain_sites = {};
   /// Each figuration bar whose head was set off its chord, as the wave writes it on the chord.
   std::vector<OnChordBar> on_chord_bars = {};
+  /// Exits the countersubjects take from their leading tones, shared over the piece.
+  LeadingToneExits exits = {};
 };
 
 /// @brief Position of a form among the forms that attach a fugue section.

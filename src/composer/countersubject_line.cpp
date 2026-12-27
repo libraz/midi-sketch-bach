@@ -8,11 +8,13 @@
 #include <functional>
 #include <iterator>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 
 #include "composer/figuration.h"
 #include "composer/material_pair_guard.h"
 #include "composer/rule_helpers.h"
+#include "core/seed_decision.h"
 
 namespace bach::composer {
 namespace {
@@ -35,11 +37,15 @@ enum Fault : std::size_t {
   kInflectedStep,
   kOffChord,
   kUnprepared,
+  kBattutaArrival,  // these two bound the leading tones' exits only.
+  kDissonanceStruckOnBeat,
   kFaultCount,
 };
 using FaultCounts = std::array<int, kFaultCount>;
 
 constexpr VoiceId kVoices = 3;
+// How far from a leading tone's end a moved line may strike its tonic.
+constexpr Tick kNearTonic = 2 * kTicksPerBeat;
 
 detail::Mode modeOf(const KeyContext& key) {
   return key.is_minor ? detail::Mode::Minor : detail::Mode::Major;
@@ -62,6 +68,14 @@ bool isConsonantAsSpelled(int first, int second, const KeyContext& key) {
 
 Tick endOf(const MaterialNote& note) {
   return note.start_tick + note.duration;
+}
+
+void addTo(FaultCounts& sum, const FaultCounts& more) {
+  std::transform(sum.begin(), sum.end(), more.begin(), sum.begin(), std::plus<int>());
+}
+
+bool isWithin(const FaultCounts& counts, const FaultCounts& limit) {
+  return std::equal(counts.begin(), counts.end(), limit.begin(), std::less_equal<int>());
 }
 
 // The three faults a move is made for; every other one only bounds it.
@@ -92,6 +106,12 @@ class LineSettler {
       moved += breakAugmentedSecond(static_cast<int>(index)) ? 1 : 0;
     for (std::size_t index = 0; setting_.move_doublings && index < line_.size(); ++index)
       moved += moveOffStatementFault(static_cast<int>(index));
+    if (setting_.exits != nullptr && setting_.harmony != nullptr && setting_.harmony->is_minor) {
+      weighs_exits_ = true;
+      joins_.clear();
+      for (std::size_t index = 0; index < line_.size(); ++index)
+        answerLeadingTone(static_cast<int>(index));
+    }
     return moved;
   }
 
@@ -113,6 +133,10 @@ class LineSettler {
   struct PairMove {
     Move tone;
     Move neighbour;
+  };
+  struct ExitLine {
+    int distance = 0;  // semitones moved.
+    std::vector<Move> moves;
   };
 
   KeyContext keyAtTick(Tick tick) const {
@@ -270,7 +294,8 @@ class LineSettler {
         });
   }
 
-  void countVerticals(int index, FaultCounts& counts) const {
+  // What the tone at `index` counts by its own pitch, whatever its neighbours.
+  void countOwnFaults(int index, FaultCounts& counts) const {
     const Surroundings& around = surroundings_[static_cast<std::size_t>(index)];
     const int pitch = pitchAt(index);
     for (const std::vector<int>& vertical : around.verticals) {
@@ -280,21 +305,39 @@ class LineSettler {
         counts[kSemitone] += interval == 1 || interval == 11 ? 1 : 0;
       }
     }
-    const int source =
-        soundingMaterialPitch(*setting_.source, line_[static_cast<std::size_t>(index)].start_tick);
+    const Tick onset = line_[static_cast<std::size_t>(index)].start_tick;
+    if (weighs_exits_ && onset % kTicksPerBeat == 0) {
+      for (const int other : around.verticals.front())
+        counts[kDissonanceStruckOnBeat] += isConsonantIc(std::abs(pitch - other) % 12) ? 0 : 1;
+    }
+    const int source = soundingMaterialPitch(*setting_.source, onset);
     if (setting_.source_is_lowest && source >= 0 && std::abs(pitch - source) % 12 == 5)
       ++counts[kFourthOverBass];
     counts[kDoubledLeadingTone] += doublesLeadingTone(index) ? 1 : 0;
+  }
+
+  void countVerticals(int index, FaultCounts& counts) const {
+    countOwnFaults(index, counts);
     for (int near = std::max(index - 1, 0); near <= index; ++near)
       counts[kUnrisenSixth] += isUnrisenSixth(near) ? 1 : 0;
   }
 
-  void countJoin(int from_index, const std::vector<ConcurrentMotion>& motions,
-                 const KeyContext& key, FaultCounts& counts) const {
-    const int from = pitchAt(from_index);
-    const int onto = pitchAt(from_index + 1);
-    if (from < 0 || onto < 0 || !joinsNext(from_index))
+  // The step into the tone at `index` (`side` 0) or out of it (1), read once for its two pitches.
+  void countJoin(int index, int side, FaultCounts& counts) {
+    const int from = pitchAt(index - 1 + side);
+    const int onto = pitchAt(index + side);
+    if (from < 0 || onto < 0 || !joinsNext(index - 1 + side))
       return;
+    const auto [entry, is_new] = joins_.try_emplace(((index * 2 + side) * 128 + from) * 128 + onto);
+    if (is_new) {
+      const Surroundings& around = surroundings_[static_cast<std::size_t>(index)];
+      countStep(from, onto, side == 0 ? around.into : around.out_of, around.key, entry->second);
+    }
+    addTo(counts, entry->second);
+  }
+
+  void countStep(int from, int onto, const std::vector<ConcurrentMotion>& motions,
+                 const KeyContext& key, FaultCounts& counts) const {
     for (const ConcurrentMotion& motion : motions) {
       switch (classifyPairFault(from, onto, motion.prev, motion.curr)) {
         case PairFault::kStrict:
@@ -303,8 +346,10 @@ class LineSettler {
         case PairFault::kHidden:
           ++counts[kHiddenPerfect];
           break;
-        case PairFault::kAntiParallel:
         case PairFault::kBattuta:
+          counts[kBattutaArrival] += weighs_exits_ ? 1 : 0;
+          break;
+        case PairFault::kAntiParallel:
         case PairFault::kNone:
           break;
       }
@@ -314,7 +359,7 @@ class LineSettler {
       ++counts[kAugmentedSecond];
     if (size == 0)
       ++counts[kRepeat];
-    if (size == 6 || size == 10 || size == 11 || size > 12)
+    if (isAwkwardLeap(from, onto))
       ++counts[kAwkwardInterval];
     if (size >= 9)
       ++counts[kWideLeap];
@@ -351,12 +396,11 @@ class LineSettler {
     }
   }
 
-  FaultCounts faultsAround(int index) const {
+  FaultCounts faultsAround(int index) {
     FaultCounts counts{};
-    const Surroundings& around = surroundings_[static_cast<std::size_t>(index)];
     countVerticals(index, counts);
-    countJoin(index - 1, around.into, around.key, counts);
-    countJoin(index, around.out_of, around.key, counts);
+    countJoin(index, 0, counts);
+    countJoin(index, 1, counts);
     countShapes(index, counts);
     return counts;
   }
@@ -467,7 +511,7 @@ class LineSettler {
   }
 
   // The faults of every tone a change at `index` or `neighbour` can reach.
-  FaultCounts faultsAroundPair(int index, int neighbour) const {
+  FaultCounts faultsAroundPair(int index, int neighbour) {
     FaultCounts sum{};
     const int last = static_cast<int>(line_.size()) - 1;
     for (int near = std::max(std::min(index, neighbour) - 1, 0);
@@ -497,6 +541,185 @@ class LineSettler {
     return moves;
   }
 
+  // Ticks from the end of the leading tone at `index` to the tonic above it, or -1 where the line
+  // takes the plain seventh first.
+  long ticksToTonic(int index) const {
+    const int lead = pitchAt(index);
+    const Tick left = endOf(line_[static_cast<std::size_t>(index)]);
+    for (std::size_t next = static_cast<std::size_t>(index) + 1; next < line_.size(); ++next) {
+      const MaterialNote& tone = line_[next];
+      if (tone.pitch % 12 == (lead + 11) % 12)
+        return -1;
+      if (tone.pitch == lead + 1)
+        return static_cast<long>(tone.start_tick - left);
+    }
+    return -1;
+  }
+
+  // A leading tone struck last of its group whose tonic does not come within `within`.
+  bool waitsForTonic(int index, Tick within) const {
+    const MaterialNote& lead = line_[static_cast<std::size_t>(index)];
+    if (!rule_helpers::isContextualLeadingTone(lead.pitch, *setting_.harmony, lead.start_tick))
+      return false;
+    for (std::size_t next = static_cast<std::size_t>(index) + 1; next < line_.size(); ++next) {
+      if (line_[next].pitch == lead.pitch)
+        return false;
+      if (line_[next].pitch == lead.pitch + 1 || line_[next].pitch % 12 == (lead.pitch + 11) % 12)
+        break;
+    }
+    const long reached = ticksToTonic(index);
+    return reached < 0 || reached > static_cast<long>(within);
+  }
+
+  int countWaiting() const {
+    int waiting = 0;
+    for (int index = 0; index < static_cast<int>(line_.size()); ++index)
+      waiting += waitsForTonic(index, kNearTonic) ? 1 : 0;
+    return waiting;
+  }
+
+  FaultCounts ownFaults(int index, int pitch) {
+    const Move written{index, pitchAt(index)};
+    setPitch({index, pitch});
+    FaultCounts counts{};
+    countOwnFaults(index, counts);
+    setPitch(written);
+    return counts;
+  }
+
+  // The tones about a leading tone and its tonic, and the pitches each may take, none where it
+  // stands. `limit` bounds what they may count.
+  struct Stretch {
+    int low = 0;
+    int high = 0;
+    FaultCounts limit{};
+    std::vector<std::vector<std::pair<Move, FaultCounts>>> moves;
+  };
+
+  // Offers every line with `others` tones from `near` on moved. `standing` is what the tones before
+  // it count by themselves and by the steps between them.
+  template <typename Offer>
+  void combineMoves(const Stretch& stretch, int near, int others, const FaultCounts& standing,
+                    std::vector<Move>& moves, const Offer& offer) {
+    if (near > stretch.high) {
+      if (others == 0)
+        offer(moves);
+      return;
+    }
+    const auto go_on = [&](const FaultCounts& own, int left) {
+      FaultCounts counts = standing;
+      addTo(counts, own);
+      countJoin(near, 0, counts);
+      if (near > stretch.low)
+        countJoin(near - 1, 1, counts);
+      if (isWithin(counts, stretch.limit))
+        combineMoves(stretch, near + 1, left, counts, moves, offer);
+    };
+    const int written = pitchAt(near);
+    if (others > 0) {
+      for (const auto& [move, own] : stretch.moves[static_cast<std::size_t>(near - stretch.low)]) {
+        setPitch(move);
+        moves.push_back(move);
+        go_on(own, others - 1);
+        moves.pop_back();
+      }
+      setPitch({near, written});
+    }
+    go_on(ownFaults(near, written), others);
+  }
+
+  // Every way to strike the tonic of the leading tone at `index` on one of `places` with `others`
+  // more tones moved, no class of fault rising but `spared`.
+  std::vector<ExitLine> linesToTonic(int index, const std::vector<int>& places, int others,
+                                     std::size_t spared) {
+    std::vector<ExitLine> found;
+    const int last = static_cast<int>(line_.size()) - 1;
+    const int waiting = countWaiting();
+    for (const int place : places) {
+      const int low = std::max(index - 1, 0);
+      const int high = std::min(place + 1, last);
+      const FaultCounts before = faultsAroundPair(low, high);
+      Stretch stretch{low, high, before, {}};
+      std::vector<int> written;
+      for (int near = low; near <= high; ++near) {
+        written.push_back(pitchAt(near));
+        stretch.moves.emplace_back();
+        if (near == index || near == place)
+          continue;
+        for (const Move& move : movesInRange(near))
+          stretch.moves.back().push_back({move, ownFaults(near, move.pitch)});
+      }
+      const auto offer = [&](const std::vector<Move>& moves) {
+        const long reached = ticksToTonic(index);
+        if (reached < 0 || reached > static_cast<long>(kNearTonic))
+          return;
+        FaultCounts after = faultsAroundPair(low, high);
+        if (spared < kFaultCount)
+          after[spared] = std::min(after[spared], before[spared]);
+        if (!isWithin(after, before) ||
+            !std::all_of(moves.begin(), moves.end(),
+                         [&](const Move& move) { return leavesBassChordTone(move.index); }) ||
+            countWaiting() >= waiting)
+          return;
+        int distance = 0;
+        for (const Move& move : moves)
+          distance += std::abs(move.pitch - written[static_cast<std::size_t>(move.index - low)]);
+        found.push_back({distance, moves});
+      };
+      std::vector<Move> moves = {{place, pitchAt(index) + 1}};
+      setPitch(moves.front());
+      combineMoves(stretch, low, others, FaultCounts{}, moves, offer);
+      setPitch({place, written[static_cast<std::size_t>(place - low)]});
+    }
+    return found;
+  }
+
+  // The line that moves least, with as few tones moved as will do. Where none serves and two
+  // neighbouring leaps would, one more tone may move, and the piece draws among all that serve.
+  std::vector<Move> chooseExit(int index, const std::vector<int>& places) {
+    constexpr int kOtherTones = 2;
+    const auto by_distance = [](const ExitLine& lhs, const ExitLine& rhs) {
+      return lhs.distance < rhs.distance;
+    };
+    for (int others = 0; others <= kOtherTones; ++others) {
+      const std::vector<ExitLine> lines = linesToTonic(index, places, others, kFaultCount);
+      if (!lines.empty())
+        return std::min_element(lines.begin(), lines.end(), by_distance)->moves;
+    }
+    std::vector<ExitLine> lines;
+    for (int others = 0; others <= kOtherTones + 1; ++others) {
+      if (others > kOtherTones && lines.empty())
+        return {};
+      for (ExitLine& line : linesToTonic(index, places, others, kTwoLeaps))
+        lines.push_back(std::move(line));
+    }
+    const std::uint32_t drawn =
+        rng::seedChoice(setting_.exits->seed, rng::SeedDecision::kLeadingToneExit,
+                        static_cast<std::uint32_t>(lines.size()));
+    return lines[drawn].moves;
+  }
+
+  void answerLeadingTone(int index) {
+    // A tonic that comes within a whole note answers the leading tone.
+    constexpr Tick kAnswered = 4 * kTicksPerBeat;
+    if (!waitsForTonic(index, kAnswered) || pitchAt(index) + 1 > highest_)
+      return;
+    const Tick left = endOf(line_[static_cast<std::size_t>(index)]);
+    std::vector<int> places;
+    for (int next = index + 1;
+         next < static_cast<int>(line_.size()) && joinsNext(next - 1) &&
+         line_[static_cast<std::size_t>(next)].start_tick <= left + kNearTonic;
+         ++next)
+      places.push_back(next);
+    const std::vector<Move> moves = chooseExit(index, places);
+    if (moves.empty())
+      return;
+    for (const Move& move : moves)
+      setPitch(move);
+    setting_.exits->moved.push_back(
+        {line_.front().start_tick, endOf(line_.back()), setting_.voice});
+  }
+
   // Least leaping past a fifth, then least movement, the tone after before the tone before; no
   // class of fault may rise.
   int movePair(int index) {
@@ -514,8 +737,7 @@ class LineSettler {
           setPitch(tone);
           setPitch(beside);
           const FaultCounts after = faultsAroundPair(index, neighbour);
-          if (targetFaults(after) < targetFaults(before) &&
-              std::equal(after.begin(), after.end(), before.begin(), std::less_equal<int>()) &&
+          if (targetFaults(after) < targetFaults(before) && isWithin(after, before) &&
               leavesBassChordTone(index) && leavesBassChordTone(neighbour)) {
             const std::pair<int, int> cost{excessLeap(index, neighbour),
                                            std::abs(tone.pitch - written.pitch) +
@@ -549,6 +771,8 @@ class LineSettler {
   int lowest_ = 127;
   int highest_ = 0;
   int seam_pitch_ = -1;
+  bool weighs_exits_ = false;
+  std::unordered_map<int, FaultCounts> joins_;
 };
 
 }  // namespace

@@ -457,11 +457,12 @@ TEST(CompassPlacementTest, ShippedPiecesMoveNoDeclaredToneAndKeepTheBassLeapCoun
     LineLeaps bass;
   };
   // Every shipped request is read, so these rows bind by themselves. Sixths move with the tones the
-  // bass is given: fugue 324 to 329, P&F 343 to 341, F&F 179 to 181.
+  // bass is given and with the pieces placed: fugue 329 to 337 over one piece more, F&F 181 to 161
+  // over two fewer.
   const Pin pins[] = {
-      {FormType::Fugue, 67, {31640, 2960, 329}},
-      {FormType::PreludeAndFugue, 73, {22852, 3921, 341}},
-      {FormType::FantasiaAndFugue, 34, {3962, 1425, 181}},
+      {FormType::Fugue, 68, {32064, 3031, 337}},
+      {FormType::PreludeAndFugue, 73, {22854, 3925, 341}},
+      {FormType::FantasiaAndFugue, 32, {3696, 1330, 161}},
       {FormType::ToccataAndFugue, 25, {2053, 603, 39}},
   };
   constexpr VoiceId kBass = 2;
