@@ -4,6 +4,7 @@
 
 #include "composer/bar_material.h"
 #include "composer/chord_voicing.h"
+#include "composer/countersubject_line.h"
 #include "composer/material_pair_guard.h"
 #include "composer/minor_material.h"
 #include "composer/rule_helpers.h"
@@ -696,14 +697,14 @@ void appendScoredCountersubject(const std::vector<MaterialNote>& source, VoiceId
     return chooser.best();
   };
 
+  std::vector<MaterialNote> line;
   for (std::size_t index = 0; index < anchors.size(); ++index) {
     const Anchor& anchor = anchors[index];
     const bool has_next = index + 1 < anchors.size();
     const int figure = static_cast<int>((anchor.tick / kTicksPerBeat) % 3);
     if (anchor.duration != kTicksPerBeat || !has_next || figure == 0) {
       const int pitch = refineAgainstEmitted(anchor.pitch, anchor.tick);
-      destination.push_back({anchor.tick, anchor.duration, static_cast<std::uint8_t>(pitch)});
-      registry.record(anchor.tick, voice, pitch, anchor.duration);
+      line.push_back({anchor.tick, anchor.duration, static_cast<std::uint8_t>(pitch)});
       previous_emitted = pitch;
       continue;
     }
@@ -752,10 +753,22 @@ void appendScoredCountersubject(const std::vector<MaterialNote>& source, VoiceId
       const Tick tick = anchor.tick + static_cast<Tick>(slot) * sixteenth;
       const int pitch = refineAgainstEmitted(
           std::clamp(pitches[static_cast<std::size_t>(slot)], band_lo, band_hi), tick);
-      destination.push_back({tick, sixteenth, static_cast<std::uint8_t>(pitch)});
-      registry.record(tick, voice, pitch, sixteenth);
+      line.push_back({tick, sixteenth, static_cast<std::uint8_t>(pitch)});
       previous_emitted = pitch;
     }
+  }
+
+  CountersubjectSetting setting;
+  setting.source = &source;
+  setting.voice = voice;
+  setting.registry = &registry;
+  setting.harmony = harmony;
+  setting.mode = mode;
+  setting.source_is_lowest = source_is_lowest;
+  settleCountersubjectLine(setting, line);
+  for (const MaterialNote& note : line) {
+    destination.push_back(note);
+    registry.record(note.start_tick, voice, static_cast<int>(note.pitch), note.duration);
   }
 }
 

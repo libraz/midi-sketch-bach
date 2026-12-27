@@ -456,11 +456,13 @@ TEST(CompassPlacementTest, ShippedPiecesMoveNoDeclaredToneAndKeepTheBassLeapCoun
     std::size_t placed;
     LineLeaps bass;
   };
+  // Every shipped request is read, so these rows bind by themselves. Sixths move with the tones the
+  // bass is given: fugue 324 to 329, P&F 343 to 341, F&F 179 to 181.
   const Pin pins[] = {
-      {FormType::Fugue, 67, {31654, 2960, 324}},
-      {FormType::PreludeAndFugue, 75, {22953, 3965, 343}},
-      {FormType::FantasiaAndFugue, 34, {3961, 1428, 179}},
-      {FormType::ToccataAndFugue, 25, {2049, 601, 39}},
+      {FormType::Fugue, 67, {31640, 2960, 329}},
+      {FormType::PreludeAndFugue, 73, {22852, 3921, 341}},
+      {FormType::FantasiaAndFugue, 34, {3962, 1425, 181}},
+      {FormType::ToccataAndFugue, 25, {2053, 603, 39}},
   };
   constexpr VoiceId kBass = 2;
   for (const Pin& pin : pins) {

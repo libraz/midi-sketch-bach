@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "composer/bar_material.h"
+#include "composer/harmonic_plan.h"
 #include "composer/texture_helpers.h"
 
 namespace bach::composer {
@@ -532,6 +533,61 @@ TEST(FigurationPaletteFigurationWave, BarFigureRotationVariesIntervalVocabulary)
   EXPECT_GE(std::count_if(plain.begin(), plain.end(), [](int iv) { return iv <= 2; }),
             static_cast<long>(plain.size()) - 2)
       << "plain wave bar is no longer conjunct";
+}
+
+/// @brief One bar of the bass figuration in eighths under a tone the top voice holds, home on C.
+std::vector<int> bassWaveUnder(int held_pitch, const detail::ChordSpec& chord, detail::Mode mode,
+                               int bar, int offset) {
+  HarmonicPlan plan;
+  plan.is_minor = mode == detail::Mode::Minor;
+  ChordEvent event;
+  event.root_pc = chord.root_pc;
+  event.quality = chord.minor ? composer::ChordQuality::Minor : composer::ChordQuality::Major;
+  plan.chords.push_back(event);
+  ThemeToneRegistry registry;
+  registry.record(bar * kTicksPerBar, /*voice=*/0, held_pitch, kTicksPerBar);
+  FigurationSection section;
+  int prev_anchor = 0;
+  appendFigurationWaveBar(registry, section, bar, /*voice=*/2, chord, mode, /*notes_per_beat=*/2,
+                          offset, prev_anchor, 33, 50, /*num_voices=*/3,
+                          /*cadential_close=*/false, &plan, /*head_on_chord=*/true);
+  std::vector<int> pitches;
+  for (const MaterialNote& note : section.notes)
+    pitches.push_back(static_cast<int>(note.pitch));
+  return pitches;
+}
+
+bool soundsClass(const std::vector<int>& pitches, int pitch_class) {
+  return std::any_of(pitches.begin(), pitches.end(),
+                     [&](int pitch) { return pitch % 12 == pitch_class; });
+}
+
+// The interval of the bar's one dive: from the third beat to the eighth after it.
+int diveOf(const std::vector<int>& pitches) {
+  return std::abs(pitches.at(5) - pitches.at(4));
+}
+
+TEST(FigurationPaletteFigurationWave, BassStepsAroundALetterHeldInAnotherInflection) {
+  const detail::ChordSpec tonic{0, false};
+  // F natural is the wave's own tone under a held D and gives way under a held F sharp.
+  EXPECT_TRUE(soundsClass(bassWaveUnder(62, tonic, detail::Mode::Major, 0, 3), 5));
+  EXPECT_FALSE(soundsClass(bassWaveUnder(66, tonic, detail::Mode::Major, 0, 3), 5));
+  // In minor the raised leading tone, as the theme writes it, moves the lowered seventh away.
+  const detail::ChordSpec major_two{2, false};
+  EXPECT_TRUE(soundsClass(bassWaveUnder(70, major_two, detail::Mode::Minor, 0, 0), 10));
+  EXPECT_FALSE(soundsClass(bassWaveUnder(71, major_two, detail::Mode::Minor, 0, 0), 10));
+}
+
+TEST(FigurationPaletteFigurationWave, BassDiveInMajorPrefersThePerfectIntervalToATritone) {
+  EXPECT_EQ(diveOf(bassWaveUnder(62, {0, false}, detail::Mode::Major, 4, 0)), 5);
+}
+
+TEST(FigurationPaletteFigurationWave, BassDiveKeepsATritoneOntoTheChordAndInMinor) {
+  // B is the third of the G major chord; the C that would replace it is no tone of it.
+  const std::vector<int> onto_chord = bassWaveUnder(69, {7, false}, detail::Mode::Major, 4, 0);
+  EXPECT_EQ(diveOf(onto_chord), 6);
+  EXPECT_EQ(onto_chord.at(5) % 12, 11);
+  EXPECT_EQ(diveOf(bassWaveUnder(60, {0, false}, detail::Mode::Minor, 4, 2)), 6);
 }
 
 // --- kArpeggio ----------------------------------------------------------------

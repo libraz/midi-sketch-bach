@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
+#include <tuple>
 
 #include "composer/material_pair_guard.h"
 #include "composer/texture_helpers.h"
@@ -1507,6 +1508,7 @@ void appendFigurationWaveBar(ThemeToneRegistry& registry, FigurationSection& sec
           return foldIntoScale(std::clamp(candidate, band_lo, band_hi), band_lo, band_hi);
         };
         int next;
+        bool dived = false;
         if (figure_mode == 0) {
           // Broken-third chain: a scale-third along the arc on odd subs, a
           // single step back on even subs -- net one step per pair, so the bar
@@ -1529,6 +1531,7 @@ void appendFigurationWaveBar(ThemeToneRegistry& registry, FigurationSection& sec
           // anchor snap recover the register.
           const int dive_degrees = ((bar / 3) % 2 == 0) ? 3 : 4;
           next = leapScale(from, dive_degrees, dir);
+          dived = true;
           if (next == from) {
             next = step_from(dir);
           }
@@ -1562,6 +1565,51 @@ void appendFigurationWaveBar(ThemeToneRegistry& registry, FigurationSection& sec
         // and a wave that steps off a hidden perfect onto a contrary arrival has
         // paid more than it saved.
         auto step_rank = [&](int cand) { return worstPerfectMotionRank(from, cand, motions); };
+        // Whether a tone clashes sharply, or chains a second or seventh, with another voice while
+        // it sounds.
+        auto wave_is_harsh = [&](int cand) {
+          for (VoiceId other = 0; other < num_voices; ++other) {
+            if (other == static_cast<VoiceId>(voice)) {
+              continue;
+            }
+            for (Tick slot = tick; slot < tick + step; slot += kSixteenth) {
+              const int sounding = registry.soundingPitchInVoice(other, slot);
+              if (sounding < 0) {
+                continue;
+              }
+              const int ic = std::abs(cand - sounding) % 12;
+              if (ic == 1 || ic == 6 || ic == 11) {
+                return true;
+              }
+              // Parallel-dissonance chain: a 2nd/7th arrival is acceptable as an
+              // isolated passing tone, but not when the previous sub-beat against
+              // the same voice was already dissonant (consecutive 2nds/7ths/9ths
+              // read as a broken duet rather than passing motion).
+              if (ic == 2 || ic == 10) {
+                const int prev_sounding = registry.soundingPitchInVoice(other, prev_tick);
+                if (prev_sounding >= 0) {
+                  const int prev_ic = std::abs(from - prev_sounding) % 12;
+                  if (prev_ic == 1 || prev_ic == 2 || prev_ic == 6 || prev_ic == 10 ||
+                      prev_ic == 11) {
+                    return true;
+                  }
+                }
+              }
+            }
+          }
+          return false;
+        };
+        // The bass's dive is a fourth or a fifth by turns. In major a tritone gives way to the
+        // other of the two where that one meets the voices alike and leaves no tone of the chord.
+        // In minor the bass's tritones are already at the low end of Bach's rate, so they stay.
+        if (dived && mode == detail::Mode::Major && voice + 1 == num_voices &&
+            std::abs(next - from) % interval::kOctave == interval::kTritone) {
+          const int fourth_or_fifth = ((bar / 3) % 2 == 0) ? 4 : 3;
+          const int other = leapScale(from, fourth_or_fifth, next > from ? 1 : -1);
+          if (wave_is_harsh(other) == wave_is_harsh(next) &&
+              (isChordTonePc(chord, other) || !isChordTonePc(chord, next)))
+            next = other;
+        }
         const int next_rank = step_rank(next);
         if (next_rank != kMotionRankClean) {
           ++waveVetoStats().step_parallel_adjusted;
@@ -1632,38 +1680,6 @@ void appendFigurationWaveBar(ThemeToneRegistry& registry, FigurationSection& sec
         // reversed step is both parallel-free and clash-free; milder seconds /
         // sevenths are left alone so ordinary passing motion over a sustained
         // tone survives.
-        auto wave_is_harsh = [&](int cand) {
-          for (VoiceId other = 0; other < num_voices; ++other) {
-            if (other == static_cast<VoiceId>(voice)) {
-              continue;
-            }
-            for (Tick slot = tick; slot < tick + step; slot += kSixteenth) {
-              const int sounding = registry.soundingPitchInVoice(other, slot);
-              if (sounding < 0) {
-                continue;
-              }
-              const int ic = std::abs(cand - sounding) % 12;
-              if (ic == 1 || ic == 6 || ic == 11) {
-                return true;
-              }
-              // Parallel-dissonance chain: a 2nd/7th arrival is acceptable as an
-              // isolated passing tone, but not when the previous sub-beat against
-              // the same voice was already dissonant (consecutive 2nds/7ths/9ths
-              // read as a broken duet rather than passing motion).
-              if (ic == 2 || ic == 10) {
-                const int prev_sounding = registry.soundingPitchInVoice(other, prev_tick);
-                if (prev_sounding >= 0) {
-                  const int prev_ic = std::abs(from - prev_sounding) % 12;
-                  if (prev_ic == 1 || prev_ic == 2 || prev_ic == 6 || prev_ic == 10 ||
-                      prev_ic == 11) {
-                    return true;
-                  }
-                }
-              }
-            }
-          }
-          return false;
-        };
         // A replacement may not be worse on the fault ranking than the tone it
         // replaces. The escape above has usually just settled that tone, and
         // buying relief from a passing second with a perfect-motion fault
@@ -1765,6 +1781,49 @@ void appendFigurationWaveBar(ThemeToneRegistry& registry, FigurationSection& sec
             if (chooser.best() >= 0 && chooser.bestFault() != PairFault::kStrict)
               next = chooser.best();
           }
+        }
+        // A step that inflects a letter another voice is sounding, as written or as the local key
+        // respells it, gives way to the nearest scale tone within the dive's fourth that does not,
+        // is no worse in perfect motion, and is clash-free or a tone of the chord.
+        const auto inflects_sounding_letter = [&](int cand) {
+          const KeyContext key = localKeyAt(*plan, tick);
+          for (const int own : {cand, spelledInLocalKey(plan, cand, tick)}) {
+            for (Tick slot = tick; slot < tick + step; slot += kSixteenth) {
+              for (VoiceId other = 0; other < num_voices; ++other) {
+                const int sounding = other == static_cast<VoiceId>(voice)
+                                         ? -1
+                                         : registry.soundingPitchInVoice(other, slot);
+                if (sounding >= 0 &&
+                    rule_helpers::isCrossRelationPc(static_cast<std::uint8_t>(own % 12),
+                                                    static_cast<std::uint8_t>(sounding % 12),
+                                                    key.tonic_pc, key.is_minor))
+                  return true;
+              }
+            }
+          }
+          return false;
+        };
+        if (plan != nullptr && inflects_sounding_letter(next)) {
+          const int lowest = std::max(from - interval::kPerfect4th, order_floor);
+          const int highest = std::min(from + interval::kPerfect4th, order_ceiling);
+          std::tuple<bool, int, bool> best_key{};
+          int best = -1;
+          for (int cand = lowest; cand <= highest; ++cand) {
+            if (cand == from || !detail::inScale(cand, mode, &chord) ||
+                inflects_sounding_letter(cand) || step_rank(cand) > step_rank(next) ||
+                completes_shake(cand))
+              continue;
+            const bool harsh = wave_is_harsh(cand);
+            if (harsh && !isChordTonePc(chord, cand))
+              continue;
+            const std::tuple key{harsh, std::abs(cand - from), (cand > from) != (next > from)};
+            if (best < 0 || key < best_key) {
+              best = cand;
+              best_key = key;
+            }
+          }
+          if (best >= 0)
+            next = best;
         }
         // Commit the running direction the chosen step actually moved.
         if (next > from) {

@@ -464,8 +464,9 @@ class ThemeToneRegistry {
 /// Pass 1 scores one in-band diatonic anchor per source note, preferring
 /// consonance, contrary motion, and short repeat runs. Pass 2 realizes those
 /// anchors with a complementary quarter/run/arpeggio rhythm while the source
-/// pitch is held. Fugue and sectional fugue-tail builders share this exact
-/// path so pitch scoring and rhythmic realization cannot drift.
+/// pitch is held; settleCountersubjectLine then clears the finished line of
+/// augmented seconds and doubled leading tones. Fugue and sectional fugue-tail builders share this
+/// exact path so pitch scoring and rhythmic realization cannot drift.
 ///
 /// @param avoid_battuta Add the ottava-battuta term to the pass-1 score. The
 ///        arrival is contrary motion, so the similar-motion term never sees it.

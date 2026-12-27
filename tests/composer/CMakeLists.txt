@@ -20,6 +20,7 @@ set(BACH_COMPOSER_TEST_SOURCES
   motif_ops_test.cpp
   tonal_answer_test.cpp
   chord_voicing_test.cpp
+  countersubject_line_test.cpp
   validator_test.cpp
   candidate_search_test.cpp
   suspension_declaration_test.cpp

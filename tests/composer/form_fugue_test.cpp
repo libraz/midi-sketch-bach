@@ -2170,6 +2170,200 @@ TEST(FormFugueTest, DeclaredKeyAreasContainTheirStatements) {
   }
 }
 
+// The answer declares the dominant key, so the harmony under it is spelled there
+// too: every chord tone is a degree of that key, plain or raised in minor.
+TEST(FormFugueTest, AnswerHarmonyLiesInItsDeclaredKey) {
+  for (FormType form : {FormType::Fugue, FormType::PreludeAndFugue, FormType::ToccataAndFugue,
+                        FormType::FantasiaAndFugue}) {
+    for (bool minor : {false, true}) {
+      for (std::uint16_t bars : {naturalBars(form), std::uint16_t{64}, std::uint16_t{128}}) {
+        for (std::uint32_t seed = 1; seed <= 8; ++seed) {
+          const HarnessFixture fx = buildFixture(form, seed, minor, bars);
+          const auto answer = std::find_if(
+              fx.voice_plan.spans.begin(), fx.voice_plan.spans.end(),
+              [](const Span& span) { return span.intent == VoiceIntent::AnswerCarrier; });
+          ASSERT_NE(answer, fx.voice_plan.spans.end());
+          for (Tick tick = answer->start_tick; tick < answer->end_tick; tick += kBar) {
+            const KeyContext key = localKeyAt(fx.harmony, tick);
+            ASSERT_EQ(key.tonic_pc, 7) << "the answer sounds outside the dominant key";
+            const detail::Mode mode = key.is_minor ? detail::Mode::Minor : detail::Mode::Major;
+            const detail::PcMask chord = rule_helpers::chordPcsAt(fx.harmony, tick);
+            ASSERT_NE(chord, 0);
+            for (int pitch_class = 0; pitch_class < 12; ++pitch_class) {
+              if ((chord & detail::pcBit(pitch_class)) == 0)
+                continue;
+              const int degree = (pitch_class + 12 - key.tonic_pc) % 12;
+              const bool raised = key.is_minor && (degree == 9 || degree == 11);
+              EXPECT_TRUE(raised || detail::inSpelledScale(pitch_class, key.tonic_pc, mode, 0))
+                  << "form " << static_cast<int>(form) << (minor ? " minor" : " major") << " seed "
+                  << seed << " bars " << bars << ": pitch class " << pitch_class << " in bar "
+                  << (tick - answer->start_tick) / kBar << " of the answer";
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// The minor answer reaches its own dominant as a plain major triad, while the v
+// station later in the piece keeps the home collection's chords.
+TEST(FormFugueTest, MinorAnswerReachesItsOwnDominant) {
+  const detail::PcMask own_dominant =
+      static_cast<detail::PcMask>(detail::pcBit(2) | detail::pcBit(6) | detail::pcBit(9));
+  bool saw_v_station = false;
+  for (FormType form : {FormType::Fugue, FormType::PreludeAndFugue}) {
+    for (std::uint32_t seed = 1; seed <= 8; ++seed) {
+      const HarnessFixture fx = buildFixture(form, seed, /*is_minor=*/true, 128);
+      const auto answer =
+          std::find_if(fx.voice_plan.spans.begin(), fx.voice_plan.spans.end(),
+                       [](const Span& span) { return span.intent == VoiceIntent::AnswerCarrier; });
+      ASSERT_NE(answer, fx.voice_plan.spans.end());
+      EXPECT_EQ(rule_helpers::chordPcsAt(fx.harmony, answer->start_tick + 2 * kBar), own_dominant)
+          << "form " << static_cast<int>(form) << " seed " << seed;
+      for (const MiddleEntryDecl& decl : fx.material.middle_entries) {
+        if (decl.related_key_pc != 7 || decl.notes.empty())
+          continue;
+        saw_v_station = true;
+        const Tick entry = decl.notes.front().start_tick / kBar * kBar;
+        for (Tick tick = entry; tick < entry + 4 * kBar; tick += kBar) {
+          EXPECT_NE(rule_helpers::chordPcsAt(fx.harmony, tick), own_dominant)
+              << "form " << static_cast<int>(form) << " seed " << seed;
+        }
+      }
+    }
+  }
+  EXPECT_TRUE(saw_v_station);
+}
+
+// The respelling into the answer's key leaves a sixth raised to rise by step as it is.
+TEST(FormFugueTest, CountersubjectKeepsItsRaisedSixthOverTheAnswer) {
+  int raised_sixths = 0;
+  for (std::uint32_t seed = 4; seed <= 7; ++seed) {
+    const HarnessFixture fx = buildFixture(FormType::Fugue, seed, /*is_minor=*/true, 44);
+    const std::vector<MaterialNote> line = countersubjectNotesIn(fx, 4 * kBar, 8 * kBar);
+    for (std::size_t idx = 0; idx + 1 < line.size(); ++idx) {
+      const KeyContext key = localKeyAt(fx.harmony, line[idx].start_tick);
+      if (line[idx].pitch % 12 == (key.tonic_pc + 9) % 12 &&
+          line[idx + 1].pitch == line[idx].pitch + 2)
+        ++raised_sixths;
+    }
+  }
+  EXPECT_GT(raised_sixths, 0);
+}
+
+// Where the answer sounds its lowered sixth, or left it less than a beat before, a raised sixth in
+// the countersubject steps up. Later spelling must not raise a tone that was settled lowered.
+TEST(FormFugueTest, CountersubjectStaysAsSettledBesideTheAnswersLoweredSixth) {
+  for (const auto& [form, bars] : {std::pair{FormType::Fugue, std::uint16_t{44}},
+                                   std::pair{FormType::PreludeAndFugue, std::uint16_t{72}}}) {
+    int lowered = 0;
+    for (const SubjectCharacter character :
+         {SubjectCharacter::Restless, SubjectCharacter::Severe}) {
+      for (std::uint32_t seed = 0; seed < 8; ++seed) {
+        ComposeRequest req;
+        req.form = form;
+        req.seed = seed;
+        req.is_minor = true;
+        req.character = character;
+        req.target_bars = bars;
+        HarnessFixture fx;
+        buildFormFixture(req, &fx);
+        const auto& answer =
+            fx.material.use_tonal_answer ? fx.material.tonal_answer : fx.material.answer;
+        const Tick start = answer.front().start_tick;
+        const std::vector<MaterialNote> line = countersubjectNotesIn(fx, start, start + 4 * kBar);
+        for (std::size_t idx = 0; idx + 1 < line.size(); ++idx) {
+          const MaterialNote& note = line[idx];
+          const KeyContext key = localKeyAt(fx.harmony, note.start_tick);
+          const bool meets_lowered =
+              std::any_of(answer.begin(), answer.end(), [&](const MaterialNote& theme) {
+                return theme.pitch % 12 == (key.tonic_pc + 8) % 12 &&
+                       theme.start_tick <= note.start_tick &&
+                       theme.start_tick + theme.duration + kTicksPerBeat > note.start_tick;
+              });
+          if (!meets_lowered)
+            continue;
+          lowered += note.pitch % 12 == (key.tonic_pc + 8) % 12 ? 1 : 0;
+          if (note.pitch % 12 != (key.tonic_pc + 9) % 12)
+            continue;
+          const int rise = static_cast<int>(line[idx + 1].pitch) - static_cast<int>(note.pitch);
+          EXPECT_TRUE(rise == 1 || rise == 2)
+              << static_cast<int>(form) << " character " << static_cast<int>(character) << " seed "
+              << seed << " tick " << note.start_tick;
+        }
+      }
+    }
+    EXPECT_GT(lowered, 0) << static_cast<int>(form);
+  }
+}
+
+// While the answer sounds its raised seventh, no countersubject tone is the lowered one.
+TEST(FormFugueTest, CountersubjectKeepsTheAnswersRaisedSeventh) {
+  for (const auto& [form, bars] : {std::pair{FormType::Fugue, std::uint16_t{44}},
+                                   std::pair{FormType::PreludeAndFugue, std::uint16_t{72}}}) {
+    int checked = 0;
+    for (std::uint32_t seed = 4; seed <= 7; ++seed) {
+      ComposeRequest req;
+      req.form = form;
+      req.seed = seed;
+      req.is_minor = true;
+      req.character = SubjectCharacter::Playful;
+      req.target_bars = bars;
+      HarnessFixture fx;
+      buildFormFixture(req, &fx);
+      const auto& answer =
+          fx.material.use_tonal_answer ? fx.material.tonal_answer : fx.material.answer;
+      for (const MaterialNote& theme : answer) {
+        const KeyContext key = localKeyAt(fx.harmony, theme.start_tick);
+        if (theme.pitch % 12 != (key.tonic_pc + 11) % 12)
+          continue;
+        for (const MaterialNote& note : fx.material.countersubject) {
+          if (note.start_tick >= theme.start_tick + theme.duration ||
+              note.start_tick + note.duration <= theme.start_tick)
+            continue;
+          ++checked;
+          EXPECT_NE(note.pitch % 12, (key.tonic_pc + 10) % 12)
+              << static_cast<int>(form) << " seed " << seed << " tick " << note.start_tick;
+        }
+      }
+    }
+    EXPECT_GT(checked, 0) << static_cast<int>(form);
+  }
+}
+
+// No tone of the first line sounds on the pitch class of the answer's rising leading tone.
+TEST(FormFugueTest, CountersubjectNeverDoublesTheMinorAnswersLeadingTone) {
+  for (const auto& [form, bars] : {std::pair{FormType::Fugue, std::uint16_t{44}},
+                                   std::pair{FormType::PreludeAndFugue, std::uint16_t{72}}}) {
+    int met = 0;
+    for (std::uint32_t seed = 0; seed < 8; ++seed) {
+      ComposeRequest req;
+      req.form = form;
+      req.seed = seed;
+      req.is_minor = true;
+      req.target_bars = bars;
+      HarnessFixture fx;
+      buildFormFixture(req, &fx);
+      const auto& answer =
+          fx.material.use_tonal_answer ? fx.material.tonal_answer : fx.material.answer;
+      for (std::size_t idx = 0; idx + 1 < answer.size(); ++idx) {
+        const MaterialNote& lead = answer[idx];
+        const KeyContext key = localKeyAt(fx.harmony, lead.start_tick);
+        if (lead.pitch % 12 != (key.tonic_pc + 11) % 12 || answer[idx + 1].pitch != lead.pitch + 1)
+          continue;
+        for (const MaterialNote& note :
+             countersubjectNotesIn(fx, lead.start_tick, lead.start_tick + lead.duration)) {
+          ++met;
+          EXPECT_NE(note.pitch % 12, lead.pitch % 12)
+              << static_cast<int>(form) << " seed " << seed << " tick " << note.start_tick;
+        }
+      }
+    }
+    EXPECT_GT(met, 0) << static_cast<int>(form);
+  }
+}
+
 // Every supported fugue length states a stretto, and a development with two or
 // more entry cycles prolongs the dominant over a pedal. Both devices sit in a
 // window that carries an entry, and so does the climax window the ornament pass
@@ -2832,6 +3026,157 @@ TEST(FormFugueTest, DevelopmentAvoidsParallelDissonanceChains) {
   // regression that restores them fails here.
   EXPECT_LE(max_run, 2) << "V1xV2 dissonant chain of length " << max_run
                         << " (window-aware anchor regressed?)";
+}
+
+// A countersubject drawn too low for the third entry's voice is drawn again above that voice's
+// floor, so the third entry returns it. Where the higher line would lose its room at a later entry,
+// as in these major pieces, the first one stands and those entries keep returning it.
+TEST(FormFugueTest, CountersubjectIsDrawnWhereTheThirdEntryCanReturnIt) {
+  const auto returned = [](const HarnessFixture& fx) {
+    const auto& answer =
+        fx.material.use_tonal_answer ? fx.material.tonal_answer : fx.material.answer;
+    const Tick stated = answer.front().start_tick;
+    const std::vector<int> canonical =
+        degreeIntervals(fx, countersubjectNotesIn(fx, stated, stated + 4 * kBar));
+    EXPECT_FALSE(canonical.empty());
+    std::vector<bool> entries;
+    for (const auto& span : fx.voice_plan.spans) {
+      if (span.intent == VoiceIntent::CountersubjectCarrier && span.start_tick > stated)
+        entries.push_back(degreeIntervals(fx, countersubjectNotesIn(fx, span.start_tick,
+                                                                    span.end_tick)) == canonical);
+    }
+    return entries;
+  };
+  const auto fixture = [](SubjectCharacter character, bool is_minor, std::uint32_t seed,
+                          std::uint16_t bars) {
+    ComposeRequest req;
+    req.form = FormType::PreludeAndFugue;
+    req.seed = seed;
+    req.is_minor = is_minor;
+    req.character = character;
+    req.target_bars = bars;
+    HarnessFixture fx;
+    buildFormFixture(req, &fx);
+    return fx;
+  };
+  for (std::uint32_t seed : {1u, 2u, 3u, 16u}) {
+    const std::vector<bool> entries = returned(fixture(SubjectCharacter::Playful, true, seed, 48));
+    ASSERT_FALSE(entries.empty()) << "seed " << seed;
+    EXPECT_TRUE(entries.front()) << "seed " << seed;
+  }
+  for (std::uint32_t seed = 8; seed < 12; ++seed) {
+    const std::vector<bool> entries = returned(fixture(SubjectCharacter::Noble, false, seed, 64));
+    ASSERT_EQ(entries.size(), 3u) << "seed " << seed;
+    EXPECT_TRUE(entries[1]) << "seed " << seed;
+  }
+}
+
+/// @brief The composed notes of one shipped request in the key its seed rotates to.
+std::vector<NoteEvent> composedNotesOf(FormType form, SubjectCharacter character,
+                                       std::uint16_t bars, std::uint32_t seed) {
+  ComposeRequest request;
+  request.form = form;
+  request.character = character;
+  request.target_bars = bars;
+  request.seed = seed;
+  request.tonic = test::shippedTonic(seed);
+  return test::runProductGate(request).composed.notes;
+}
+
+// A tone moved together with its neighbour also leaves a bar head to the bass: under C the bass
+// takes E, the chord's fifth; under F it could only strike a fourth.
+TEST(FormFugueTest, PairMoveLeavesTheBassACleanToneAtTheBarHead) {
+  for (const auto character : {SubjectCharacter::Noble, SubjectCharacter::Severe}) {
+    for (std::uint16_t bars : {std::uint16_t{96}, std::uint16_t{128}}) {
+      const std::vector<NoteEvent> notes =
+          composedNotesOf(FormType::PreludeAndFugue, character, bars, 16);
+      const VoiceOnsetIndex index(notes);
+      const Tick head = 44 * kBar;
+      ASSERT_GE(index.pitchAt(0, head), 0);
+      ASSERT_GE(index.pitchAt(2, head), 0);
+      EXPECT_NE((index.pitchAt(0, head) - index.pitchAt(2, head)) % 12, 5) << bars;
+    }
+  }
+}
+
+// The bass's passing sixth of A minor is raised beside a statement's raised seventh and lowered
+// beside its lowered one, whatever the chord alone would spell.
+TEST(FormFugueTest, BassPassesTheSixthInTheInflectionOfTheStatementsSeventh) {
+  struct Place {
+    SubjectCharacter character;
+    std::uint16_t bars;
+    std::uint32_t seed;
+    Tick tick;
+    VoiceId stated;
+    int seventh;
+  };
+  for (const Place& place :
+       {Place{SubjectCharacter::Noble, 88, 14, 42 * kBar + 3 * kTicksPerBeat / 2, 1, 8},
+        Place{SubjectCharacter::Restless, 124, 2, 108 * kBar + kTicksPerBeat / 2, 0, 7}}) {
+    const std::vector<NoteEvent> notes =
+        composedNotesOf(FormType::Fugue, place.character, place.bars, place.seed);
+    const VoiceOnsetIndex index(notes);
+    EXPECT_EQ(index.pitchAt(place.stated, place.tick) % 12, place.seventh);
+    EXPECT_EQ(index.pitchAt(2, place.tick) % 12, place.seventh - 2);
+  }
+}
+
+// Where another voice sounds the raised seventh of a local major key, the figuration's bass passes
+// by a tone consonant with both voices and not by the lowered seventh.
+TEST(FormFugueTest, BassPassesByNoLoweredSeventhUnderTheRaisedOneInMajor) {
+  struct Place {
+    FormType form;
+    SubjectCharacter character;
+    std::uint16_t bars;
+    std::uint32_t seed;
+    Tick tick;
+    VoiceId raised;
+  };
+  constexpr Tick kLastEighth = 7 * kTicksPerBeat / 2;
+  for (const Place& place :
+       {Place{FormType::Fugue, SubjectCharacter::Playful, 88, 4, 55 * kBar + kLastEighth, 1},
+        Place{FormType::Fugue, SubjectCharacter::Restless, 124, 4, 89 * kBar + kLastEighth, 1},
+        Place{FormType::Fugue, SubjectCharacter::Noble, 88, 15, 57 * kBar + 5 * kTicksPerBeat / 2,
+              1},
+        Place{FormType::PreludeAndFugue, SubjectCharacter::Noble, 128, 10, 72 * kBar + kLastEighth,
+              0}}) {
+    const std::vector<NoteEvent> notes =
+        composedNotesOf(place.form, place.character, place.bars, place.seed);
+    const VoiceOnsetIndex index(notes);
+    ASSERT_EQ(index.pitchAt(place.raised, place.tick) % 12, 6) << place.bars;
+    const int bass = index.pitchAt(2, place.tick);
+    ASSERT_GE(bass, 0) << place.bars;
+    for (VoiceId upper = 0; upper < 2; ++upper) {
+      const int over = index.pitchAt(upper, place.tick);
+      EXPECT_TRUE(over < 0 || rule_helpers::isBassSensitiveConsonance(
+                                  static_cast<std::uint8_t>(over), static_cast<std::uint8_t>(bass),
+                                  static_cast<std::uint8_t>(bass)))
+          << place.bars << " over " << bass;
+    }
+  }
+}
+
+// Where every scale tone near by would double the leading tone, repeat a neighbour, clash, strike a
+// fourth or reach a perfect interval worse than it does, the bass keeps the lowered seventh.
+TEST(FormFugueTest, BassKeepsTheLoweredSeventhWhereNoToneServes) {
+  struct Place {
+    FormType form;
+    SubjectCharacter character;
+    std::uint16_t bars;
+    std::uint32_t seed;
+    Tick tick;
+  };
+  constexpr Tick kEighth = kTicksPerBeat / 2;
+  for (const Place& place :
+       {Place{FormType::Fugue, SubjectCharacter::Playful, 88, 12, 47 * kBar + 5 * kEighth},
+        Place{FormType::Fugue, SubjectCharacter::Noble, 124, 2, 90 * kBar + 6 * kEighth},
+        Place{FormType::Fugue, SubjectCharacter::Noble, 88, 11, 57 * kBar + 3 * kEighth},
+        Place{FormType::PreludeAndFugue, SubjectCharacter::Playful, 128, 11,
+              72 * kBar + 7 * kEighth}}) {
+    const std::vector<NoteEvent> notes =
+        composedNotesOf(place.form, place.character, place.bars, place.seed);
+    EXPECT_EQ(VoiceOnsetIndex(notes).pitchAt(2, place.tick), 41) << place.bars << " " << place.seed;
+  }
 }
 
 // The canonical countersubject is derived against the ANSWER -- the subject a

@@ -142,6 +142,21 @@ TEST(MaterialKeyContext, BendingRaisesAToneThatContradictsTheLocalKey) {
   EXPECT_EQ(bendIntoKey(67, g_major), 67);  // already in the key
 }
 
+// E natural is foreign to G minor over the G minor chord, and belongs to it while another
+// line sounds the raised seventh.
+TEST(MaterialKeyContext, BendingFollowsTheRaisedSeventhAnotherLineSounds) {
+  const KeyContext g_minor{7, true};
+  const detail::PcMask chord =
+      static_cast<detail::PcMask>(detail::pcBit(7) | detail::pcBit(10) | detail::pcBit(2));
+  const auto under = [&](int sounding) {
+    return detail::withSoundingTone(chord, sounding, 7, detail::Mode::Minor);
+  };
+  EXPECT_EQ(bendIntoKey(76, g_minor, under(-1)), 77);  // nothing else sounds
+  EXPECT_EQ(bendIntoKey(76, g_minor, under(65)), 77);  // the lowered seventh sounds
+  EXPECT_EQ(bendIntoKey(76, g_minor, under(66)), 76);  // the raised seventh sounds
+  EXPECT_EQ(bendIntoKey(77, g_minor, under(66)), 78);  // and displaces the lowered one
+}
+
 TEST(MaterialKeyContext, LocalKeyFollowsTheModulationBoundaries) {
   HarmonicPlan plan;
   plan.tonic_pc = 0;

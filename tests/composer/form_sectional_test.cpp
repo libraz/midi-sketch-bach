@@ -790,6 +790,62 @@ TEST(FormSectionalTest, CountersubjectAccompaniesAnswerAndThirdEntry) {
   }
 }
 
+// While the answer sounds its raised seventh, no countersubject tone is the lowered one.
+TEST(FormSectionalTest, CountersubjectKeepsTheAnswersRaisedSeventh) {
+  for (FormType form : kForms) {
+    int checked = 0;
+    for (std::uint16_t bars : {std::uint16_t{32}, std::uint16_t{64}}) {
+      for (std::uint32_t seed = 4; seed <= 7; ++seed) {
+        const HarnessFixture fx =
+            buildFixture(form, seed, true, bars, nullptr, SubjectCharacter::Playful);
+        const auto& answer =
+            fx.material.use_tonal_answer ? fx.material.tonal_answer : fx.material.answer;
+        for (const MaterialNote& theme : answer) {
+          const KeyContext key = localKeyAt(fx.harmony, theme.start_tick);
+          if (theme.pitch % 12 != (key.tonic_pc + 11) % 12)
+            continue;
+          for (const MaterialNote& note : fx.material.countersubject) {
+            if (note.start_tick >= theme.start_tick + theme.duration ||
+                note.start_tick + note.duration <= theme.start_tick)
+              continue;
+            ++checked;
+            EXPECT_NE(note.pitch % 12, (key.tonic_pc + 10) % 12)
+                << formName(form) << " seed " << seed << " tick " << note.start_tick;
+          }
+        }
+      }
+    }
+    EXPECT_GT(checked, 0) << formName(form);
+  }
+}
+
+// No statement sounds in the free section, so over a minor chord of its key area the
+// accompaniment keeps the lowered sixth and seventh.
+TEST(FormSectionalTest, FreeSectionKeyAreaKeepsTheLoweredDegreesOverMinorChords) {
+  for (FormType form : kForms) {
+    int checked = 0;
+    for (std::uint32_t seed = 4; seed <= 7; ++seed) {
+      const HarnessFixture fx =
+          buildFixture(form, seed, true, 64, nullptr, SubjectCharacter::Playful);
+      const Tick fugue_start = static_cast<Tick>(freeBarsFor(64)) * kBar;
+      for (const FigurationSection& section : fx.material.figuration_sections) {
+        for (const MaterialNote& note : section.notes) {
+          const KeyContext key = localKeyAt(fx.harmony, note.start_tick);
+          const ChordEvent* chord = rule_helpers::chordAt(fx.harmony, note.start_tick);
+          if (note.start_tick >= fugue_start || key.tonic_pc == fx.harmony.tonic_pc ||
+              chord == nullptr || chord->quality != ChordQuality::Minor)
+            continue;
+          ++checked;
+          const int offset = (note.pitch + 12 - key.tonic_pc) % 12;
+          EXPECT_TRUE(offset != 9 && offset != 11)
+              << formName(form) << " seed " << seed << " tick " << note.start_tick;
+        }
+      }
+    }
+    EXPECT_GT(checked, 0) << formName(form);
+  }
+}
+
 // --- 5. Stretto present when fugue_bars >= 12 --------------------------------
 
 TEST(FormSectionalTest, StrettoPresentWhenFugueIsLongEnough) {

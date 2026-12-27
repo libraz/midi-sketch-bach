@@ -4,8 +4,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -14,6 +16,7 @@
 #include "composer/cadenced_progression.h"
 #include "composer/character_profile.h"
 #include "composer/chord_voicing.h"
+#include "composer/countersubject_line.h"
 #include "composer/delayed_resolution.h"
 #include "composer/figuration.h"
 #include "composer/figuration_palette.h"
@@ -81,6 +84,9 @@ constexpr int kSubjectBars = 4;
 // keeping it at C6 prevents the old D7-range fixture artifact from returning.
 constexpr std::array<int, 3> kBandLo = {67, 51, 33};
 constexpr std::array<int, 3> kBandHi = {84, 66, 50};
+// The lowest tone over the answer whose return at the third entry, three degrees up and two octaves
+// down, lies in the V1 band.
+constexpr int kReturningLineLo = 70;
 
 /// @brief Append a single note to a material vector.
 void addNote(std::vector<MaterialNote>& dst, Tick tick, Tick dur, int pitch) {
@@ -168,6 +174,11 @@ std::uint8_t middleEntryKeyPc(int voice, Mode mode) {
 // fifth up. Up a fourth (+3 degrees, octave-fit afterwards) returns it to the
 // subject's own level, where any entry's realization can then carry it.
 constexpr int kAnswerToSubjectDegrees = 3;
+
+// Section-relative first bar of the answer, and the bar where its progression
+// reaches its own dominant.
+constexpr int kAnswerFirstBar = 4;
+constexpr int kAnswerDominantBar = kAnswerFirstBar + 2;
 
 // Stretto canon configurations in preference order: the follower's delay in
 // bars and its interval above the leader's key (octave or fifth canon). The
@@ -607,12 +618,16 @@ std::vector<ChordSpec> buildFugueTonalPlan(int bars, Mode mode, int exposition_b
   const bool minor = (mode == Mode::Minor);
   std::vector<ChordSpec> plan(static_cast<std::size_t>(bars), ChordSpec{0, minor});
   const auto home_prog = entryProgression(0, mode);
-  const auto dominant_prog = entryProgression(7, mode);
+  // The answer is a real transposition, so it takes the home progression a fifth up. The v
+  // station's own row serves entries that stay in the home collection.
+  auto answer_prog = home_prog;
+  for (ChordSpec& chord : answer_prog)
+    chord.root_pc = static_cast<std::uint8_t>((chord.root_pc + 7) % 12);
   for (int bar = 0; bar < std::min(bars, exposition_bars); ++bar) {
-    const bool answer_bars = (bar >= 4 && bar < 8);
-    plan[static_cast<std::size_t>(bar)] = answer_bars
-                                              ? dominant_prog[static_cast<std::size_t>(bar - 4)]
-                                              : home_prog[static_cast<std::size_t>(bar % 4)];
+    const bool answer_bars = (bar >= kAnswerFirstBar && bar < kAnswerFirstBar + kSubjectBars);
+    plan[static_cast<std::size_t>(bar)] =
+        answer_bars ? answer_prog[static_cast<std::size_t>(bar - kAnswerFirstBar)]
+                    : home_prog[static_cast<std::size_t>(bar % 4)];
   }
   // Pass 1: station chords (entries and the coda), so every episode's target
   // bar is already filled when the chains are built.
@@ -1099,17 +1114,26 @@ void appendFugueSection(FugueAssembly& asm_ctx, int first_bar, int bars,
   // Inside a declared key area a seventh the local scale does not own would
   // contradict the entry spelled there (the dominant pedal's G7 against a
   // G-major subject's F-sharp), so those bars keep the triad.
+  const auto keeps_triad_in = [&](int bar, const KeyContext& key) {
+    const int seventh = detail::chordSeventhPc(plan[static_cast<std::size_t>(bar)]);
+    return !rule_helpers::isDiatonicPc(static_cast<std::uint8_t>(seventh), key.tonic_pc,
+                                       key.is_minor);
+  };
   for (int cycle = 0; cycle < static_cast<int>(development_windows.size()); ++cycle) {
     const DevelopmentWindow& window = development_windows[static_cast<std::size_t>(cycle)];
     if (!window.has_entry)
       continue;
     const KeyContext station = stationRealization(carry_voice_of(cycle), mode).key;
     for (int local = 0; local < kSubjectBars && window.entry_start + local < bars; ++local) {
-      const ChordSpec& chord = plan[static_cast<std::size_t>(window.entry_start + local)];
-      if (!rule_helpers::isDiatonicPc(static_cast<std::uint8_t>(detail::chordSeventhPc(chord)),
-                                      station.tonic_pc, station.is_minor))
+      if (keeps_triad_in(window.entry_start + local, station))
         triad_only_bars.push_back(window.entry_start + local);
     }
+  }
+  for (int bar = kAnswerFirstBar; bar < std::min(bars, kAnswerFirstBar + kSubjectBars); ++bar) {
+    // The minor answer's own dominant is chromatic already through its third.
+    if ((mode == Mode::Minor && bar == kAnswerDominantBar) ||
+        keeps_triad_in(bar, KeyContext{7, mode == Mode::Minor}))
+      triad_only_bars.push_back(bar);
   }
   markDominantSevenths(plan, triad_only_bars, mode, /*cyclic=*/false);
   emitHarmony(out, plan, mode, first_bar);
@@ -1262,6 +1286,24 @@ void appendFugueSection(FugueAssembly& asm_ctx, int first_bar, int bars,
   // counterpoint; the restatement-compatibility checks below gate it.
   std::vector<MaterialNote> canonical_cs;
 
+  // The whole-octave move that lays a line in a voice's band by its mean pitch, or none where the
+  // line then leaves the band.
+  const auto octave_in_band = [&](const std::vector<int>& line, int voice) -> std::optional<int> {
+    int sum = 0;
+    for (int pitch : line)
+      sum += pitch;
+    const int mean = sum / static_cast<int>(line.size());
+    int octave = 0;
+    while (mean + octave < kBandLo[voice])
+      octave += 12;
+    while (mean + octave > kBandHi[voice])
+      octave -= 12;
+    const auto [lowest, highest] = std::minmax_element(line.begin(), line.end());
+    if (*lowest + octave < kBandLo[voice] || *highest + octave > kBandHi[voice])
+      return std::nullopt;
+    return octave;
+  };
+
   // Carry the canonical countersubject to an entry by the entry's own
   // realization, so it keeps the intervals it had against the answer: back to
   // the subject's level (kAnswerToSubjectDegrees), the entry's degree shift
@@ -1301,9 +1343,6 @@ void appendFugueSection(FugueAssembly& asm_ctx, int first_bar, int bars,
     const KeyContext& to = station.key;
     std::vector<int> shifted;
     shifted.reserve(timed.size());
-    int lo = 127;
-    int hi = 0;
-    int sum = 0;
     for (const Timed& note : timed) {
       const int base = static_cast<int>(canonical_cs[note.source].pitch);
       const int shifted_base = (degree_offset >= 0) ? scaleUp(base, degree_offset, mode)
@@ -1315,28 +1354,26 @@ void appendFugueSection(FugueAssembly& asm_ctx, int first_bar, int bars,
           spellAgainstHarmony(out.harmony, transposeIntoKey(shifted_base, home_key, to),
                               restated_tick, soundingMaterialPitch(entry, restated_tick));
       shifted.push_back(pitch);
-      lo = std::min(lo, pitch);
-      hi = std::max(hi, pitch);
-      sum += pitch;
     }
-    const int mean = sum / static_cast<int>(shifted.size());
-    int octave = 0;
-    while (mean + octave < kBandLo[voice]) {
-      octave += 12;
-    }
-    while (mean + octave > kBandHi[voice]) {
-      octave -= 12;
-    }
-    if (lo + octave < kBandLo[voice] || hi + octave > kBandHi[voice]) {
-      return false;  // no whole-octave position fits the whole line in the band.
-    }
+    const std::optional<int> octave = octave_in_band(shifted, voice);
+    if (!octave)
+      return false;
     for (std::size_t idx = 0; idx < timed.size(); ++idx) {
       MaterialNote note;
       note.start_tick = anchor_start + timed[idx].start;
       note.duration = timed[idx].duration;
-      note.pitch = static_cast<std::uint8_t>(std::clamp(shifted[idx] + octave, 0, 127));
+      note.pitch = static_cast<std::uint8_t>(std::clamp(shifted[idx] + *octave, 0, 127));
       dst->push_back(note);
     }
+    // The entry's own inflections can open an augmented second the line did not have over the
+    // answer. Doublings stand: moving them here would cost the restatement its shape.
+    CountersubjectSetting setting;
+    setting.source = &entry;
+    setting.voice = static_cast<VoiceId>(voice);
+    setting.registry = &asm_ctx.theme_tones;
+    setting.harmony = &out.harmony;
+    setting.move_doublings = false;
+    settleCountersubjectLine(setting, *dst);
     return true;
   };
 
@@ -1459,6 +1496,14 @@ void appendFugueSection(FugueAssembly& asm_ctx, int first_bar, int bars,
     return true;
   };
 
+  // Restate the canonical line over an entry it combines with.
+  auto restate_compatibly = [&](const StationRealization& station, int voice, int entry_voice,
+                                Tick start, const std::vector<MaterialNote>& entry, Tick stretch,
+                                std::vector<MaterialNote>* dst) -> bool {
+    return build_restatement(station, voice, start, entry, stretch, dst) &&
+           restatement_compatible(*dst, voice, entry, entry_voice, start);
+  };
+
   // Emit the recurring countersubject over an entry window: restate the canonical
   // line by the entry's own realization and octave-fit it into `acc_voice`,
   // commit it when the static combination check passes, otherwise fall back to
@@ -1470,8 +1515,8 @@ void appendFugueSection(FugueAssembly& asm_ctx, int first_bar, int bars,
         const Tick win_start = barTick(win_start_bar);
         const Tick win_end = barTick(win_start_bar + kSubjectBars);
         std::vector<MaterialNote> restated;
-        if (build_restatement(station, acc_voice, win_start, entry_line, stretch, &restated) &&
-            restatement_compatible(restated, acc_voice, entry_line, entry_voice, win_start)) {
+        if (restate_compatibly(station, acc_voice, entry_voice, win_start, entry_line, stretch,
+                               &restated)) {
           for (const auto& note : restated) {
             addNote(out.material.countersubject, note.start_tick, note.duration,
                     static_cast<int>(note.pitch));
@@ -1551,113 +1596,81 @@ void appendFugueSection(FugueAssembly& asm_ctx, int first_bar, int bars,
   pushSpan(asm_ctx, 1, first_bar + 4, first_bar + 7, VoiceIntent::AnswerCarrier);
   // V0 countersubject rides above the answer. It is fixed material rather than
   // free figuration, so the answer entry now carries a recurring counterline.
-  const std::size_t cs_canonical_base = out.material.countersubject.size();
   const std::vector<MaterialNote>& answer_source =
       use_tonal_answer ? out.material.tonal_answer : out.material.answer;
   const Tick cs_start = barTick(first_bar + 4);
   const Tick cs_end = barTick(first_bar + 8);
-  // Derive the line twice and keep the better one. The battuta-avoiding
-  // derivation is the stronger counterpoint, but this same line is what every
-  // later entry restates, and a line whose restatement no longer combines costs
-  // the fugue its one recurring counter-identity -- the worse loss of the two.
-  //
-  // Avoiding a battuta means taking a WIDER leap in place of the one that
-  // arrived at the octave, so the avoiding line reaches further than the plain
-  // one; a restatement has to octave-fit the whole line into a lower voice's
-  // band, and a line that reaches further stops fitting. The trial is therefore
-  // confined to the ambit the plain line already occupies, so it can only trade
-  // pitches inside that reach, never widen it. It is then adopted only when its
-  // degree-3 restatement still combines with the third entry it will meet.
-  bool battuta_free_adopted = false;
-  std::vector<MaterialNote> plain_cs;
-  ThemeToneRegistry plain_tones = asm_ctx.theme_tones;
+  struct DerivedLine {
+    std::vector<MaterialNote> notes;
+    ThemeToneRegistry tones;
+  };
   // The answer is the only voice sounding under this line: the third voice has
   // not entered yet, and in an exposition it stays silent until it does.
-  appendScoredCountersubject(answer_source, 0, cs_start, cs_end, kBandLo[0], kBandHi[0], mode,
-                             plain_cs, plain_tones, &out.harmony, /*avoid_battuta=*/false,
-                             /*source_is_lowest=*/true);
-  // Battutas the realized line forms against the entry it accompanies, read at
-  // the line's own onsets against whatever the entry sounds under them. The
-  // narrowed trial band changes the candidate set for EVERY note, not only the
-  // ones that arrived at an octave, so the trial is adopted only when it wins
-  // on the count it exists to lower.
-  const auto battuta_count = [&](const std::vector<MaterialNote>& counter) {
-    int count = 0;
-    int prev_counter = -1;
-    int prev_source = -1;
-    for (const MaterialNote& note : counter) {
-      const int source = soundingMaterialPitch(answer_source, note.start_tick);
-      const int pitch = static_cast<int>(note.pitch);
-      if (formsBattuta(prev_counter, pitch, prev_source, source)) {
-        ++count;
-      }
-      prev_counter = pitch;
-      prev_source = source;
-    }
-    return count;
+  const auto derive = [&](int band_lo) {
+    DerivedLine derived;
+    derived.tones = asm_ctx.theme_tones;
+    appendScoredCountersubject(answer_source, 0, cs_start, cs_end, band_lo, kBandHi[0], mode,
+                               derived.notes, derived.tones, &out.harmony, /*avoid_battuta=*/false,
+                               /*source_is_lowest=*/true);
+    return derived;
   };
-  if (!short_form && !plain_cs.empty()) {
-    int plain_lo = 127;
-    int plain_hi = 0;
-    for (const MaterialNote& note : plain_cs) {
-      plain_lo = std::min(plain_lo, static_cast<int>(note.pitch));
-      plain_hi = std::max(plain_hi, static_cast<int>(note.pitch));
+  const auto rebased = [](const std::vector<MaterialNote>& notes) {
+    std::vector<MaterialNote> line = notes;
+    for (MaterialNote& note : line)
+      note.start_tick -= notes.front().start_tick;
+    return line;
+  };
+  DerivedLine line = derive(kBandLo[0]);
+  // What a second line may not have more of: leaps of a fifth or wider, tritones and repeated
+  // tones.
+  const auto line_faults = [](const std::vector<MaterialNote>& counter) {
+    std::array<int, 3> faults{};
+    for (std::size_t idx = 1; idx < counter.size(); ++idx) {
+      const int leap =
+          std::abs(static_cast<int>(counter[idx].pitch) - static_cast<int>(counter[idx - 1].pitch));
+      faults[0] += leap >= 7;
+      faults[1] += leap == 6;
+      faults[2] += leap == 0;
     }
-    // The reach the restatement can still absorb: it octave-fits the whole line
-    // into the accompaniment band, so what it cannot take is SPAN, not
-    // position. Whatever the plain line leaves unused of that span is the room
-    // the trial may spend on a wider leap away from an octave arrival.
-    const int slack = std::max(0, ((kBandHi[1] - kBandLo[1]) - (plain_hi - plain_lo)) / 2);
-    ThemeToneRegistry trial_tones = asm_ctx.theme_tones;
-    std::vector<MaterialNote> trial_cs;
-    appendScoredCountersubject(answer_source, 0, cs_start, cs_end,
-                               std::max(kBandLo[0], plain_lo - slack),
-                               std::min(kBandHi[0], plain_hi + slack), mode, trial_cs, trial_tones,
-                               &out.harmony, /*avoid_battuta=*/true, /*source_is_lowest=*/true);
-    if (!trial_cs.empty() && battuta_count(trial_cs) < battuta_count(plain_cs)) {
-      const Tick origin = trial_cs.front().start_tick;
-      canonical_cs.clear();
-      for (const MaterialNote& src : trial_cs) {
-        MaterialNote note;
-        note.start_tick = src.start_tick - origin;
-        note.duration = src.duration;
-        note.pitch = src.pitch;
-        canonical_cs.push_back(note);
-      }
-      const Tick third_start = barTick(first_bar + 8);
-      std::vector<MaterialNote> restated;
-      const std::vector<MaterialNote> third_entry = third_entry_seed_at(first_bar + 8);
-      if (build_restatement(StationRealization{home_key, 0}, 1, third_start, third_entry,
-                            /*stretch=*/1, &restated) &&
-          restatement_compatible(restated, 1, third_entry, 2, third_start)) {
-        out.material.countersubject.insert(out.material.countersubject.end(), trial_cs.begin(),
-                                           trial_cs.end());
-        asm_ctx.theme_tones = trial_tones;
-        battuta_free_adopted = true;
-      }
-      // The snapshot below rebuilds canonical_cs from whichever line landed.
-      canonical_cs.clear();
+    return faults;
+  };
+  const auto returns_at_third_entry = [&](const std::vector<MaterialNote>& counter) {
+    canonical_cs = rebased(counter);
+    std::vector<MaterialNote> restated;
+    return restate_compatibly(StationRealization{home_key, 0}, 1, 2, barTick(first_bar + 8),
+                              third_entry_seed_at(first_bar + 8), /*stretch=*/1, &restated);
+  };
+  // Whether the line has room at the top voice's station: moved there, its span fits the band of
+  // the voice that accompanies the entry. In minor the station keeps the home key's notes; in major
+  // it moves the line into its own key, so a line drawn higher can leave the band.
+  const auto fits_at_station = [&](const std::vector<MaterialNote>& counter) {
+    const StationRealization station = stationRealization(/*carry_voice=*/0, mode);
+    std::vector<int> moved;
+    for (const MaterialNote& note : counter)
+      moved.push_back(
+          transposeIntoKey(scaleUp(static_cast<int>(note.pitch),
+                                   kAnswerToSubjectDegrees + station.degree_shift, mode),
+                           home_key, station.key));
+    return octave_in_band(moved, /*voice=*/1).has_value();
+  };
+  // A line can go below what its return at the third entry reaches in V1. It is then drawn again
+  // above that floor, and kept where it returns, has no more faults and keeps its room at the
+  // station.
+  if (!line.notes.empty() && !returns_at_third_entry(line.notes)) {
+    DerivedLine higher = derive(kReturningLineLo);
+    if (!higher.notes.empty() && returns_at_third_entry(higher.notes)) {
+      const std::array<int, 3> before = line_faults(line.notes);
+      const std::array<int, 3> after = line_faults(higher.notes);
+      if (std::equal(after.begin(), after.end(), before.begin(), std::less_equal<int>()) &&
+          (fits_at_station(higher.notes) || !fits_at_station(line.notes)))
+        line = std::move(higher);
     }
   }
-  if (!battuta_free_adopted) {
-    out.material.countersubject.insert(out.material.countersubject.end(), plain_cs.begin(),
-                                       plain_cs.end());
-    asm_ctx.theme_tones = plain_tones;
-  }
+  canonical_cs = rebased(line.notes);
+  out.material.countersubject.insert(out.material.countersubject.end(), line.notes.begin(),
+                                     line.notes.end());
+  asm_ctx.theme_tones = line.tones;
   pushSpan(asm_ctx, 0, first_bar + 4, first_bar + 7, VoiceIntent::CountersubjectCarrier);
-  // Snapshot the just-derived answer counterline (re-based to tick 0) as the
-  // piece's canonical countersubject for every later restatement.
-  if (out.material.countersubject.size() > cs_canonical_base) {
-    const Tick origin = out.material.countersubject[cs_canonical_base].start_tick;
-    for (std::size_t idx = cs_canonical_base; idx < out.material.countersubject.size(); ++idx) {
-      const MaterialNote& src = out.material.countersubject[idx];
-      MaterialNote note;
-      note.start_tick = src.start_tick - origin;
-      note.duration = src.duration;
-      note.pitch = src.pitch;
-      canonical_cs.push_back(note);
-    }
-  }
   // V2 stays silent under the answer. In an exposition the voices accumulate:
   // a voice's first sound IS its statement of the subject, so the bass cannot
   // be heard filling in the register four bars before its own entry arrives.
@@ -2657,14 +2670,16 @@ struct PlacedTone {
 /// @brief Spell the free lines of every stated key area in that key.
 ///
 /// A key area is heard only when the lines AROUND the statement follow it. An
-/// entry transposed into the dominant while the figuration, the countersubject
-/// and the episode keep the home scale does not sound like a modulation: it
-/// sounds like a cross relation, the two spellings of one degree striking
-/// together. Bending the free lines into the local key removes the
-/// contradiction instead of removing the accidental.
+/// entry transposed into the dominant while the figuration and the episode keep
+/// the home scale does not sound like a modulation: it sounds like a cross
+/// relation, the two spellings of one degree striking together. Bending the free
+/// lines into the local key removes the contradiction instead of removing the
+/// accidental.
 ///
-/// Three things are held back. The statement itself is verbatim thematic
-/// material and is never touched here. A tone the bar's chord names is harmony
+/// Four things are held back. The statement itself is verbatim thematic
+/// material and is never touched here. The countersubject was written in the
+/// local key and settled against the statement, so a bend could only undo that
+/// choice (settleCountersubjectLine). A tone the bar's chord names is harmony
 /// rather than scale and stays whatever key it belongs to, so the bar-downbeat
 /// anchors keep satisfying their chord and no bend lands a semitone from a
 /// chord tone the local key does not own. And an area whose own statement does
@@ -2748,16 +2763,6 @@ std::vector<PlacedTone> spellFreeLinesInLocalKey(FugueAssembly& asm_ctx, Tick se
     return true;
   };
 
-  const auto carrier_voice = [&](Tick tick) {
-    for (const Span& span : out.voice_plan.spans) {
-      if (span.intent == VoiceIntent::CountersubjectCarrier && span.start_tick <= tick &&
-          tick < span.end_tick) {
-        return span.voice;
-      }
-    }
-    return static_cast<VoiceId>(0);
-  };
-
   // The pitch a voice sounds at a tick, latest move first: the placement
   // registry keeps the authored tone, so a tone this pass has already moved is
   // read back from its own list.
@@ -2820,6 +2825,17 @@ std::vector<PlacedTone> spellFreeLinesInLocalKey(FugueAssembly& asm_ctx, Tick se
     return 0;
   };
 
+  // Every theme statement of the fugue, one line per entry.
+  std::vector<const std::vector<MaterialNote>*> statements = {
+      &out.material.subject,
+      out.material.use_tonal_answer ? &out.material.tonal_answer : &out.material.answer};
+  for (const MiddleEntryDecl& entry : out.material.middle_entries)
+    statements.push_back(&entry.notes);
+  for (const StrettoDecl& stretto : out.material.stretto_entries)
+    statements.push_back(&stretto.follower_notes);
+  for (const SubjectVariantDecl& variant : out.material.subject_variants)
+    statements.push_back(&variant.notes);
+
   for (const KeyArea& area : areas) {
     if (!states_key(area)) {
       continue;
@@ -2832,11 +2848,15 @@ std::vector<PlacedTone> spellFreeLinesInLocalKey(FugueAssembly& asm_ctx, Tick se
         return;
       }
       const int pitch = static_cast<int>(note.pitch);
-      // The area's key as spelled under the chord at the note, so a passing
-      // tone over the local dominant takes its leading tone.
-      const detail::PcMask harmony_pcs = rule_helpers::chordPcsAt(plan, note.start_tick);
-      if (detail::inSpelledScale(pitch, area.key.tonic_pc,
-                                 area.key.is_minor ? Mode::Minor : Mode::Major, harmony_pcs)) {
+      // The area's key as spelled under the chord and the statement tone at the
+      // note, so a passing tone takes the leading tone either of them sounds.
+      const Mode area_mode = area.key.is_minor ? Mode::Minor : Mode::Major;
+      detail::PcMask harmony_pcs = rule_helpers::chordPcsAt(plan, note.start_tick);
+      for (const std::vector<MaterialNote>* line : statements)
+        harmony_pcs =
+            detail::withSoundingTone(harmony_pcs, soundingMaterialPitch(*line, note.start_tick),
+                                     area.key.tonic_pc, area_mode);
+      if (detail::inSpelledScale(pitch, area.key.tonic_pc, area_mode, harmony_pcs)) {
         return;
       }
       const int bent = bendIntoKey(pitch, area.key, harmony_pcs);
@@ -2904,18 +2924,16 @@ std::vector<PlacedTone> spellFreeLinesInLocalKey(FugueAssembly& asm_ctx, Tick se
       note.pitch = static_cast<std::uint8_t>(bent);
       respelled.push_back(PlacedTone{note.start_tick, note.duration, voice, bent});
     };
-    const auto respell_line = [&](std::vector<MaterialNote>& notes, VoiceId single_voice,
-                                  bool voice_from_span) {
+    const auto respell_line = [&](std::vector<MaterialNote>& notes, VoiceId voice) {
       for (std::size_t idx = 0; idx < notes.size(); ++idx) {
         const bool has_next = idx + 1 < notes.size();
         const Tick next_tick = has_next ? notes[idx + 1].start_tick : Tick{0};
         const int next_pitch = has_next ? static_cast<int>(notes[idx + 1].pitch) : -1;
-        const VoiceId voice = voice_from_span ? carrier_voice(notes[idx].start_tick) : single_voice;
         respell(notes[idx], voice, next_tick, next_pitch);
       }
     };
     for (FigurationSection& section : out.material.figuration_sections) {
-      respell_line(section.notes, section.voice, /*voice_from_span=*/false);
+      respell_line(section.notes, section.voice);
     }
     for (SequenceTemplate& sequence : out.material.sequence_templates) {
       std::vector<MaterialNote> notes;
@@ -2929,12 +2947,11 @@ std::vector<PlacedTone> spellFreeLinesInLocalKey(FugueAssembly& asm_ctx, Tick se
         notes.push_back(note);
         cursor += note.duration;
       }
-      respell_line(notes, sequence.voice, /*voice_from_span=*/false);
+      respell_line(notes, sequence.voice);
       for (std::size_t idx = 0; idx < notes.size(); ++idx) {
         sequence.seed_pitches[idx] = notes[idx].pitch;
       }
     }
-    respell_line(out.material.countersubject, 0, /*voice_from_span=*/true);
   }
   return respelled;
 }
@@ -5484,6 +5501,49 @@ int finishedToneAt(const std::vector<FinishedTone>& line, Tick tick) {
   return static_cast<int>(std::prev(next) - line.begin());
 }
 
+/// @brief Mark the figuration tones of `lines` that a later pass may still re-pitch.
+///
+/// @param asm_ctx Assembly `lines` was read from.
+/// @param replaced Tones already moved after their span was built.
+/// @param first_cure Index in `replaced` of the first tone moved to cure a fault.
+/// @param lines Voices whose tones are marked in place.
+void markMovableTones(const FugueAssembly& asm_ctx, const std::vector<PlacedTone>& replaced,
+                      std::size_t first_cure, FinishedLines& lines) {
+  const HarnessFixture& out = *asm_ctx.out;
+  // A figuration tone may move unless a declared suspension holds it or leads out of it, or an
+  // earlier pass moved it to cure a fault. Not every pass records the tones it moves, so one that
+  // no longer sounds as it was spelled counts too.
+  const auto spelled_at = [&](VoiceId voice, Tick tick) {
+    for (std::size_t rep = first_cure; rep > 0; --rep) {
+      const PlacedTone& placed = replaced[rep - 1];
+      if (placed.voice == voice && tick >= placed.start && tick < placed.start + placed.duration)
+        return placed.pitch;
+    }
+    return asm_ctx.theme_tones.soundingPitchInVoice(voice, tick);
+  };
+  for (VoiceId voice = 0; voice < kFugueVoices; ++voice) {
+    std::vector<FinishedTone>& line = lines[voice];
+    for (std::size_t idx = 0; idx < line.size(); ++idx) {
+      FinishedTone& tone = line[idx];
+      if (tone.figure == nullptr || tone.pitch != spelled_at(voice, tone.start))
+        continue;
+      const Tick following = idx + 1 < line.size() ? line[idx + 1].start : tone.start;
+      const bool suspended = std::any_of(
+          out.material.suspension_patterns.begin(), out.material.suspension_patterns.end(),
+          [&](const SuspensionPattern& pattern) {
+            return pattern.voice == voice && tone.start <= pattern.resolution_tick &&
+                   following >= pattern.preparation_tick;
+          });
+      const bool cured = std::any_of(replaced.begin() + static_cast<std::ptrdiff_t>(first_cure),
+                                     replaced.end(), [&](const PlacedTone& placed) {
+                                       return placed.voice == voice && placed.start < tone.end &&
+                                              tone.start < placed.start + placed.duration;
+                                     });
+      tone.movable = !suspended && !cured;
+    }
+  }
+}
+
 /// @brief Give the lowest line's declared sevenths at bar heads a preparation and a step down.
 ///
 /// A site is a bar head whose chord declares a seventh that a figuration tone of the lowest of
@@ -5549,38 +5609,7 @@ void settleBassSevenths(FugueAssembly& asm_ctx, Tick section_start,
     return std::any_of(tones.begin(), tones.begin() + static_cast<std::ptrdiff_t>(tone_count),
                        [&](std::uint8_t tone) { return tone == pitch_class(pitch); });
   };
-  // A figuration tone may move unless a declared suspension holds it or leads out of it, or an
-  // earlier pass moved it to cure a fault. Not every pass records the tones it moves, so one that
-  // no longer sounds as it was spelled counts too.
-  const auto spelled_at = [&](VoiceId voice, Tick tick) {
-    for (std::size_t rep = first_cure; rep > 0; --rep) {
-      const PlacedTone& placed = replaced[rep - 1];
-      if (placed.voice == voice && tick >= placed.start && tick < placed.start + placed.duration)
-        return placed.pitch;
-    }
-    return asm_ctx.theme_tones.soundingPitchInVoice(voice, tick);
-  };
-  for (VoiceId voice = 0; voice < kFugueVoices; ++voice) {
-    std::vector<FinishedTone>& line = lines[voice];
-    for (std::size_t idx = 0; idx < line.size(); ++idx) {
-      FinishedTone& tone = line[idx];
-      if (tone.figure == nullptr || tone.pitch != spelled_at(voice, tone.start))
-        continue;
-      const Tick following = idx + 1 < line.size() ? line[idx + 1].start : tone.start;
-      const bool suspended = std::any_of(
-          out.material.suspension_patterns.begin(), out.material.suspension_patterns.end(),
-          [&](const SuspensionPattern& pattern) {
-            return pattern.voice == voice && tone.start <= pattern.resolution_tick &&
-                   following >= pattern.preparation_tick;
-          });
-      const bool cured = std::any_of(replaced.begin() + static_cast<std::ptrdiff_t>(first_cure),
-                                     replaced.end(), [&](const PlacedTone& placed) {
-                                       return placed.voice == voice && placed.start < tone.end &&
-                                              tone.start < placed.start + placed.duration;
-                                     });
-      tone.movable = !suspended && !cured;
-    }
-  }
+  markMovableTones(asm_ctx, replaced, first_cure, lines);
 
   const Tick first_head = std::max(kBar, (section_start + kBar - 1) / kBar * kBar);
   Tick piece_end = 0;
@@ -5858,6 +5887,108 @@ void settleBassSevenths(FugueAssembly& asm_ctx, Tick section_start,
   }
 }
 
+/// @brief Move a bass figuration tone that sounds one seventh of a local major key against the
+///        other in another voice.
+///
+/// Runs once every line is settled, so only that tone changes. It goes to the scale tone on the
+/// shortest way between its neighbours, the leading tone apart, that is consonant with every voice
+/// sounding over it, no fourth among them, is no worse in perfect motion on either side, repeats
+/// neither neighbour and lies within a fifth of both. A tone no such pitch can replace stays.
+///
+/// @param asm_ctx Assembly whose figuration is re-pitched in place.
+/// @param section_start Tones before this tick are left as their builder wrote them.
+/// @param replaced Tones already moved after their span was built.
+/// @param first_cure Index in `replaced` of the first tone moved to cure a fault.
+void settleBassInflections(FugueAssembly& asm_ctx, Tick section_start,
+                           const std::vector<PlacedTone>& replaced, std::size_t first_cure) {
+  constexpr VoiceId kBass = kFugueVoices - 1;
+  const HarmonicPlan& plan = asm_ctx.out->harmony;
+  FinishedLines lines = finishedLines(asm_ctx, replaced);
+  markMovableTones(asm_ctx, replaced, first_cure, lines);
+  // The other voices' tones over a bass tone, each with the tick it is first heard there.
+  const auto heard_over = [&](const FinishedTone& tone) {
+    std::vector<HeardTone> heard;
+    for (VoiceId other = 0; other < kBass; ++other) {
+      for (const FinishedTone& above : lines[other]) {
+        if (above.start < tone.end && above.end > tone.start)
+          heard.push_back({above.pitch, std::max(above.start, tone.start)});
+      }
+    }
+    return heard;
+  };
+  const auto sounds_both_sevenths = [&](int pitch, const std::vector<HeardTone>& heard) {
+    return std::any_of(heard.begin(), heard.end(), [&](const HeardTone& above) {
+      const KeyContext key = rule_helpers::keyAt(plan, above.judged_at);
+      const int lowered = (key.tonic_pc + 10) % 12;
+      const int raised = (key.tonic_pc + 11) % 12;
+      return !key.is_minor && ((pitch % 12 == lowered && above.pitch % 12 == raised) ||
+                               (pitch % 12 == raised && above.pitch % 12 == lowered));
+    });
+  };
+  // Rank of the bass's motion against `other`, arriving at `tick`; a rest hides no tone.
+  const auto motion_rank = [&](int from, int into, VoiceId other, Tick tick) {
+    const std::vector<FinishedTone>& line = lines[other];
+    const auto next =
+        std::lower_bound(line.begin(), line.end(), tick,
+                         [](const FinishedTone& tone, Tick onset) { return tone.start < onset; });
+    const int now = finishedToneAt(line, tick);
+    if (next == line.begin() || now < 0)
+      return kMotionRankClean;
+    return perfectMotionRank(from, into, std::prev(next)->pitch,
+                             line[static_cast<std::size_t>(now)].pitch);
+  };
+
+  std::vector<FinishedTone>& bass = lines[kBass];
+  for (std::size_t idx = 1; idx + 1 < bass.size(); ++idx) {
+    FinishedTone& tone = bass[idx];
+    if (!tone.movable || tone.start < section_start)
+      continue;
+    const std::vector<HeardTone> heard = heard_over(tone);
+    if (!sounds_both_sevenths(tone.pitch, heard))
+      continue;
+    const FinishedTone& prev = bass[idx - 1];
+    const FinishedTone& next = bass[idx + 1];
+    const KeyContext key = rule_helpers::keyAt(plan, tone.start);
+    const int raised = (key.tonic_pc + 11) % 12;
+    const auto serves = [&](int cand) {
+      if (cand == prev.pitch || cand == next.pitch || !inKey(cand, key) || cand % 12 == raised)
+        return false;
+      const bool clashes = std::any_of(heard.begin(), heard.end(), [&](const HeardTone& above) {
+        const int semis = std::abs(above.pitch - cand) % 12;
+        return semis == 5 || !rule_helpers::isConsonantInterval(semis);
+      });
+      if (clashes)
+        return false;
+      for (VoiceId other = 0; other < kBass; ++other) {
+        if (motion_rank(prev.pitch, cand, other, tone.start) >
+                motion_rank(prev.pitch, tone.pitch, other, tone.start) ||
+            motion_rank(cand, next.pitch, other, next.start) >
+                motion_rank(tone.pitch, next.pitch, other, next.start))
+          return false;
+      }
+      return true;
+    };
+    const int lowest = std::max(
+        {kBandLo[kBass], prev.pitch - interval::kPerfect5th, next.pitch - interval::kPerfect5th});
+    const int highest = std::min(
+        {kBandHi[kBass], prev.pitch + interval::kPerfect5th, next.pitch + interval::kPerfect5th});
+    int best = -1;
+    std::pair<int, int> best_cost;
+    for (int cand = lowest; cand <= highest; ++cand) {
+      const std::pair cost{std::abs(cand - prev.pitch) + std::abs(next.pitch - cand),
+                           std::abs(cand - tone.pitch)};
+      if (serves(cand) && (best < 0 || cost < best_cost)) {
+        best = cand;
+        best_cost = cost;
+      }
+    }
+    if (best < 0)
+      continue;
+    tone.pitch = best;
+    tone.figure->pitch = static_cast<std::uint8_t>(best);
+  }
+}
+
 }  // namespace
 
 bool relatedKeyApproachClearsExposition(int entry_bar, int exposition_end_bar) {
@@ -5934,6 +6065,7 @@ void settleFugueSection(FugueAssembly& asm_ctx, int first_bar) {
   replaced = chainEpisodeSuspensions(asm_ctx, section_start, std::move(replaced));
   replaced = holdFigurationSteps(asm_ctx, section_start, std::move(replaced));
   settleBassSevenths(asm_ctx, section_start, replaced, first_cure);
+  settleBassInflections(asm_ctx, section_start, replaced, first_cure);
 }
 
 HarnessFixture buildFugueForm(const ResolvedRequest& req) {

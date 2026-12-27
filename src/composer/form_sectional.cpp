@@ -1224,8 +1224,9 @@ void bendAccompanimentIntoLocalKeys(HarnessFixture& out, const std::vector<Chord
     bendIntoLocalKeys(line, 0, out.harmony, plan, settled);
     settled.push_back(line);
   };
-  // The countersubject meets the statements directly, so it is restated first.
-  settle(out.material.countersubject);
+  // The countersubject was written in the local key and settled against the statements
+  // (settleCountersubjectLine), so the other lines bend around it.
+  settled.push_back(out.material.countersubject);
   for (VoiceId voice = 0; voice < kTailVoices; ++voice) {
     for (FigurationSection& section : out.material.figuration_sections) {
       if (section.voice == voice)

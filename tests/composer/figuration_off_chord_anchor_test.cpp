@@ -40,8 +40,11 @@ constexpr std::array<FormType, 2> kFiguratedForms = {{
 // Bar heads that notes carrying the bit sound at, over the two sweeps below: those the note opens,
 // those it sounds through, and of the latter those it holds as a declared suspension. A note
 // stamped for one head may sound at another, so they may exceed the choices made.
-constexpr std::size_t kOffChordHeadsStruck = 33;
-constexpr std::size_t kOffChordHeadsJoined = 27;
+// Struck heads rose from 33, the worse way, at bar 19 of seven 24-bar P&F in minor, where a triad
+// in first inversion is struck and a minor seventh was held. Over every request the heads fall from
+// 1022 to 993, and those that strike no chord from 184 to 178.
+constexpr std::size_t kOffChordHeadsStruck = 40;
+constexpr std::size_t kOffChordHeadsJoined = 22;
 constexpr std::size_t kOffChordHeadsSuspended = 1;
 
 // Figuration bar heads that still strike a sound no seventh chord holds, over the same sweeps.
@@ -411,9 +414,11 @@ TEST(FigurationOffChordAnchor, EntersNoMovedHeadByATritoneInTheBass) {
     std::size_t major;
     std::size_t minor;
   };
-  // The bass's melodic tritones at the natural length, seeds 1 to 8.
-  constexpr PinnedForm kPinned[] = {{FormType::Fugue, 39, 41},
-                                    {FormType::PreludeAndFugue, 14, 13},
+  // The bass's melodic tritones at the natural length, seeds 1 to 8. Fugue major rose from 39 by F
+  // B D in bar 14, P&F minor from 13 by D A flat B flat in bar 20. Few subjects fall here: over
+  // every request the first falls from 738 to 659 and the second from 679 to 669.
+  constexpr PinnedForm kPinned[] = {{FormType::Fugue, 42, 41},
+                                    {FormType::PreludeAndFugue, 14, 15},
                                     {FormType::ToccataAndFugue, 3, 2},
                                     {FormType::FantasiaAndFugue, 6, 10}};
   for (const PinnedForm& pinned : kPinned) {
@@ -527,7 +532,7 @@ TEST(FigurationOffChordAnchor, BarWithNoCleanHeadGoesBackToItsChord) {
        50},
       {{SubjectCharacter::Severe, false, 128, 7, 2, 186240, FormType::PreludeAndFugue},
        264,
-       143,
+       144,
        81},
       {{SubjectCharacter::Severe, false, 96, 5, 2, 138240, FormType::PreludeAndFugue},
        211,
