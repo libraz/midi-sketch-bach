@@ -252,6 +252,10 @@ struct HarnessFixture {
   std::vector<Tick> section_cadence_ticks;
   Tick climax_start_tick = 0;
   Tick climax_end_tick = 0;
+  // Bar heads, ascending, that a form wrote again for a rising leading tone: tonic chord over the
+  // tonic in a bass without ornaments, so a ninth there is major. The ornament pass opens no figure
+  // on a ninth or fourth at one.
+  std::vector<Tick> tonic_arrival_ticks;
   // Ticks where the organ registration steps up a terrace: structural energy
   // additions (a fugue voice entering, a passacaglia voice joining, a toccata
   // section change). Organ dynamics move in terraces, not crescendos, so the

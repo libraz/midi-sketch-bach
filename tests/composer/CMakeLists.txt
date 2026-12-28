@@ -26,6 +26,7 @@ set(BACH_COMPOSER_TEST_SOURCES
   candidate_search_test.cpp
   suspension_declaration_test.cpp
   delayed_resolution_test.cpp
+  leading_tone_arrival_test.cpp
   strong_beat_tally_test.cpp
   texture_helpers_test.cpp
   material_pair_guard_test.cpp

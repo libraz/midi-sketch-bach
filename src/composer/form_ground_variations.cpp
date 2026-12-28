@@ -18,6 +18,7 @@
 #include "composer/figuration_palette.h"
 #include "composer/form_builders.h"
 #include "composer/harness_fixture.h"
+#include "composer/leading_tone_arrival.h"
 #include "composer/material.h"
 #include "composer/material_pair_guard.h"
 #include "composer/minor_material.h"
@@ -3973,6 +3974,119 @@ std::optional<CadenceDesign> designClose(const HarnessFixture& out, const Resolv
   return resting;
 }
 
+/// @brief The harmony in the metre the form-director stamps only later.
+HarmonicPlan planInThreeFour(HarmonicPlan plan) {
+  plan.ts_numerator = 3;
+  plan.ts_denominator = 4;
+  return plan;
+}
+
+/// @brief The three lines of the passacaglia, pointing into `material`.
+std::vector<TextureVoice> passacagliaTexture(Material& material) {
+  std::vector<TextureVoice> texture(3);
+  texture[0].voice = 0;
+  for (PassacagliaVariation& variation : material.passacaglia_variations)
+    texture[0].parts.push_back(&variation.notes);
+  texture[1].voice = 1;
+  for (TrioVoiceLine& counter : material.trio_voices)
+    texture[1].parts.push_back(&counter.notes);
+  texture[2].voice = 2;
+  texture[2].parts.push_back(&material.passacaglia_ground);
+  return texture;
+}
+
+/// @brief The lines around [from_tick, to_tick) as they ship: an installed cadence sounds in place
+///        of the middle tones it covers.
+UpperBarLines linesAsTheySound(const Material& material, Tick from_tick, Tick to_tick) {
+  UpperBarLines lines;
+  for (const PassacagliaVariation& variation : material.passacaglia_variations)
+    appendSounding(variation.notes, from_tick, to_tick, &lines.top);
+  for (const TrioVoiceLine& counter : material.trio_voices)
+    appendSounding(counter.notes, from_tick, to_tick, &lines.middle);
+  for (const SuspensionPattern& figure : material.suspension_patterns) {
+    std::vector<MaterialNote>& middle = lines.middle;
+    middle.erase(std::remove_if(middle.begin(), middle.end(),
+                                [&](const MaterialNote& note) {
+                                  return note.start_tick >= figure.preparation_tick &&
+                                         note.start_tick < figure.resume_tick;
+                                }),
+                 middle.end());
+    for (MaterialNote& note : middle) {
+      if (note.start_tick < figure.preparation_tick)
+        note.duration = std::min(note.duration, figure.preparation_tick - note.start_tick);
+    }
+  }
+  appendSounding(carriedTones(material.suspension_patterns), from_tick, to_tick, &lines.middle);
+  std::sort(lines.middle.begin(), lines.middle.end(),
+            [](const MaterialNote& lhs, const MaterialNote& rhs) {
+              return lhs.start_tick < rhs.start_tick;
+            });
+  appendSounding(material.passacaglia_ground, from_tick, to_tick, &lines.ground);
+  return lines;
+}
+
+/// @brief Whether the middle line can hold a ninth over the bar at `bar_tick`.
+bool middleHoldsNinth(HarnessFixture& out, Tick bar_tick) {
+  DelayedResolutionSite site;
+  return admitDelayedResolution(out.voice_plan, planInThreeFour(out.harmony),
+                                passacagliaTexture(out.material), 1, bar_tick, &site) &&
+         site.pattern.type == SuspensionType::Sus9_8;
+}
+
+/**
+ * @brief Take the top's leading tone to the tonic where the ground closes from its dominant.
+ *
+ * The place is where the ground moves on, never where the compass ends: the last bar of a
+ * statement, reached from the dominant, after a leading tone. One that steps down is left, and so
+ * is a leap no wider than a tritone over a ninth the middle can hold. The cadences are installed
+ * and no tone is held over a bar head yet.
+ *
+ * @param out The fixture; the three quarters of a bar are repitched in the upper voices.
+ * @param req The resolved request (bars, mode).
+ * @param manual_ceiling The highest tone the key lets the manual sound.
+ */
+void answerLeadingTonesOverTheBar(HarnessFixture& out, const ResolvedRequest& req,
+                                  int manual_ceiling) {
+  constexpr Tick kBar = static_cast<Tick>(kTicksPerBar34);
+  constexpr Tick kStatementBefore = (kPassacagliaCycleBars - 1) * kBar;
+  for (int bar = kPassacagliaCycleBars - 1; bar + 1 < static_cast<int>(req.bars);
+       bar += kPassacagliaCycleBars) {
+    const Tick bar_tick = static_cast<Tick>(bar) * kBar;
+    const UpperBarLines lines =
+        linesAsTheySound(out.material, bar_tick - kStatementBefore, bar_tick + 2 * kBar);
+    const auto opening =
+        std::find_if(lines.top.begin(), lines.top.end(),
+                     [&](const MaterialNote& note) { return note.start_tick == bar_tick; });
+    if (opening == lines.top.begin() || opening == lines.top.end())
+      continue;
+    const MaterialNote& leading = *std::prev(opening);
+    if (leading.pitch % 12 != interval::kMajor7th ||
+        soundingMaterialPitch(lines.ground, bar_tick - 1) % 12 != interval::kPerfect5th)
+      continue;
+    const int move = static_cast<int>(opening->pitch) - static_cast<int>(leading.pitch);
+    if (move == interval::kMinor2nd || move == -interval::kMajor2nd)
+      continue;
+    if (move > -interval::kPerfect5th && middleHoldsNinth(out, bar_tick))
+      continue;
+
+    TonicArrivalLimits limits;
+    limits.mode = req.mode;
+    limits.floor = kPassV1BandLo;
+    limits.ceiling = manual_ceiling;
+    const std::optional<TonicArrival> arrival = chooseTonicArrival(lines, bar_tick, limits);
+    if (!arrival)
+      continue;
+    for (std::size_t beat = 0; beat < arrival->top.size(); ++beat) {
+      const Tick tick = bar_tick + static_cast<Tick>(beat) * kTicksPerBeat;
+      for (PassacagliaVariation& variation : out.material.passacaglia_variations)
+        repitchAt(&variation.notes, tick, arrival->top[beat]);
+      for (TrioVoiceLine& counter : out.material.trio_voices)
+        repitchAt(&counter.notes, tick, arrival->middle[beat]);
+    }
+    out.tonic_arrival_ticks.push_back(bar_tick);
+  }
+}
+
 /**
  * @brief Hold descending steps of the upper voices over their bar heads and
  *        declare each as a suspension.
@@ -3986,20 +4100,9 @@ std::optional<CadenceDesign> designClose(const HarnessFixture& out, const Resolv
  * @param req The resolved request (bars, seed).
  */
 void declareDelayedResolutions(HarnessFixture& out, const ResolvedRequest& req) {
-  // The accent rule reads the metre, which the form-director stamps only later.
-  HarmonicPlan plan = out.harmony;
-  plan.ts_numerator = 3;
-  plan.ts_denominator = 4;
-
-  std::vector<TextureVoice> texture(3);
-  texture[0].voice = 0;
-  for (PassacagliaVariation& variation : out.material.passacaglia_variations)
-    texture[0].parts.push_back(&variation.notes);
-  texture[1].voice = 1;
-  for (TrioVoiceLine& counter : out.material.trio_voices)
-    texture[1].parts.push_back(&counter.notes);
-  texture[2].voice = 2;
-  texture[2].parts.push_back(&out.material.passacaglia_ground);
+  // The accent rule reads the metre.
+  const HarmonicPlan plan = planInThreeFour(out.harmony);
+  const std::vector<TextureVoice> texture = passacagliaTexture(out.material);
   const std::size_t upper_voices = texture.size() - 1;
 
   // The closing tonic arrives on its bar head, so the last bar offers no site.
@@ -4161,6 +4264,7 @@ HarnessFixture buildPassacagliaForm(const ResolvedRequest& req) {
       installCadence(*design, &out);
   }
 
+  answerLeadingTonesOverTheBar(out, req, manual_ceiling);
   declareDelayedResolutions(out, req);
   return out;
 }

@@ -18,6 +18,7 @@ set(BACH_COMPOSER_SOURCES
   candidate_search.cpp
   suspension_declaration.cpp
   delayed_resolution.cpp
+  leading_tone_arrival.cpp
   free_counterpoint_search.cpp
   texture_helpers.cpp
   countersubject_line.cpp

@@ -3171,6 +3171,167 @@ TEST(OrnamentPassTest, LeanIsNotHeldOntoABeatOverAnAugmentedFourth) {
             0);
 }
 
+namespace {
+
+// The figures on the head of bar `at`, where `lead` goes to `written` over `bass`, with `arrivals`
+// as the heads a leading tone was made to rise to.
+std::vector<OrnamentFigure> figuresOnHead(int at, SubjectCharacter character, std::uint32_t seed,
+                                          std::uint8_t lead, std::uint8_t written,
+                                          std::uint8_t bass, const std::vector<Tick>& arrivals,
+                                          detail::Mode mode = detail::Mode::Major) {
+  ComposeResult r;
+  for (int bar = 0; bar < 16; ++bar) {
+    const Tick start = barToTick(bar);
+    for (const NoteEvent& note :
+         {makeNote(start, kTicksPerBar, bass, 1), makeNote(start, kTicksPerBeat * 2, written, 0),
+          makeNote(start + kTicksPerBeat * 2, kTicksPerBeat * 2, lead, 0)}) {
+      r.notes.push_back(note);
+      r.provenance.push_back(composeProv(note.voice));
+    }
+  }
+  r.tracks = Renderer{}.render(r.notes);
+  OrnamentParams p = baseParams();
+  p.character = character;
+  p.seed = seed;
+  p.tonic_arrival_ticks = arrivals;
+  p.mode = mode;
+  applyOrnamentPass(r, p, kNoSuspensions);
+  std::vector<OrnamentFigure> figures = ornamentFigures(r);
+  figures.erase(std::remove_if(figures.begin(), figures.end(),
+                               [&](const OrnamentFigure& figure) {
+                                 return figure.voice != 0 || figure.authored_start != barToTick(at);
+                               }),
+                figures.end());
+  return figures;
+}
+
+}  // namespace
+
+// On a head a leading tone was made to rise to, a figure that opens on a ninth or fourth over the
+// bass goes plain, by step or by leap. On a consonance it stays, and so does one on another head.
+TEST(OrnamentPassTest, NoFigureOpensOnANinthOrFourthWhereALeadingToneArrives) {
+  const std::vector<Tick> here = {barToTick(3), barToTick(7)};
+  const std::vector<Tick> elsewhere = {barToTick(3), barToTick(8)};
+  for (const SubjectCharacter character : {SubjectCharacter::Severe, SubjectCharacter::Noble}) {
+    const auto figures = [&](std::uint8_t lead, std::uint8_t bass, const std::vector<Tick>& heads) {
+      return figuresOnHead(7, character, 7, lead, /*written=*/72, bass, heads).size();
+    };
+    const char* name = subjectCharacterToString(character);
+    EXPECT_EQ(figures(71, 48, {}), 1u) << name;
+    EXPECT_EQ(figures(71, 48, elsewhere), 1u) << name;
+    EXPECT_EQ(figures(71, 48, here), 0u) << name << " B to D over C";
+    EXPECT_EQ(figures(71, 45, here), 0u) << name << " B to D over A";
+    EXPECT_EQ(figures(76, 48, here), 0u) << name << " E to D over C";
+    EXPECT_EQ(figures(71, 41, here), 1u) << name << " B to D over F";
+  }
+}
+
+// In minor a figure on that head goes under the tonic to the leading tone just heard, B natural,
+// and on any other head to B flat.
+TEST(OrnamentPassTest, AFigureWhereALeadingToneArrivesTakesThatToneBelowTheTonic) {
+  const auto below = [](const std::vector<Tick>& heads) {
+    const std::vector<OrnamentFigure> figures =
+        figuresOnHead(7, SubjectCharacter::Noble, 7, /*lead=*/71, /*written=*/72, /*bass=*/43,
+                      heads, detail::Mode::Minor);
+    if (figures.size() != 1 || !isTurn(figures.front()))
+      return -1;
+    return int{figures.front().notes[2].pitch};
+  };
+  EXPECT_EQ(below({barToTick(7)}), 71);
+  EXPECT_EQ(below({barToTick(6)}), 70);
+}
+
+// In the next bar head a trill leapt into on a ninth or fourth opens on its written tone. One come
+// to by step or on a consonance keeps its auxiliary, and so does one after any other bar.
+TEST(OrnamentPassTest, TrillLeaptIntoFromALeadingTonesArrivalOpensOnItsWrittenTone) {
+  struct Openings {
+    int written = 0;
+    int upper = 0;
+  };
+  const auto openings = [](std::uint8_t lead, std::uint8_t bass, const std::vector<Tick>& heads) {
+    Openings count;
+    for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+      for (const OrnamentFigure& figure :
+           figuresOnHead(8, SubjectCharacter::Playful, seed, lead, /*written=*/64, bass, heads)) {
+        if (figure.notes.size() <= kTurnTones)
+          continue;
+        const int opening = figure.notes.front().pitch;
+        ++(opening == figure.authored_pitch ? count.written : count.upper);
+      }
+    }
+    return count;
+  };
+  const std::vector<Tick> before = {barToTick(7)};
+  const Openings plain = openings(60, 48, {});
+  EXPECT_GT(plain.upper, 0);
+  EXPECT_EQ(plain.written, 0);
+  const Openings leapt = openings(60, 48, before);
+  EXPECT_EQ(leapt.written, plain.upper) << "C to F over C";
+  EXPECT_EQ(leapt.upper, 0) << "C to F over C";
+  EXPECT_EQ(openings(67, 48, before).written, 0) << "G to F over C";
+  EXPECT_GT(openings(67, 48, before).upper, 0) << "G to F over C";
+  EXPECT_EQ(openings(60, 45, before).written, 0) << "C to F over A";
+  EXPECT_EQ(openings(60, 48, {barToTick(6), barToTick(9)}).written, 0) << "after another bar";
+}
+
+// The passacaglia lists the heads it writes again, and what ships there and at the next heads
+// keeps to that.
+TEST(OrnamentPassTest, ShippedPassacagliasOpenNoNinthOrFourthWhereALeadingToneArrives) {
+  test::ShippedSurface slice;
+  slice.forms = {FormType::Passacaglia};
+  std::size_t heads = 0;
+  std::size_t figured = 0;
+  std::size_t opened_on_written = 0;
+  for (const test::ShippedCell& cell : test::shippedRequestCells(slice)) {
+    HarnessFixture fx;
+    ASSERT_EQ(buildFormFixture(cell.request, &fx), FormDirectorStatus::Ok) << test::cellName(cell);
+    if (fx.tonic_arrival_ticks.empty())
+      continue;
+    heads += fx.tonic_arrival_ticks.size();
+    ComposeResult plain;
+    ComposeResult decorated;
+    Tick tpb = 0;
+    ASSERT_TRUE(decorateShippedForm(cell.request.form, cell.request.character, cell.request.seed,
+                                    &plain, &decorated, &tpb, cell.request.is_minor,
+                                    cell.request.tonic, cell.request.target_bars));
+    const auto arrives = [&](Tick tick) {
+      return std::find(fx.tonic_arrival_ticks.begin(), fx.tonic_arrival_ticks.end(), tick) !=
+             fx.tonic_arrival_ticks.end();
+    };
+    for (const OrnamentFigure& figure : ornamentFigures(decorated)) {
+      const Tick onset = figure.authored_start;
+      const bool on_arrival = arrives(onset);
+      if (!on_arrival && (onset < tpb || !arrives(onset - tpb)))
+        continue;
+      ++figured;
+      int from = 0;
+      Tick latest = 0;
+      for (const NoteEvent& note : decorated.notes) {
+        if (note.voice == figure.voice && note.start_tick < onset && note.start_tick >= latest) {
+          latest = note.start_tick;
+          from = note.pitch;
+        }
+      }
+      const int opening = figure.notes.front().pitch;
+      const int above = (opening - lowestAt(decorated.notes, onset).pitch) % 12;
+      const bool stepped = std::abs(opening - from) <= interval::kMajor2nd;
+      opened_on_written += !on_arrival && opening == figure.authored_pitch ? 1 : 0;
+      if (on_arrival || !stepped) {
+        EXPECT_TRUE(above != interval::kMajor2nd && above != interval::kPerfect4th)
+            << test::cellName(cell) << " voice " << int{figure.voice} << " tick " << onset
+            << " from " << from << " to " << opening;
+      }
+    }
+  }
+  std::printf(
+      "[tonic-arrival] heads %zu, figures there and at the next %zu, opened on the written "
+      "tone at the next %zu\n",
+      heads, figured, opened_on_written);
+  EXPECT_GT(heads, 0u);
+  EXPECT_GT(figured, 0u);
+  EXPECT_GT(opened_on_written, 0u);
+}
+
 // No trill that ships opens on a dissonance its written tone leaves unresolved, and no shorter
 // figure does where the lines do not go on to resolve it. The forms whose bass moves under such an
 // opening are named by kind, so that none of them passes unread.

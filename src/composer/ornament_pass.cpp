@@ -439,6 +439,7 @@ void resolveFixtureOrnamentContext(const HarnessFixture& fixture, FormType form,
       voicesForIntent(fixture.voice_plan, {VoiceIntent::CantusFirmusCarrier});
   params->aria_end_tick = form == FormType::GoldbergVariations ? 4 * ticks_per_bar : 0;
   params->section_cadence_ticks = fixture.section_cadence_ticks;
+  params->tonic_arrival_ticks = fixture.tonic_arrival_ticks;
   // The window sits on the tick the registration peaks at, so the decoration and
   // the dynamic summit coincide.
   const bool declared = fixture.climax_end_tick > fixture.climax_start_tick;
@@ -1083,6 +1084,24 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     return false;
   };
 
+  const auto leading_tone_arrives_at = [&](Tick tick) {
+    return std::binary_search(params.tonic_arrival_ticks.begin(), params.tonic_arrival_ticks.end(),
+                              tick);
+  };
+  const auto opens_on_ninth_or_fourth = [&](const Expansion& figure) {
+    const NoteEvent& opening = figure.notes.front();
+    const int above = (static_cast<int>(opening.pitch) - lowest_at(opening.start_tick).pitch) % 12;
+    return above == interval::kMajor2nd || above == interval::kPerfect4th;
+  };
+
+  // Whether the voice leaps from the bar such an arrival opens into a ninth or fourth.
+  const auto leaps_on_from_arrival = [&](const Expansion& figure, std::size_t idx) {
+    const int step = static_cast<int>(figure.notes.front().pitch) - prev_pitch_in_voice[idx];
+    return std::any_of(params.tonic_arrival_ticks.begin(), params.tonic_arrival_ticks.end(),
+                       [&](Tick head) { return head + tpb == result.notes[idx].start_tick; }) &&
+           std::abs(step) > interval::kMajor2nd && opens_on_ninth_or_fourth(figure);
+  };
+
   // Declared-suspension guard. The final validation measures each declared suspension
   // against the lowest other voice at its three ticks; a figure that changes that tone
   // (decorating it, or dropping below it) voids the declaration, so it stays plain.
@@ -1202,7 +1221,8 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
       // Neighbour availability.
       const int upper =
           upperNeighbour(note.pitch, params.mode, params.harmonic_plan, note.start_tick);
-      const int lower = lowerNeighbour(note.pitch, params.mode, in_cadence_window,
+      const bool leading_tone_below = in_cadence_window || leading_tone_arrives_at(note.start_tick);
+      const int lower = lowerNeighbour(note.pitch, params.mode, leading_tone_below,
                                        params.harmonic_plan, note.start_tick);
 
       const bool neighbours_ok = upper >= 0 && lower >= 0;
@@ -1516,7 +1536,8 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
 
     if (exp.notes.empty())
       continue;
-    if (!opened_on_main.notes.empty() && written_tone_opens_better(exp, idx))
+    if (!opened_on_main.notes.empty() &&
+        (written_tone_opens_better(exp, idx) || leaps_on_from_arrival(exp, idx)))
       better_on_main.push_back({idx, std::move(opened_on_main)});
     committed_ornaments.push_back({note.voice, note.start_tick, note.start_tick + note.duration,
                                    static_cast<int>(note.pitch)});
@@ -1536,14 +1557,20 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
                            figures[idx].notes);
   };
 
-  // Those slides and leans go back to the written tone once every figure stands, so that no other
-  // is gained by it. The figures struck with one are then read again under the guard that let them
-  // in beside it, until a round takes none.
+  // Those slides and leans, and the figures that open on a ninth or fourth where a leading tone
+  // arrives, go back to the written tone once every figure stands, so that no other is gained by
+  // it. The figures struck with one are then read again under the guard that let them in beside it,
+  // until a round takes none.
   std::vector<std::size_t> plain_again;
   std::copy_if(slides.begin(), slides.end(), std::back_inserter(plain_again),
                [&](std::size_t idx) { return opens_on_struck_fourth(figures[idx]); });
   std::copy_if(leans.begin(), leans.end(), std::back_inserter(plain_again),
                [&](std::size_t idx) { return left_by_leap(figures[idx], result.notes[idx]); });
+  for (std::size_t idx = 0; idx < figures.size(); ++idx) {
+    if (!figures[idx].notes.empty() && leading_tone_arrives_at(result.notes[idx].start_tick) &&
+        opens_on_ninth_or_fourth(figures[idx]))
+      plain_again.push_back(idx);
+  }
   while (!plain_again.empty()) {
     for (const std::size_t idx : plain_again)
       figures[idx].notes.clear();

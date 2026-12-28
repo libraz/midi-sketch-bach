@@ -115,6 +115,10 @@ namespace bach::composer {
 //     energy arc peaks: resolveFixtureOrnamentContext opens the window on
 //     macroArcClimaxTick, the tick the registration peak uses.
 //     climax_end_tick == 0 disables the window.
+//   * tonic_arrival_ticks -- bar heads the form wrote again for a rising leading
+//     tone: no figure opens on a ninth or fourth over the bass there, and the
+//     lower auxiliary of the tonic is that leading tone. At the next bar head a
+//     trill the voice would leap into on such a tone opens on its written one.
 struct OrnamentParams {
   SubjectCharacter character = SubjectCharacter::Severe;  // density via CharacterProfile.
   InstrumentType instrument = InstrumentType::Organ;      // density scaling, compass.
@@ -133,6 +137,7 @@ struct OrnamentParams {
   Tick climax_start_tick = 0;                   // climax uplift window start.
   Tick climax_end_tick = 0;                     // window end, exclusive (0 = none).
   std::vector<Tick> section_cadence_ticks;      // interior section-cadence bar starts (0 = none).
+  std::vector<Tick> tonic_arrival_ticks;        // heads where a leading tone now rises, in order.
 };
 
 /**

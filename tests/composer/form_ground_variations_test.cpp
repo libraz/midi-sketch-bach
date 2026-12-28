@@ -25,6 +25,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -983,7 +984,30 @@ bool isChordTone(const HarmonicPlan& plan, Tick tick, int pitch) {
   return false;
 }
 
-void expectBeatOnsetsConsonant(FormType form) {
+// Whether `note` is a quarter struck on `tick` inside its bar that passes over the held `other`: by
+// step from the tone before it and by step the same way to the next.
+bool passesOverHeldTone(const std::vector<NoteEvent>& notes, const NoteEvent& note,
+                        const NoteEvent& other_tone, Tick tick) {
+  if (note.start_tick != tick || note.duration != kTicksPerBeat || tick % kTicksPerBar34 == 0 ||
+      other_tone.start_tick >= tick)
+    return false;
+  int into = 0;
+  int onward = 0;
+  for (const NoteEvent& other : notes) {
+    if (other.voice != note.voice)
+      continue;
+    if (other.start_tick + other.duration == note.start_tick)
+      into = static_cast<int>(note.pitch) - static_cast<int>(other.pitch);
+    if (note.start_tick + note.duration == other.start_tick)
+      onward = static_cast<int>(other.pitch) - static_cast<int>(note.pitch);
+  }
+  return into * onward > 0 && std::abs(into) <= interval::kMajor2nd &&
+         std::abs(onward) <= interval::kMajor2nd;
+}
+
+// Returns the dissonant pairs that were let stand because one tone passes.
+int expectBeatOnsetsConsonant(FormType form) {
+  int passing = 0;
   for (const Case& c : casesFor(form)) {
     const HarnessFixture fx = build(c.form, c.seed, c.is_minor, c.target_bars);
     const ComposeResult r = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
@@ -1019,22 +1043,83 @@ void expectBeatOnsetsConsonant(FormType form) {
               test::isSuspendedTone(holding, sounding[j], t)) {
             continue;
           }
-          EXPECT_TRUE(isConsonantIc(first - second))
-              << "form " << static_cast<int>(form) << " seed " << c.seed << " minor " << c.is_minor
-              << " bars " << c.target_bars << " tick " << t << " pitches " << first << "/"
-              << second;
+          if (isConsonantIc(first - second))
+            continue;
+          // Nor is a quarter on beat two or three that passes by step over a held tone a clash.
+          if (passesOverHeldTone(r.notes, sounding[i], sounding[j], t) ||
+              passesOverHeldTone(r.notes, sounding[j], sounding[i], t)) {
+            ++passing;
+            continue;
+          }
+          ADD_FAILURE() << "form " << static_cast<int>(form) << " seed " << c.seed << " minor "
+                        << c.is_minor << " bars " << c.target_bars << " tick " << t << " pitches "
+                        << first << "/" << second;
         }
       }
     }
   }
+  return passing;
 }
 
 TEST(GroundVariationChaconne, BeatOnsetsAreVerticallyConsonant) {
-  expectBeatOnsetsConsonant(FormType::Chaconne);
+  EXPECT_EQ(expectBeatOnsetsConsonant(FormType::Chaconne), 0);
 }
 
 TEST(GroundVariationPassacaglia, BeatOnsetsAreVerticallyConsonant) {
-  expectBeatOnsetsConsonant(FormType::Passacaglia);
+  // Of this grid: D between E and C over the held C, in a statement's last bar.
+  EXPECT_EQ(expectBeatOnsetsConsonant(FormType::Passacaglia), 11);
+}
+
+// A middle quarter that passes by step off the bar head may meet a top tone struck with it at a
+// second or a ninth. Every such place on the shipped requests is counted, so one more shows here.
+TEST(GroundVariationPassacaglia, AMiddleQuarterPassingUnderAStruckTopIsSeldomASecond) {
+  test::ShippedSurface slice;
+  slice.forms = {FormType::Passacaglia};
+  const std::vector<test::ShippedCell> cells = test::shippedRequestCells(slice);
+  ASSERT_EQ(cells.size(), 640u);
+  int passing = 0;
+  int seconds = 0;
+  std::string places;
+  for (const test::ShippedCell& cell : cells) {
+    HarnessFixture fx;
+    ASSERT_EQ(buildFormFixture(cell.request, &fx), FormDirectorStatus::Ok) << test::cellName(cell);
+    const ComposeResult composed = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+    std::map<Tick, int> top;
+    std::vector<NoteEvent> middle;
+    for (const NoteEvent& note : composed.notes) {
+      if (note.voice == 0)
+        top[note.start_tick] = note.pitch;
+      if (note.voice == 1)
+        middle.push_back(note);
+    }
+    std::sort(middle.begin(), middle.end(), [](const NoteEvent& lhs, const NoteEvent& rhs) {
+      return lhs.start_tick < rhs.start_tick;
+    });
+    for (std::size_t idx = 1; idx + 1 < middle.size(); ++idx) {
+      const NoteEvent& note = middle[idx];
+      const NoteEvent& before = middle[idx - 1];
+      const NoteEvent& after = middle[idx + 1];
+      const auto struck = top.find(note.start_tick);
+      if (note.duration != kTicksPerBeat || note.start_tick % kTicksPerBar34 == 0 ||
+          struck == top.end() || before.start_tick + before.duration != note.start_tick ||
+          note.start_tick + note.duration != after.start_tick)
+        continue;
+      const int into = static_cast<int>(note.pitch) - static_cast<int>(before.pitch);
+      const int onward = static_cast<int>(after.pitch) - static_cast<int>(note.pitch);
+      if (into * onward <= 0 || std::abs(into) > interval::kMajor2nd ||
+          std::abs(onward) > interval::kMajor2nd)
+        continue;
+      ++passing;
+      const int apart = struck->second - static_cast<int>(note.pitch);
+      if (apart > 0 && (apart % 12 == interval::kMinor2nd || apart % 12 == interval::kMajor2nd)) {
+        ++seconds;
+        places += "\n" + test::cellName(cell) + " tick " + std::to_string(note.start_tick);
+      }
+    }
+  }
+  RecordProperty("passing", passing);
+  EXPECT_GT(passing, 500);
+  EXPECT_EQ(seconds, 8) << places;
 }
 
 // The ground is immutable, so a parallel perfect at adjacent downbeats must be
@@ -1379,6 +1464,144 @@ TEST(GroundVariationPassacaglia, EveryCloseStrikesOneLeadingToneUnderAnUncrossed
   EXPECT_GT(bare, 0);
   // The count of this grid as it stands: a ratchet, not a rule of Bach's.
   EXPECT_LE(bare, 17);
+}
+
+// Where the ground closes from its dominant, the top's leading tone rises over the bar line. Two
+// kinds stay here: a ninth the middle holds over the bar, and a bar with no clean way.
+TEST(GroundVariationPassacaglia, AStatementsLastLeadingToneRisesOverTheBarLine) {
+  int risen = 0;
+  int risen_over_a_third = 0;
+  int under_a_held_ninth = 0;
+  int left = 0;
+  for (bool minor : {false, true}) {
+    const int third = minor ? interval::kMinor3rd : interval::kMajor3rd;
+    for (SubjectCharacter character : kCharacters) {
+      for (std::uint16_t bars : {24, 48, 72, 96}) {
+        for (std::uint32_t seed = 1; seed <= 16; ++seed) {
+          const HarnessFixture fx = build(FormType::Passacaglia, seed, minor, bars, character);
+          const ComposeResult composed = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+          const auto sounding = [&](VoiceId voice, Tick tick) -> const NoteEvent* {
+            for (const NoteEvent& note : composed.notes) {
+              if (note.voice == voice && note.start_tick <= tick &&
+                  tick < note.start_tick + note.duration)
+                return &note;
+            }
+            return nullptr;
+          };
+          for (Tick bar_tick = 7 * kTicksPerBar34;
+               bar_tick + kTicksPerBar34 < bars * kTicksPerBar34; bar_tick += 8 * kTicksPerBar34) {
+            const NoteEvent* leading = sounding(0, bar_tick - 1);
+            const NoteEvent* opening = sounding(0, bar_tick);
+            const NoteEvent* dominant = sounding(2, bar_tick - 1);
+            const NoteEvent* ground = sounding(2, bar_tick);
+            const NoteEvent* middle = sounding(1, bar_tick);
+            if (leading == nullptr || opening == nullptr || opening->start_tick != bar_tick ||
+                leading->pitch % 12 != interval::kMajor7th || leading->duration < kTicksPerBeat ||
+                dominant == nullptr || dominant->pitch % 12 != interval::kPerfect5th ||
+                ground == nullptr)
+              continue;
+            const int move = static_cast<int>(opening->pitch) - static_cast<int>(leading->pitch);
+            const int over_ground =
+                middle == nullptr
+                    ? -1
+                    : (static_cast<int>(middle->pitch) - static_cast<int>(ground->pitch)) % 12;
+            if (move == 1) {
+              ++risen;
+              risen_over_a_third += over_ground == third ? 1 : 0;
+              for (Tick tick = bar_tick; tick < bar_tick + kTicksPerBar34; tick += kTicksPerBeat) {
+                const NoteEvent* upper = sounding(0, tick);
+                const NoteEvent* inner = sounding(1, tick);
+                if (upper == nullptr || inner == nullptr)
+                  continue;
+                EXPECT_GT(upper->pitch, inner->pitch) << "seed " << seed << " tick " << tick;
+                EXPECT_GT(inner->pitch, ground->pitch) << "seed " << seed << " tick " << tick;
+              }
+            } else if (middle != nullptr && middle->start_tick < bar_tick &&
+                       (over_ground == 1 || over_ground == 2)) {
+              ++under_a_held_ninth;
+            } else {
+              ++left;
+            }
+          }
+        }
+      }
+    }
+  }
+  RecordProperty("risen", risen);
+  RecordProperty("risen_over_a_third", risen_over_a_third);
+  RecordProperty("under_a_held_ninth", under_a_held_ninth);
+  RecordProperty("left", left);
+  EXPECT_GT(under_a_held_ninth, 0);
+  EXPECT_GT(left, 0);
+  // Bach takes the leading tone up a step at such a place in about three of four.
+  EXPECT_GT(risen, 2 * (under_a_held_ninth + left));
+  EXPECT_GT(risen_over_a_third * 10, risen * 8);
+}
+
+// A leading tone the line takes down by a step keeps its line.
+TEST(GroundVariationPassacaglia, ALeadingToneThatStepsDownOverTheBarLineStays) {
+  ComposeRequest req;
+  req.form = FormType::Passacaglia;
+  req.character = SubjectCharacter::Severe;
+  req.tonic = Key::G;
+  req.target_bars = 128;
+  req.seed = 13;
+  HarnessFixture fx;
+  ASSERT_EQ(buildFormFixture(req, &fx), FormDirectorStatus::Ok);
+  constexpr Tick kBarTick = 31 * kTicksPerBar34;
+  int leading = -1;
+  int opening = -1;
+  for (const PassacagliaVariation& variation : fx.material.passacaglia_variations) {
+    for (const MaterialNote& note : variation.notes) {
+      if (note.start_tick + note.duration == kBarTick)
+        leading = note.pitch;
+      if (note.start_tick == kBarTick)
+        opening = note.pitch;
+    }
+  }
+  EXPECT_EQ(leading, 71);
+  EXPECT_EQ(opening, 69);
+}
+
+// A leading tone that already rises keeps the bar it opens.
+TEST(GroundVariationPassacaglia, ALeadingToneThatRisesOverTheBarLineKeepsItsBar) {
+  ComposeRequest req;
+  req.form = FormType::Passacaglia;
+  req.character = SubjectCharacter::Severe;
+  req.tonic = Key::D;
+  req.is_minor = true;
+  req.target_bars = 72;
+  req.seed = 2;
+  HarnessFixture fx;
+  ASSERT_EQ(buildFormFixture(req, &fx), FormDirectorStatus::Ok);
+  constexpr Tick kRise = 23 * kTicksPerBar34;
+  const auto top_at = [&](Tick tick) {
+    for (const PassacagliaVariation& variation : fx.material.passacaglia_variations) {
+      const int pitch = soundingMaterialPitch(variation.notes, tick);
+      if (pitch >= 0)
+        return pitch;
+    }
+    return -1;
+  };
+  EXPECT_EQ(top_at(kRise - 1), 71);
+  EXPECT_EQ(top_at(kRise), 72);
+  EXPECT_EQ(top_at(kRise + kTicksPerBeat), 75);
+  EXPECT_EQ(top_at(kRise + 2 * kTicksPerBeat), 77);
+}
+
+// A top that stood on its third falls through the fifth, not by an octave from the third above.
+TEST(GroundVariationPassacaglia, TheRiseOverTheBarLineTakesTheFewestWideLeaps) {
+  constexpr Tick kRise = 23 * kTicksPerBar34;
+  const HarnessFixture fx = build(FormType::Passacaglia, 25, false, 48, SubjectCharacter::Severe);
+  const ComposeResult composed = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+  std::array<std::vector<int>, 2> upper;
+  for (const NoteEvent& note : composed.notes) {
+    if (note.voice < upper.size() && note.start_tick >= kRise &&
+        note.start_tick < kRise + kTicksPerBar34)
+      upper[note.voice].push_back(static_cast<int>(note.pitch));
+  }
+  EXPECT_EQ(upper[0], (std::vector<int>{72, 67, 64}));
+  EXPECT_EQ(upper[1], (std::vector<int>{52, 50, 48}));
 }
 
 // A middle line that goes on in the beat after an interior resolution takes a leading tone it
