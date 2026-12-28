@@ -2409,19 +2409,11 @@ void appendFugueSection(FugueAssembly& asm_ctx, int first_bar, int bars,
       // episode that leads into the coda keeps all three so the home return
       // arrives on a full texture.
       //
-      // Which one rests rotates, because a three-voice fugue does not always
-      // reduce the same way. Measured over the reference three-voice fugues
-      // after every voice has entered, the full complement sounds about half
-      // the time and the middle voice is the usual one to go: it is silent for
-      // about a third of the piece and takes some two thirds of every
-      // two-voice moment, the outer pair carrying the sequence. The rest of
-      // that time is split between the bass and the top voice, each of which is
-      // silent for about a tenth of the piece. Those fugues therefore reduce
-      // three ways where this form reduces two, and the share theirs gives the
-      // top voice is spent on the bass here, which is what two middle-rest
-      // episodes to one bass-rest episode is doing: it leaves the bass silent
-      // for about a ninth of the piece, which is where the corpus keeps it,
-      // against a bass that had not stopped once after its entry.
+      // Which one rests rotates, two middle-rest episodes to one bass-rest
+      // episode, so the reduction does not always sound the same. The model is
+      // two lute fugues, BWV 997 and 998: over the whole piece all three voices
+      // sound for half the time, and the middle one is missing from three fifths
+      // of the two-voice time. The top voice carries the sequence in every episode.
       //
       // The lower of whichever pair sounds moves at twice the rate it would
       // carry under a three-voice texture. There it is half of a two-part

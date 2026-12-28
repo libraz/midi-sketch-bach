@@ -1341,17 +1341,10 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // consonance, which takes the column past where it stood before the
     // exposition rule at the price of six hidden approaches.
     //
-    // The development's episodes now thin to the outer pair: the middle voice
-    // rests through one and returns with the next entry, and the bass walks in
-    // eighths where it does. This is the one change on this row that lowers the
-    // succession floor deliberately, and the statement it makes is the intended
-    // one -- the form does have less counterpoint sounding at once, because it
-    // was sounding more than the music it is modelled on. Among the three-voice
-    // fugues in the reference corpus the full complement sounds about half the
-    // time and the middle voice is silent for roughly a third of the piece;
-    // this generator sounded all three for four fifths of it and never rested a
-    // voice after its entry, so a large share of the pairs the floor counted
-    // were pairs the form should not have been writing. Every fault column
+    // The succession floor bounds a development whose episodes thin to two
+    // voices: such an episode has one pair to count where an entry has three.
+    // The model is two lute fugues, BWV 997 and 998, which over the whole piece
+    // sound all three voices for about half the time. With the thinning every fault column
     // falls by more than the floor does -- hidden approaches by more than a
     // third, battuta by a third, the contrary repeat by half against a floor
     // that gives up under a third -- so each of these rates improves rather
@@ -1365,12 +1358,10 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // that walks in eighths through a thinned episode does not park, and the
     // column ends a tenth below where the middle voice had been hiding it.
     //
-    // The episodes no longer thin the same way every time. Two of them rest the
-    // middle voice and the third rests the bass, leaving the upper pair alone
-    // over an implied harmony. Measured after every voice has entered, the
-    // reference three-voice fugues keep their bass silent for about a tenth of
-    // the piece, where this form's bass had not stopped once after its entry;
-    // one bass-rest episode to every two middle-rest ones puts it at a ninth.
+    // The episodes do not all thin the same way. Two of three rest the middle
+    // voice and the third rests the bass, leaving the upper pair alone over an
+    // implied harmony. In the two lute fugues the bass is silent for between an
+    // eighth and a sixth of the whole piece, the wait for its entry included.
     // Nothing is removed for it -- the reduction
     // swaps which voice sounds rather than taking one away -- and because the
     // lower line of whichever pair sounds moves at twice the rate it would
@@ -2770,9 +2761,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // floor grows faster than the column does, so the rate falls even as the
     // count rises -- which is the shape this file warns a count read alone
     // cannot show -- and the cardinal columns stay at zero. What the two
-    // approaches pay for is a bass that stops: the reference three-voice fugues
-    // rest theirs for about a tenth of the piece, and this one rested it for
-    // none of it.
+    // approaches pay for is a bass that rests through every third episode. In
+    // two lute fugues, BWV 997 and 998, it is silent for between an eighth and a
+    // sixth of the whole piece, the wait for its entry included.
     //
     // The countersubject's neighbour-turn beat pays for itself on this axis on
     // the approach columns and charges for it on the vertical one: hidden falls
