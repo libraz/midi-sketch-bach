@@ -1157,8 +1157,8 @@ struct FormCeiling {
 //   1. The fault being REMOVED is one this generator commits close to or beyond
 //      what the reference corpus of Bach's own writing does, and the fault being
 //      ACCEPTED is one the corpus commits far more freely than this generator.
-//   2. The trade is recorded, per form, in the row comment below, with the
-//      measured counts -- a raise with no named trade is a regression.
+//   2. The trade is recorded, per form, in the row comment below: its cause and
+//      the column that pays -- a raise with no named trade is a regression.
 //
 // The counts here are raw, but the authority is the corpus envelope: a rate
 // already deep inside it has room the ear does not miss, while a rate at its
@@ -1442,66 +1442,10 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     //
     // Nothing on this row pays for it. Every fault column holds exactly and only
     // the floor moves, rising by fourteen hundred.
-    // Minor 6th/7th spelled under the plan's chord (spellScale) puts the leading
-    // tone in the countersubject and figuration: hidden 35 -> 15, but battuta
-    // 36 -> 40 and fourths over a held bass 146 -> 164.
-    // Pedal and climax stretto at the natural length, answer-interval restatement,
-    // minor v under the v station: hidden 15 -> 19, battuta 40 -> 61, anti 2 -> 6,
-    // fourths 164 -> 352 (the 6/4 over the pedal), floor 56200 -> 52539.
-    // Cadential trill on the real landing tone: its upper auxiliary is a fourth over the
-    // held dominant on the beat grid, fourths 352 -> 502, anti 6 -> 4. The climax window
-    // moved onto the registration peak: battuta 61 -> 62 (one cell).
-    // Fourths over a held pedal exempt, resolution read on the fourth's own voice: 502 -> 273
-    // (229 pedal-exempt, 48 of them an ornament's upper tone).
-    // Pedal line plays fewer notes and the exposition approach no longer overwrites the
-    // exposition: successions 55637 -> 56051, battuta 59 -> 58, anti 4 -> 8, fourths 175 -> 172.
-    // Placed in the seed's rotated key instead of C, a change of measurement: hidden 18 -> 26.
-    // Entries on the corpus 8-10 bar schedule at every length, a closing entry, the inverted
-    // entry tied to the alto's station: hidden 26 -> 21, battuta 58 -> 42, anti 8 -> 6,
-    // successions 56051 -> 51624, fourths 172 -> 184.
-    // The wave's oscillation escape takes no tone with a worse perfect-motion fault than staying:
-    // battuta 42 -> 41, anti 6 -> 2, successions 51624 -> 51630.
-    // A cadential six-four trill holds the fourth, then steps off it: successions 51630 -> 51390.
-    // Figuration lines and seams relieved by the shared perfect-motion rank, never arriving
-    // contrary on their perfect class, never leaving a fourth over a held bass: hidden 21 -> 20,
-    // battuta 41 -> 26, anti 2 -> 0, worst-cell battuta 3 -> 2, anti 1 -> 0, fourths 184 -> 178,
-    // successions 51390 -> 51369.
-    // A declared cadential six-four is judged by its composed resolution: held 152 -> 88
-    // (64 exempt).
-    // Ornament groups read as their authored tone: fourths 114 -> 111.
-    // An ornament that brings a perfect-motion fault or a cross relation yields to its written
-    // tone: successions 51369 -> 51365.
-    // Hosting episodes chain two prepared suspensions through a stride of their sequence:
-    // successions 51365 -> 51179.
-    // Figuration takes delayed resolutions, one tone held over a strong beat:
-    // hidden 20 -> 19, fourths 111 -> 110, successions 51179 -> 51273.
-    // A line's last tone before a rest of two bars or less answers for its next onset too:
-    // hidden 19 -> 17, successions 51273 -> 51266.
-    // A turn keeps its auxiliaries off a tritone with the bass:
-    // successions 51266 -> 51142.
-    // A seventh in the bass is prepared, steps down or gives way to another tone:
-    // fourths held 86 -> 82.
-    // A middle entry no octave fits takes the nearer one, and a line that stops moves off a
-    // fourth over the bass where it can:
-    // hidden 17 -> 16, fourths held 82 -> 68, successions 51142 -> 51157.
-    // An ornament is not left on a dissonance a new bass brings:
-    // successions 51157 -> 51160.
-    // A trill reached by a seventh or a chromatic step opens on its written tone:
-    // successions 51160 -> 51148.
-    // A figuration's bar head that would strike no chord takes a clean scale tone:
-    // short steps 14 -> 12, successions 51148 -> 51112. One count rises, fourths held 68 -> 70:
-    // noble and severe A flat major, 44 bars, seed 8, bar 25, where the moved bass steps down
-    // under a held tone and is then suspended.
-    // A slide opens no fourth over a bass struck with it:
-    // successions 51112 -> 51100.
-    // A bar outside the compass is placed by the lines beside it, not by the bar alone:
-    // hidden 16 -> 13.
-    // The answer states its harmony in its own key, and the countersubject is settled against the
-    // statement it goes with:
-    // fourths held 70 -> 71, successions 51100 -> 51173.
-    // In minor the countersubject brings its leading tones to their tonic, and the figuration
-    // beside it follows:
-    // fourths held 71 -> 67, successions 51173 -> 51149.
+    // What this row pays, by cause. A minor bar is spelled under the plan's chord: battute and
+    // fourths. The answer states its harmony in its own key: fourths over a held bass. The
+    // succession count pays for entries 8 to 10 bars apart, for suspensions chained through a
+    // hosting episode, and for ornaments refused over a perfect-motion fault or a cross relation.
     // The rows over every length bind; this grid holds few subjects.
     {FormType::Fugue, 0, 0, 13, 26, 0, 0, 2, 2, 0, 51149, {67, 12, 5, 5}},
     // The fugue half is assembled by the same section builder as the bare fugue,
@@ -1594,39 +1538,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // twenty bars against the fugue's forty-four, so its episodes carry a
     // larger share of the piece and the figure's wider reach is felt across
     // more of it.
-    // Leading-tone spelling over the minor dominant: hidden 12 -> 8, fourths
-    // 66 -> 59; battuta 35 -> 45 (worst cell 2 -> 3), floor 31903 -> 31834.
-    // A 20-bar fugue half now states a middle entry and its stretto: hidden
-    // 8 -> 11, floor 31834 -> 28670; battuta 45 -> 25, anti 3 -> 0, fourths 59 -> 54.
-    // Cadential trill on the real landing tone: its upper auxiliary is a fourth over the
-    // held dominant on the beat grid, fourths 54 -> 219.
-    // Shared fugue builder changes: successions 31500 -> 32088, battuta 25 -> 22, anti 0 -> 3
-    // (worst cell 0 -> 1), fourths 110 -> 96. Placed in the seed's rotated key instead of C,
-    // a change of measurement: hidden 11 -> 17 (worst cell 1 -> 3).
-    // The wave's oscillation escape takes no tone with a worse perfect-motion fault than staying:
-    // anti 3 -> 0 (worst cell 1 -> 0); lines re-drawn after a refused escape hold faults the old
-    // walk left: hidden 17 -> 21, battuta 22 -> 27, successions 32088 -> 32112.
-    // A cadential six-four trill holds the fourth, then steps off it: successions 32112 -> 31968.
-    // Figuration lines and seams relieved by the shared perfect-motion rank, never arriving
-    // contrary on their perfect class, never leaving a fourth over a held bass: hidden 21 -> 18,
-    // battuta 27 -> 12.
-    // A declared cadential six-four is judged by its composed resolution: held 88 -> 24
-    // (64 exempt).
-    // The final tonic sits on the lower C, so the compass shift no longer drops two body bass
-    // bars an octave and a composed battuta sounds: hidden 18 -> 16, battuta 12 -> 13.
-    // Ornament groups read as their authored tone: fourths 32 -> 37.
-    // An ornament that brings a perfect-motion fault or a cross relation yields to its written
-    // tone: successions 31968 -> 31942.
-    // Figuration takes delayed resolutions, one tone held over a strong beat:
-    // successions 31942 -> 32032.
-    // A bar outside the compass is placed by the lines beside it, not by the bar alone:
-    // hidden 16 -> 11, at most 1 in a cell where it was 3.
-    // The answer states its harmony in its own key, and the countersubject is settled against the
-    // statement it goes with:
-    // fourths held 29 -> 31, short steps 4 -> 8, by leap 4 -> 9, successions 32032 -> 32141.
-    // In minor the countersubject brings its leading tones to their tonic, and the figuration
-    // beside it follows:
-    // fourths held 31 -> 27.
+    // What this row pays, by cause. A minor bar is spelled under the plan's chord: battute. The
+    // final tonic is the lower C of the band: a battuta. The answer states its harmony in its own
+    // key: fourths over a held bass.
     // The rows over every length bind; this grid holds few subjects.
     {FormType::PreludeAndFugue, 0, 0, 11, 13, 0, 0, 1, 2, 0, 32141, {27, 8, 9, 0}},
     // Its hidden column is the one with room, and with a denominator in the row
@@ -1717,20 +1631,10 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // The floor falls by a few dozen successions because the eighth that used to
     // be written wherever it fit is now refused wherever it costs more than the
     // quarter, so there are marginally fewer onsets to examine.
-    // Leading tone kept over V in both directions: battuta 31 -> 27, fourths
-    // 9 -> 5; hidden 119 -> 126 (worst cell 4 -> 5), anti 2 -> 4, floor -31.
-    // V0 kept inside the manual compass: hidden 126 -> 116, battuta 27 -> 18,
-    // paid with fourths 5 -> 7 where a neighbour figure turns down from the top.
-    // Leading tone in the pre-landing thread and suspension preparation: lowered
-    // 7ths over V 8 -> 0, augmented seconds 5 -> 0; battuta 18 -> 20.
-    // Chains of prepared suspensions in the sparse manual: hidden 116 -> 114,
-    // successions 35177 -> 35768.
-    // Block order, shape phase and bass route drawn per piece; the grid seeds
-    // reach other plans: battuta 20 -> 26, anti 4 -> 1, hidden 114 -> 115,
-    // successions 35768 -> 36078.
-    // A voice goes on after a delayed resolution instead of resting out its figure:
-    // successions 36078 -> 36638.
-    // The last tone of a manual's beat is chosen with the next one: hidden 115 -> 103.
+    // What this row pays, by cause. The figures walk the scale spelled under the bar's chord, so a
+    // minor dominant keeps its leading tone both ways: hidden approaches and contrary repeats. V0
+    // stays inside the manual compass, a neighbour figure turning down where it would pass it: a
+    // fourth.
     {FormType::TrioSonata, 0, 0, 103, 26, 1, 0, 4, 2, 1, 36638, {2, 4, 3, 0}},
     // The tone before an arrival is re-aimed over a bass pinned to a single
     // octave, and where the consonant window for that re-aim comes back empty it
@@ -1798,32 +1702,10 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // overwrites the stretch it covers, so installing one lowers the onset
     // count -- ninety-four configurations carry a suspension where ninety-three
     // did, and the sampled pairs fall with the onsets. No voice fell silent.
-    // Walkers keep the leading tone over V: battuta 21 -> 19; hidden 28 -> 33,
-    // fourths over a held bass 26 -> 28.
-    // V0 lift compressed under the manual compass: battuta 19 -> 17 (worst 3 -> 2),
-    // paid with fourths 28 -> 29 and a floor 9 lower.
-    // Cadential trill on the real landing tone: its upper auxiliary is a fourth over the
-    // held dominant on the beat grid, fourths 29 -> 31.
-    // Relief keeps V1 out of the bass band (V1 tones under C3 124 -> 6) and its
-    // passing eighths under a seventh (34 -> 8); the suspension's preparation is
-    // spelled under V and searched two bars further back: hidden 33 -> 38 (worst
-    // cell 2 -> 3), fourths 31 -> 28.
-    // Walking-bass bar-head repair: hidden 38 -> 39, battuta 17 -> 19, fourths 18 -> 16.
-    // A bar-head bass repair keeping a parallel class only takes a parallel-free tone:
-    // hidden 39 -> 41, battuta 19 -> 15, fourths 16 -> 14.
-    // Severe quarter line walks by step and the cadential suspension avoids parallel or
-    // contrary perfect arrivals: hidden 41 -> 37, battuta 15 -> 12, fourths 14 -> 12,
-    // successions 17845 -> 17807.
-    // The last quarter of a plain bar takes a step tone in and out: hidden 37 -> 34,
-    // successions 17807 -> 17844.
-    // Ornament groups read as their authored tone: fourths 12 -> 10.
-    // A voice goes on after a delayed resolution instead of resting out its figure: hidden
-    // 34 -> 33, successions 17844 -> 17928.
-    // Drawn phrase ends are approached through a suspension, and the closing bars are re-aimed
-    // where the last end has none: hidden 33 -> 23, battuta 12 -> 8, fourths 10 -> 8,
-    // successions 17928 -> 18183.
-    // A turn keeps its auxiliaries off a tritone with the bass:
-    // successions 18183 -> 17946.
+    // What this row pays, by cause. The walkers read the scale spelled under the bar's chord, so a
+    // dominant keeps its leading tone: hidden approaches and fourths over a held bass. V1 stays
+    // above the bass band: hidden approaches. A turn whose auxiliary would stand a tritone from the
+    // bass is refused: successions.
     {FormType::ChoralePrelude, 0, 0, 23, 8, 0, 0, 3, 2, 0, 17946, {6, 0, 2, 0}},
     // Most of this form's parallel octaves are deliberate: the opening octave
     // cascade states its gesture high, an octave lower, then doubled in V0 and
@@ -1955,40 +1837,12 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // The fugue tail's countersubject now knows its source is the only bass, so
     // it stops parking a fourth over it: the fourths fall by a third, at the cost
     // of two hidden approaches and eight successions. Every worst cell holds.
-    // Bends and the countersubject spelled under the local dominant: fourths
-    // 148 -> 140; hidden 16 -> 18, battuta 12 -> 14, anti 6 -> 12.
-    // V0 band topped at the manual compass: hidden 18 -> 12, battuta 14 -> 3,
-    // anti 12 -> 0, paid with fourths 140 -> 146.
-    // Cadential trill on the real landing tone: hidden 12 -> 11.
-    // V1 punctuation judged a sixteenth back, not a bar: its true parallels against
-    // V0 leave (12 in the sectional test sweep), fourths 146 -> 153.
-    // Same counter: fourths 153 -> 13 (140 pedal-exempt, 14 an ornament's upper tone).
-    // Every archetype draws on the shared free-bar devices: solo bars carry no pairs,
-    // successions 29316 -> 25758.
-    // The wave's oscillation escape takes no tone with a worse perfect-motion fault than staying:
-    // battuta 3 -> 1, successions 25758 -> 25752.
-    // Ornament groups read as their authored tone: fourths 14 -> 12.
-    // The free-section punctuation ranks each band tone by the line into it and by the
-    // departure it leaves the next strike: successions 25752 -> 25770.
-    // The ornament ceiling is the instrument's top read in the composed frame of the placed key:
-    // successions 25770 -> 25773.
-    // The free section's top voice stays under the ceiling its arc cycle has opened:
-    // successions 25773 -> 25740.
-    // Free-section bar heads take no cross relation with a sounding voice: successions
-    // 25740 -> 25719.
-    // An ornament that brings a perfect-motion fault or a cross relation yields to its written
-    // tone: successions 25719 -> 25695.
-    // A turn keeps its auxiliaries off a tritone with the bass:
-    // successions 25695 -> 25683.
-    // A slide opens no fourth over a bass struck with it:
-    // successions 25683 -> 25647.
-    // The answer states its harmony in its own key, and the countersubject is settled against the
-    // statement it goes with:
-    // hidden 11 -> 9, fourths by short step 3 -> 5, other short 0 -> 2,
-    // successions 25647 -> 25689.
-    // In minor the countersubject brings its leading tones to their tonic, and the figuration
-    // beside it follows:
-    // fourths held 9 -> 10.
+    // What this row pays, by cause. V1's strikes in the free section are judged against the tones
+    // sounding just before them: fourths. The answer states its harmony in its own key: fourths
+    // over a held bass. In minor the countersubject brings its leading tones to their tonic: held
+    // fourths. The succession count pays for solo bars, which hold no pair, for a top voice kept
+    // under the ceiling its arc cycle has opened, and for ornaments refused over a perfect-motion
+    // fault or a cross relation.
     // The rows over every length bind; this grid holds few subjects.
     {FormType::ToccataAndFugue, 84, 84, 9, 1, 0, 7, 1, 1, 0, 25464, {10, 5, 0, 2}},
     // The counter figuration is one continuous voice across the ground cycles
@@ -2117,25 +1971,9 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // stay empty. The floor falls by twelve because the displaced anchors
     // occasionally land on a pitch the line already sounds, and a repeat is one
     // onset where there were two.
-    // Variation and counter-line keep the leading tone over V: battuta 8 -> 9,
-    // anti 4 -> 5, fourths 150 -> 154, floor 27374 -> 27294.
-    // Variations kept inside the manual compass: hidden 24 -> 20, battuta 9 -> 0,
-    // paid with fourths 154 -> 155.
-    // Cadential trill moved off the downbeat onto the landing tone: it no longer masks
-    // the composed anti-fifth into that downbeat, anti 5 -> 10; hidden 20 -> 14, fourths
-    // 155 -> 180 (the trill's upper auxiliary over the held dominant).
-    // Same counter: fourths 180 -> 200, a step by another voice no longer resolves the fourth.
-    // Ground and counterline repairs: hidden 14 -> 18, anti 4 -> 3, successions 28038 -> 28042,
-    // fourths 126 -> 128.
-    // Counter-line over the ground moves by step: hidden 18 -> 14 (an upper-voice leap is gone),
-    // fourths 128 -> 107, successions 28042 -> 28027 (fewer ornament notes on that line).
-    // One anchor ladder ordered by how often the organ stratum writes each fault class: hidden
-    // 14 -> 29, anti 3 -> 0 (worst cell 1 -> 0), worst-cell hidden 1 -> 2, successions
-    // 28027 -> 28066. Delayed resolutions in the upper voices: successions 28066 -> 28165.
-    // Ornament groups read as their authored tone: fourths 107 -> 98.
-    // The upper lines go on from their cadence figures where they rested: hidden 29 -> 25,
-    // successions 28165 -> 28905.
-    // A slide opens no fourth over a bass struck with it.
+    // What this row pays, by cause. The cadential trill stands on the landing tone, its upper
+    // auxiliary a fourth over the held dominant: fourths. A contrary repeat ranks worse than a
+    // hidden approach where an anchor has to take one of the two: hidden approaches.
     {FormType::Passacaglia, 0, 0, 25, 0, 0, 0, 2, 0, 0, 28887, {14, 54, 7, 23}},
     // Its stretto reads four canon configurations and refuses one that sounds a
     // true parallel, where the follower would otherwise be the leader's exact
@@ -2209,39 +2047,11 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // The fugue tail's lowest-voice countersubject reaches here as on the
     // toccata's row: the fourths fall by 87, hidden rises by two and the floor
     // falls by 27 successions. Every worst cell holds.
-    // Countersubject and bends spelled under the local dominant: hidden 11 -> 16
-    // (worst 1 -> 2), battuta 0 -> 2 (worst 0 -> 1), anti 14 -> 16, fourths
-    // 206 -> 213, floor -8.
-    // Fugue-tail V0 band topped at the manual compass: fourths 213 -> 208, paid
-    // with one battuta (2 -> 3) where the figuration turns down from the top.
-    // Cadential trill on the real landing tone: its upper auxiliary is a fourth over the
-    // held dominant on the beat grid, fourths 208 -> 209; hidden 16 -> 14.
-    // V1 punctuation judged a sixteenth back: fourths 209 -> 214.
-    // Same counter: fourths 214 -> 17 (197 pedal-exempt, 18 an ornament's upper tone).
-    // Shared section builder: successions 30627 -> 30879. Placed in the seed's rotated key
-    // instead of C, a change of measurement: hidden 14 -> 15.
-    // The wave's oscillation escape takes no tone with a worse perfect-motion fault than staying:
-    // battuta 3 -> 1, successions 30879 -> 30873.
-    // Ornament groups read as their authored tone: fourths 20 -> 18.
-    // The ornament ceiling is the instrument's top read in the composed frame of the placed key:
-    // successions 30873 -> 30885.
-    // The free section's top voice stays under the ceiling its arc cycle has opened:
-    // successions 30861 -> 30823.
-    // An ornament that brings a perfect-motion fault or a cross relation yields to its written
-    // tone: successions 30823 -> 30666.
-    // A turn keeps its auxiliaries off a tritone with the bass:
-    // successions 30666 -> 30660.
-    // A slide opens no fourth over a bass struck with it:
-    // successions 30660 -> 30636.
-    // A bar outside the compass is placed by the lines beside it, not by the bar alone:
-    // hidden 15 -> 14.
-    // The answer states its harmony in its own key, and the countersubject is settled against the
-    // statement it goes with:
-    // hidden 14 -> 9, fourths held 12 -> 13, short steps 6 -> 9, other short 0 -> 2,
-    // successions 30636 -> 30687.
-    // In minor the countersubject brings its leading tones to their tonic, and the figuration
-    // beside it follows:
-    // fourths held 13 -> 15.
+    // What this row pays, by cause. V1's strikes in the free section are judged against the tones
+    // sounding just before them: fourths. The answer states its harmony in its own key: fourths
+    // over a held bass. In minor the countersubject brings its leading tones to their tonic: held
+    // fourths. The succession count pays for a top voice kept under the ceiling its arc cycle has
+    // opened and for ornaments refused over a perfect-motion fault or a cross relation.
     // The rows over every length bind; this grid holds few subjects.
     {FormType::FantasiaAndFugue, 0, 0, 9, 1, 16, 0, 1, 1, 1, 30387, {15, 9, 0, 2}},
     {FormType::CelloPrelude, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0, 0, 0, 0}},
@@ -2335,17 +2145,8 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // restated one, so there are more pairs to examine. Its shake falls from
     // eighty-one notes in a hundred to forty-six, and from forty-six to
     // twenty-seven across the sweep.
-    // Leading tone over V in variation and counter-line: every perfect column
-    // stays 0; fourths over the ground 40 -> 50, floor 18978 -> 18628.
-    // The middle voice refuses augmented seconds first: minor aug2 11 -> 6, at a
-    // floor 148 lower where it now withdraws or holds.
-    // Ornament sites follow the cadence landing and the density floor: fourths 49 -> 46.
-    // Same counter: fourths 46 -> 48, own-voice resolution only.
-    // Counter-line over the ground moves by step: fourths 12 -> 11, successions 18603 -> 18612.
-    // A bar-closing tone that would leap into the next head is vetted with it: successions
-    // 18612 -> 19166.
-    // One anchor ladder ordered by how often the organ stratum writes each fault class:
-    // successions 19166 -> 19227.
+    // What this row pays, by cause. The middle voice leaves a bar where it meets another line on a
+    // perfect interval: successions.
     {FormType::Chaconne, 0, 0, 0, 0, 0, 0, 0, 0, 0, 19227, {4, 7, 0, 0}},
     // Nothing here is repaired after the fact: the aria bass is immutable by
     // contract and a canon's two lines cannot be re-aimed one end at a time. The
@@ -2399,28 +2200,8 @@ constexpr std::array<FormCeiling, 10> kFormCeilings = {{
     // that root. Battuta triples and its worst cell doubles -- a held tone
     // approached from above arrives contrary by definition, and this line is
     // held tones almost throughout. Hidden moves by one.
-    // The closing cadence holds its tonic triad instead of re-striking the inner
-    // line through the final bar: successions 29129 -> 28937, three per cell.
-    // Cadential trill on the real landing tone: its upper auxiliary is a fourth over the
-    // held dominant on the beat grid, fourths 0 -> 16.
-    // Output placement now honours the harpsichord compass, so the B-minor cell
-    // that used to sound above it is placed down an octave: hidden 8 -> 10.
-    // Seeded aria-bass contours and V0 contour figures: battuta 15 -> 9, anti 8 -> 9,
-    // successions 30669 -> 30687.
-    // The closing block read against the coda and the close that sound there: anti 9 -> 8,
-    // hidden 10 -> 11, fourths 16 -> 11, successions 30687 -> 30693.
-    // Ornament groups read as their authored tone: fourths 11 -> 0.
-    // The first variation's layout, figure phase and offset are drawn per seed, so the grid
-    // samples other pieces: hidden 11 -> 18, battuta 9 -> 12, anti 8 -> 4, worst-cell hidden
-    // 1 -> 2, successions 30693 -> 30595.
-    // The row is composed in the key it ships in, not in C: hidden 18 -> 12,
-    // successions 30595 -> 30592.
-    // The tone before a canon answers for the canon's own head: anti 4 -> 0, worst-cell anti
-    // 1 -> 0.
-    // A turn keeps its auxiliaries off a tritone with the bass:
-    // successions 30592 -> 30580.
-    // The middle line holds over bar heads and resolves between the other voices' strokes:
-    // successions 30580 -> 30589.
+    // The figure rotation, the upper line's starting step and the bass layout are drawn per seed,
+    // so the grid samples the draws as well as the form.
     {FormType::GoldbergVariations, 0, 0, 12, 12, 0, 0, 2, 1, 0, 30589, {0, 0, 0, 0}},
 }};
 
@@ -3028,76 +2809,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     //
     // A snap-aligned natural length makes the medium fugue 88 bars, not 84: the
     // longer piece adds eight hidden approaches and removes ten battuta arrivals.
-    // Minor 6th/7th spelled under the plan's chord: hidden 183 -> 145; battuta
-    // 219 -> 247 (worst 4 -> 5), anti 14 -> 20, worst hidden 3 -> 4, fourths
-    // 1667 -> 1834.
-    // Pedal and stretto at every length, answer-interval restatement, minor v
-    // under the v station: hidden 145 -> 200 (worst 4 -> 5), battuta 247 -> 287,
-    // anti 20 -> 36 (worst 1 -> 2), fourths 1834 -> 1949, floor 493269 -> 486007.
-    // Cadential trill on the real landing tone: its upper auxiliary is a fourth over the
-    // held dominant on the beat grid, fourths 1949 -> 2615;
-    // battuta 287 -> 286, anti 36 -> 32.
-    // Same counter: fourths 2615 -> 1776.
-    // Fugue generation changes: hidden 196 -> 183, battuta 272 -> 266, anti 32 -> 48,
-    // successions 501386 -> 496714, fourths 1241 -> 1203. Then a change of measurement --
-    // placement in the seed's rotated key, lengths deduplicated (Long and Full were both
-    // 128 bars): hidden 183 -> 230, worst-cell hidden 5 -> 7.
-    // Corpus entry schedule at every length: hidden 230 -> 203, battuta 266 -> 241,
-    // anti 48 -> 46, worst-cell hidden 7 -> 4, successions 496714 -> 491595,
-    // fourths 1203 -> 1270.
-    // The wave's oscillation escape takes no tone with a worse perfect-motion fault than staying:
-    // hidden 203 -> 201, battuta 241 -> 233, anti 46 -> 24, successions 491595 -> 491619.
-    // Consecutive same-voice middle entries take the other subdivision for their free line:
-    // hidden 201 -> 206, battuta 233 -> 246, anti 24 -> 12, worst-cell hidden 4 -> 6,
-    // worst-cell anti 2 -> 1, successions 491619 -> 506777, fourths 1270 -> 1159.
-    // A cadential six-four trill holds the fourth, then steps off it: successions 506777 -> 505961.
-    // Figuration lines and seams relieved by the shared perfect-motion rank, never arriving
-    // contrary on their perfect class, never leaving a fourth over a held bass: hidden 206 -> 138,
-    // battuta 246 -> 176, anti 12 -> 0, worst-cell hidden 6 -> 4, battuta 4 -> 3, anti 1 -> 0,
-    // successions 505961 -> 505835, fourths 1159 -> 1153.
-    // A declared cadential six-four is judged by its composed resolution: held 924 -> 668
-    // (256 exempt).
-    // A unison is a battuta whichever line falls into it, as the validator reads the pair.
-    // Ornament groups read as their authored tone: fourths 897 -> 916.
-    // The ornament ceiling is the instrument's top read in the composed frame of the placed key:
-    // successions 505829 -> 505847.
-    // An ornament that brings a perfect-motion fault or a cross relation yields to its written
-    // tone: successions 505847 -> 505612.
-    // Hosting episodes chain two prepared suspensions through a stride of their sequence:
-    // battuta 168 -> 166, fourths 916 -> 915, successions 505612 -> 502930.
-    // Figuration takes delayed resolutions, one tone held over a strong beat:
-    // hidden 138 -> 130, fourths held 723 -> 721, by leap 73 -> 75, successions 502930 -> 503299.
-    // A line's last tone before a rest of two bars or less answers for its next onset too:
-    // hidden 130 -> 103, battuta 166 -> 158, successions 503299 -> 503287.
-    // A turn keeps its auxiliaries off a tritone with the bass:
-    // successions 503287 -> 502144.
-    // A seventh in the bass is prepared, steps down or gives way to another tone:
-    // fourths held 721 -> 705, successions 502144 -> 502158.
-    // A middle entry no octave fits takes the nearer one, and a line that stops moves off a
-    // fourth over the bass where it can:
-    // hidden 103 -> 86, fourths held 705 -> 602, successions 502158 -> 502183.
-    // An ornament is not left on a dissonance a new bass brings:
-    // successions 502183 -> 502295.
-    // A trill reached by a seventh or a chromatic step opens on its written tone:
-    // successions 502295 -> 502239.
-    // A figuration's bar head that would strike no chord takes a clean scale tone:
-    // battuta 158 -> 156, fourths held 602 -> 600, short steps 79 -> 75, other short 40 -> 39,
-    // successions 502239 -> 501849. One count rises, hidden 86 -> 87: playful C sharp minor,
-    // 128 bars, seed 7, bar 16.
-    // A slide opens no fourth over a bass struck with it:
-    // successions 501849 -> 501730.
-    // A bar outside the compass is placed by the lines beside it, not by the bar alone:
-    // hidden 87 -> 67, at most 2 in a cell where it was 4. One count rises, battuta 156 -> 158:
-    // C# minor, playful and restless, in the 124-bar piece of seed 7, bar 102.
-    // The answer states its harmony in its own key, and the countersubject is settled against the
-    // statement it goes with:
-    // hidden 67 -> 61, battuta 158 -> 162, fourths by short step 75 -> 84, by leap 75 -> 87,
-    // other short 39 -> 36, successions 501730 -> 502200.
-    // In minor the countersubject brings its leading tones to their tonic, and the figuration
-    // beside it follows:
-    // battuta 162 -> 151, fourths held 600 -> 590, short steps 84 -> 75, by leap 87 -> 83,
-    // other short 36 -> 35, successions 502200 -> 502005. Hidden 61 -> 68, 2 -> 3 in one piece: in
-    // one figure the bass takes the fifth under a leading tone, not that tone again.
+    // What this row pays, by cause. A minor bar is spelled under the plan's chord: battute and
+    // fourths. Every other middle entry of a voice takes the other subdivision in its free line:
+    // hidden approaches. The answer states its harmony in its own key: fourths over a held bass.
     {FormType::Fugue, 0, 0, 68, 151, 0, 0, 3, 3, 0, 502005, {590, 75, 83, 35}},
     // The fugue half carries the same choices and the prelude half adds no true
     // parallel of its own at any length. Its hidden column is the one that rises
@@ -3185,77 +2899,9 @@ constexpr std::array<LengthCeiling, 2> kLengthCeilings = {{
     // grows mostly because there is more counterpoint to count. The trade is
     // stated rather than assumed: what buys it is a bass that runs at all, which
     // all but two of the reference organ fugues let theirs do.
-    // Same spelling: hidden 113 -> 89; battuta 199 -> 217, anti 6 -> 13,
-    // fourths 1087 -> 1193.
-    // Same changes: hidden 89 -> 106, fourths 1193 -> 1262, floor 427684 -> 422035;
-    // battuta 217 -> 214, anti 13 -> 10.
-    // Cadential trill on the real landing tone: its upper auxiliary is a fourth over the
-    // held dominant on the beat grid, fourths 1262 -> 1883;
-    // hidden 106 -> 105, anti 10 -> 9.
-    // Same counter: fourths 1883 -> 1189.
-    // Fugue generation changes: hidden 103 -> 91, battuta 203 -> 205 (worst cell 3 -> 4),
-    // anti 9 -> 21, successions 434617 -> 436657, fourths 765 -> 734. Then a change of
-    // measurement -- placement in the seed's rotated key and the 128-bar request added:
-    // hidden 91 -> 192, battuta 205 -> 286, anti 21 -> 37, worst-cell hidden 3 -> 5 and
-    // anti 1 -> 2, successions 436657 -> 656886, fourths 734 -> 1020.
-    // Corpus entry schedule at every length: hidden 192 -> 158, battuta 286 -> 219,
-    // anti 37 -> 36, worst-cell hidden 5 -> 3, worst-cell battuta 4 -> 5,
-    // successions 656886 -> 641318, fourths 1020 -> 1007.
-    // The wave's oscillation escape takes no tone with a worse perfect-motion fault than staying:
-    // hidden 158 -> 163, battuta 219 -> 201, anti 36 -> 22, successions 641318 -> 641329,
-    // fourths 1007 -> 1000.
-    // Consecutive same-voice middle entries take the other subdivision for their free line:
-    // hidden 163 -> 179, battuta 201 -> 203, anti 22 -> 24, worst-cell hidden 3 -> 4,
-    // successions 641329 -> 648541, fourths 1000 -> 945.
-    // A cadential six-four trill holds the fourth, then steps off it: successions 648541 -> 647533.
-    // Figuration lines and seams relieved by the shared perfect-motion rank, never arriving
-    // contrary on their perfect class, never leaving a fourth over a held bass: hidden 179 -> 131,
-    // battuta 203 -> 113, anti 24 -> 0, worst-cell battuta 5 -> 3, anti 2 -> 0,
-    // fourths 945 -> 939.
-    // A declared cadential six-four is judged by its composed resolution: held 752 -> 432
-    // (320 exempt).
-    // The final tonic sits on the lower C and the compass shift keeps the body bass in place:
-    // hidden 131 -> 129, battuta 113 -> 114.
-    // Ornament groups read as their authored tone: fourths 619 -> 649.
-    // The ornament ceiling is the instrument's top read in the composed frame of the placed key:
-    // successions 647533 -> 647575.
-    // An ornament that brings a perfect-motion fault or a cross relation yields to its written
-    // tone: successions 647575 -> 647348, and two composed battutas it had
-    // covered sound: battuta 114 -> 116.
-    // Hosting episodes chain two prepared suspensions through a stride of their sequence:
-    // fourths 649 -> 647, successions 647348 -> 645748.
-    // Figuration takes delayed resolutions, one tone held over a strong beat:
-    // hidden 129 -> 124, battuta 116 -> 118, fourths 647 -> 641, successions 645748 -> 646159.
-    // A line's last tone before a rest of two bars or less answers for its next onset too:
-    // hidden 124 -> 121, battuta 118 -> 111, successions 646159 -> 646166.
-    // A turn keeps its auxiliaries off a tritone with the bass:
-    // successions 646166 -> 645729.
-    // A seventh in the bass is prepared, steps down or gives way to another tone:
-    // fourths held 472 -> 464, successions 645729 -> 645732.
-    // A middle entry no octave fits takes the nearer one, and a line that stops moves off a
-    // fourth over the bass where it can:
-    // hidden 121 -> 111, fourths held 464 -> 428, successions 645732 -> 645746. One count rises,
-    // battuta 111 -> 112: severe F sharp minor, 128 bars, seed 6, bar 54, a hidden octave before.
-    // An ornament is not left on a dissonance a new bass brings:
-    // successions 645746 -> 645794.
-    // A trill reached by a seventh or a chromatic step opens on its written tone:
-    // successions 645794 -> 645753. One count rises, hidden 111 -> 112: playful C sharp
-    // major, 48 bars, seed 7, where the compass sets the bass an octave up under the trill.
-    // A figuration's bar head that would strike no chord takes a clean scale tone:
-    // fourths held 428 -> 421, short steps 56 -> 50, short leaps 87 -> 83,
-    // successions 645753 -> 645669.
-    // A slide opens no fourth over a bass struck with it:
-    // successions 645669 -> 645637.
-    // A bar outside the compass is placed by the lines beside it, not by the bar alone:
-    // hidden 112 -> 66, at most 2 in a cell where it was 4. One count rises, battuta 112 -> 115:
-    // D major, noble, restless and severe, in the 48-bar piece of seed 2, bar 42.
-    // The answer states its harmony in its own key, and the countersubject is settled against the
-    // statement it goes with:
-    // hidden 66 -> 59, battuta 115 -> 111, fourths held 421 -> 416, short steps 50 -> 54,
-    // by leap 83 -> 90, successions 645637 -> 646021.
-    // In minor the countersubject brings its leading tones to their tonic, and the figuration
-    // beside it follows:
-    // fourths held 416 -> 397.
+    // What this row pays, by cause. A minor bar is spelled under the plan's chord: battute and
+    // fourths. Every other middle entry of a voice takes the other subdivision in its free line:
+    // hidden approaches. The answer states its harmony in its own key: fourths over a held bass.
     {FormType::PreludeAndFugue, 0, 0, 59, 111, 0, 0, 2, 3, 0, 646021, {397, 54, 90, 26}},
 }};
 
@@ -3370,43 +3016,15 @@ TEST(ShippedCounterpointRatchet, PerfectMotionMatchesPinnedCountsAtEveryLength) 
 // The succession counts read a closing trill that its line steps down into as opening from above,
 // six strokes to a half note.
 constexpr std::array<LengthCeiling, 2> kSectionalLengthCeilings = {{
-    // An ornament that brings a perfect-motion fault or a cross relation yields to its written
-    // tone: successions 295258 -> 295062.
-    // A turn keeps its auxiliaries off a tritone with the bass:
-    // successions 295062 -> 294864.
-    // A trill reached by a seventh or a chromatic step opens on its written tone:
-    // successions 294864 -> 294861.
-    // A figuration's bar head that would strike no chord takes a clean scale tone:
-    // successions 294861 -> 294879.
-    // A slide opens no fourth over a bass struck with it:
-    // successions 294879 -> 294726.
-    // The answer states its harmony in its own key, and the countersubject is settled against the
-    // statement it goes with:
-    // hidden 41 -> 33, fourths held 56 -> 53, short steps 14 -> 24, other short 0 -> 4,
-    // successions 294726 -> 294819.
-    // In minor the countersubject brings its leading tones to their tonic, and the figuration
-    // beside it follows:
-    // fourths held 53 -> 54, short steps 24 -> 22.
+    // What this row pays, by cause. The answer states its harmony in its own key: fourths over a
+    // held bass. In minor the countersubject brings its leading tones to their tonic: held fourths.
+    // The succession count pays for ornaments refused over a perfect-motion fault or a cross
+    // relation.
     {FormType::ToccataAndFugue, 336, 336, 33, 1, 0, 7, 1, 1, 0, 294013, {54, 22, 0, 4}},
-    // An ornament that brings a perfect-motion fault or a cross relation yields to its written
-    // tone: successions 331183 -> 330229.
-    // A turn keeps its auxiliaries off a tritone with the bass:
-    // successions 330229 -> 330049.
-    // A trill reached by a seventh or a chromatic step opens on its written tone:
-    // successions 330049 -> 330085.
-    // A figuration's bar head that would strike no chord takes a clean scale tone:
-    // successions 330085 -> 330103.
-    // A slide opens no fourth over a bass struck with it:
-    // successions 330103 -> 329833.
-    // A bar outside the compass is placed by the lines beside it, not by the bar alone:
-    // hidden 59 -> 55.
-    // The answer states its harmony in its own key, and the countersubject is settled against the
-    // statement it goes with:
-    // hidden 55 -> 34, fourths held 71 -> 69, short steps 26 -> 33, other short 0 -> 5,
-    // successions 329833 -> 329842.
-    // In minor the countersubject brings its leading tones to their tonic, and the figuration
-    // beside it follows:
-    // fourths held 69 -> 71, short steps 33 -> 31.
+    // What this row pays, by cause. The answer states its harmony in its own key: fourths over a
+    // held bass. In minor the countersubject brings its leading tones to their tonic: held fourths.
+    // The succession count pays for ornaments refused over a perfect-motion fault or a cross
+    // relation.
     {FormType::FantasiaAndFugue, 0, 0, 34, 1, 40, 0, 1, 1, 1, 328735, {71, 31, 0, 5}},
 }};
 
