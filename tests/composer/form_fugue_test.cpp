@@ -39,6 +39,7 @@
 #include <utility>
 #include <vector>
 
+#include "beat_treatment_test_util.h"
 #include "composer/character_profile.h"
 #include "composer/chord_voicing.h"
 #include "composer/composer.h"
@@ -2520,64 +2521,20 @@ int latestSoundingPitch(const std::vector<NoteEvent>& notes, VoiceId voice, Tick
   return pitch;
 }
 
-struct VerticalDissonance {
-  double all = 0.0;       // Beats with a dissonant pair, as the external scorer counts them.
-  double narrowed = 0.0;  // The same without pairs holding an excused suspended tone.
-  int excused = 0;        // Declared suspensions whose held tone sounds on a beat read.
-};
-
-// Sample every beat and count the fraction that contain a dissonant pair, with and without
-// the pairs that hold the suspended tone of a declared suspension whose rules hold. Any other
-// dissonant pair on the same beat counts in both.
-VerticalDissonance verticalDissonance(const HarnessFixture& fx,
-                                      const std::vector<NoteEvent>& notes) {
+// Declared suspensions whose rules hold and whose held tone sounds on a beat.
+int suspensionsHeardOnBeats(const HarnessFixture& fx, const std::vector<NoteEvent>& notes) {
   const std::vector<SuspensionPattern> holding =
       test::holdingSuspensions(fx.harmony, notes, fx.material.suspension_patterns);
-  std::vector<bool> heard(holding.size(), false);
-  Tick total = 0;
-  for (const auto& note : notes) {
-    total = std::max(total, note.start_tick + note.duration);
-  }
-  int samples = 0;
-  int dissonant = 0;
-  int unexcused = 0;
-  for (Tick tick = 0; tick < total; tick += kTicksPerBeat) {
-    std::vector<int> pitches;
-    std::vector<bool> suspended;
-    for (const auto& note : notes) {
-      if (note.start_tick > tick || tick >= note.start_tick + note.duration)
-        continue;
-      pitches.push_back(note.pitch);
-      suspended.push_back(test::isSuspendedTone(holding, note, tick));
-      for (std::size_t idx = 0; idx < holding.size(); ++idx) {
-        if (test::isSuspendedTone({holding[idx]}, note, tick))
-          heard[idx] = true;
-      }
-    }
-    if (pitches.size() < 2) {
-      continue;
-    }
-    ++samples;
-    bool bad = false;
-    bool bad_unexcused = false;
-    for (std::size_t idx = 0; idx < pitches.size(); ++idx) {
-      for (std::size_t jdx = idx + 1; jdx < pitches.size(); ++jdx) {
-        if (consonantInterval(pitches[idx] - pitches[jdx]))
-          continue;
-        bad = true;
-        bad_unexcused = bad_unexcused || (!suspended[idx] && !suspended[jdx]);
-      }
-    }
-    dissonant += bad ? 1 : 0;
-    unexcused += bad_unexcused ? 1 : 0;
-  }
-  VerticalDissonance out;
-  if (samples > 0) {
-    out.all = static_cast<double>(dissonant) / samples;
-    out.narrowed = static_cast<double>(unexcused) / samples;
-  }
-  out.excused = static_cast<int>(std::count(heard.begin(), heard.end(), true));
-  return out;
+  return static_cast<int>(
+      std::count_if(holding.begin(), holding.end(), [&](const SuspensionPattern& pattern) {
+        return std::any_of(notes.begin(), notes.end(), [&](const NoteEvent& note) {
+          const Tick beat =
+              (std::max(note.start_tick, pattern.suspension_tick) + kTicksPerBeat - 1) /
+              kTicksPerBeat * kTicksPerBeat;
+          return beat < note.start_tick + note.duration &&
+                 test::isSuspendedTone({pattern}, note, beat);
+        });
+      }));
 }
 
 // Declared suspensions whose dissonance spans a beat, whether or not they hold.
@@ -2590,9 +2547,8 @@ int suspensionsDeclaredOnBeats(const std::vector<SuspensionPattern>& patterns) {
       }));
 }
 
-// The suspensions a dissonance reading excuses are those the Validator finds holding: its own
-// tally, given one pattern, counts the held tone on every accent where it is foreign to the
-// chord, or on none.
+// The suspensions read as holding are those the Validator finds holding: its own tally, given
+// one pattern, counts the held tone on every accent where it is foreign to the chord, or on none.
 // The tally says nothing of a held tone inside the chord, so such a pattern is not cross-checked.
 void expectHoldingAsTheValidatorFinds(const HarnessFixture& fx, const ComposeResult& result,
                                       const std::string& where) {
@@ -2612,46 +2568,59 @@ void expectHoldingAsTheValidatorFinds(const HarnessFixture& fx, const ComposeRes
   }
 }
 
-// Bounds the narrowed ratio and requires every declared suspension on a beat to be excused.
-void expectVerticalDissonanceWithin(const HarnessFixture& fx, double bound,
-                                    const std::string& where) {
-  const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
-  const VerticalDissonance ratio = verticalDissonance(fx, result.notes);
-  EXPECT_LE(ratio.narrowed, bound) << where << " with every pair " << ratio.all;
-  EXPECT_EQ(ratio.excused, suspensionsDeclaredOnBeats(fx.material.suspension_patterns)) << where;
+// Requires every declared suspension on a beat to hold and to be heard there.
+void expectDeclaredSuspensionsHold(const HarnessFixture& fx, const ComposeResult& result,
+                                   const std::string& where) {
+  EXPECT_EQ(suspensionsHeardOnBeats(fx, result.notes),
+            suspensionsDeclaredOnBeats(fx.material.suspension_patterns))
+      << where;
   expectHoldingAsTheValidatorFinds(fx, result, where);
+}
+
+void expectBeatsWithin(const test::BeatReader& reader, Tick from, Tick until,
+                       const test::BeatBounds& bounds, const std::string& where) {
+  const test::BeatCounts counts = reader.read(from, until);
+  EXPECT_GT(counts.beats, 0) << where;
+  EXPECT_EQ(test::brokenBounds(counts, bounds), "")
+      << where << ": of " << counts.beats << " beats " << counts.untreated() << " untreated, "
+      << counts.bare << " bare, " << counts.of(test::BeatTreatment::Unprepared) << " unprepared";
+}
+
+// Per 100 beats. Of 13 three-voice fugues of the Well-Tempered Clavier 11 keep the first and
+// 12 the second.
+constexpr double kUntreatedBeats = 8.0;
+constexpr double kBareBeats = 3.0;
+// A pin: the most any prelude held when it was set, not a comparison with Bach.
+constexpr double kPreludeUntreatedBeats = 3.13;
+
+// A line of a scene: first beat, beat after the last, pitch.
+using SceneLine = std::vector<std::array<int, 3>>;
+
+std::vector<NoteEvent> sceneNotes(const std::vector<SceneLine>& lines) {
+  std::vector<NoteEvent> notes;
+  for (std::size_t voice = 0; voice < lines.size(); ++voice) {
+    for (const auto& [first, after, pitch] : lines[voice]) {
+      NoteEvent note;
+      note.voice = static_cast<VoiceId>(voice);
+      note.start_tick = static_cast<Tick>(first) * kTicksPerBeat;
+      note.duration = static_cast<Tick>(after - first) * kTicksPerBeat;
+      note.pitch = static_cast<std::uint8_t>(pitch);
+      notes.push_back(note);
+    }
+  }
+  return notes;
 }
 
 }  // namespace
 
-// The dissonance ratio excuses the suspended tone's own pairs and nothing else on its beat.
-TEST(FormFugueTest, VerticalDissonanceExcusesOnlyHoldingSuspensions) {
+TEST(FormFugueTest, OnlyAHoldingSuspensionIsHeardOnItsBeat) {
   constexpr Tick kBeat = static_cast<Tick>(kTicksPerBeat);
-  const auto add = [](std::vector<NoteEvent>& notes, VoiceId voice, Tick start, Tick duration,
-                      std::uint8_t pitch) {
-    NoteEvent note;
-    note.voice = voice;
-    note.start_tick = start;
-    note.duration = duration;
-    note.pitch = pitch;
-    notes.push_back(note);
-  };
   // Three two-voice beats: E-C, then D under the held C, then D-B.
-  std::vector<NoteEvent> notes;
-  add(notes, 0, 3 * kBeat, 2 * kBeat, 72);
-  add(notes, 0, 5 * kBeat, kBeat, 71);
-  add(notes, 2, 3 * kBeat, kBeat, 64);
-  add(notes, 2, 4 * kBeat, 2 * kBeat, 62);
+  const std::vector<NoteEvent> notes =
+      sceneNotes({{{3, 5, 72}, {5, 6, 71}}, {}, {{3, 4, 64}, {4, 6, 62}}});
   HarnessFixture fx;
   fx.harmony.chords.push_back(ChordEvent{});
-  const auto expect_reading = [&fx](const std::vector<NoteEvent>& sounding, double narrowed,
-                                    int excused, const char* label) {
-    const VerticalDissonance ratio = verticalDissonance(fx, sounding);
-    EXPECT_DOUBLE_EQ(ratio.all, 1.0 / 3.0) << label;
-    EXPECT_DOUBLE_EQ(ratio.narrowed, narrowed) << label;
-    EXPECT_EQ(ratio.excused, excused) << label;
-  };
-  expect_reading(notes, 1.0 / 3.0, 0, "undeclared");
+  EXPECT_EQ(suspensionsHeardOnBeats(fx, notes), 0) << "undeclared";
 
   SuspensionPattern pattern;
   pattern.type = SuspensionType::Sus7_6;
@@ -2663,46 +2632,194 @@ TEST(FormFugueTest, VerticalDissonanceExcusesOnlyHoldingSuspensions) {
   pattern.resolution_pitch = 71;
   fx.material.suspension_patterns = {pattern};
   EXPECT_EQ(suspensionsDeclaredOnBeats(fx.material.suspension_patterns), 1);
-  expect_reading(notes, 0.0, 1, "declared and holding");
-
-  std::vector<NoteEvent> clashing = notes;
-  add(clashing, 1, 4 * kBeat, kBeat, 68);
-  expect_reading(clashing, 1.0 / 3.0, 1, "a tritone between the other voices");
+  EXPECT_EQ(suspensionsHeardOnBeats(fx, notes), 1) << "declared and holding";
 
   fx.material.suspension_patterns[0].type = SuspensionType::Sus4_3;
-  expect_reading(notes, 1.0 / 3.0, 0, "declared but not holding");
+  EXPECT_EQ(suspensionsHeardOnBeats(fx, notes), 0) << "declared but not holding";
 }
 
-TEST(FormFugueTest, VerticalDissonanceStaysLow) {
-  // The consonance-aware figuration anchors every accompaniment beat on a chord
-  // tone consonant with the concurrent thematic statement, so the per-beat
-  // vertical dissonance ratio stays well under the external scorer's threshold
-  // across the whole matrix (theme voices stay verbatim; only the accompaniment
-  // adapts). The expanded independent countersubject texture has a small
-  // controlled dissonance allowance at dense 128-bar developments.
-  for (std::uint32_t seed : {std::uint32_t{1}, std::uint32_t{5}, std::uint32_t{7},
-                             std::uint32_t{42}, std::uint32_t{99}}) {
-    for (bool minor : {false, true}) {
-      for (std::uint16_t bars : {std::uint16_t{16}, std::uint16_t{44}, std::uint16_t{128}}) {
+// Each dissonant beat is named by the tone that is treated best, seen from before and after it.
+TEST(FormFugueTest, ADissonantBeatIsNamedByItsTreatment) {
+  using Kind = test::BeatTreatment;
+  // The lower voice leaps both ways, so that the upper tone alone can treat the dissonance.
+  const SceneLine low = {{0, 1, 57}, {1, 2, 62}, {2, 3, 55}};
+  const SceneLine later_low = {{0, 2, 57}, {2, 3, 62}, {3, 4, 55}};
+  struct Scene {
+    const char* label;
+    std::vector<SceneLine> lines;
+    int beat;
+    Kind kind;
+  };
+  const std::vector<Scene> scenes = {
+      {"held, down by step", {{{0, 2, 72}, {2, 3, 71}}, low}, 1, Kind::Suspended},
+      {"struck again", {{{0, 1, 72}, {1, 2, 72}, {2, 3, 71}}, low}, 1, Kind::Suspended},
+      {"struck again after the beat",
+       {{{0, 2, 72}, {2, 3, 72}, {3, 4, 71}}, low},
+       1,
+       Kind::Suspended},
+      {"begun alone", {{{0, 2, 72}, {2, 3, 71}}, {{1, 2, 62}, {2, 3, 55}}}, 1, Kind::Suspended},
+      {"held, up by step", {{{0, 2, 72}, {2, 3, 74}}, low}, 1, Kind::Retarded},
+      {"by step in and out", {{{0, 1, 74}, {1, 2, 72}, {2, 3, 71}}, low}, 1, Kind::Passing},
+      {"the lower tone by step",
+       {{{0, 3, 72}}, {{0, 1, 60}, {1, 2, 62}, {2, 3, 60}}},
+       1,
+       Kind::Passing},
+      {"by leap, out by step", {{{0, 1, 79}, {1, 2, 72}, {2, 3, 71}}, low}, 1, Kind::Leaning},
+      {"by a third, out by step", {{{0, 1, 69}, {1, 2, 72}, {2, 3, 71}}, low}, 1, Kind::Leaning},
+      {"held from a dissonance",
+       {{{0, 2, 72}, {2, 3, 71}}, {{0, 1, 70}, {1, 2, 62}, {2, 3, 55}}},
+       1,
+       Kind::Leaning},
+      {"by step across a rest",
+       {{{0, 1, 74}, {2, 3, 72}, {3, 4, 71}}, later_low},
+       2,
+       Kind::Leaning},
+      {"the same tone across a rest",
+       {{{0, 1, 72}, {2, 3, 72}, {3, 4, 71}}, later_low},
+       2,
+       Kind::Leaning},
+      {"held, out by leap", {{{0, 2, 72}, {2, 3, 67}}, low}, 1, Kind::Abandoned},
+      {"held, out by a third", {{{0, 2, 72}, {2, 3, 69}}, low}, 1, Kind::Abandoned},
+      {"held, a rest before the step", {{{0, 2, 72}, {3, 4, 71}}, low}, 1, Kind::Abandoned},
+      {"held, a rest before the same tone",
+       {{{0, 2, 72}, {3, 4, 72}, {4, 5, 71}}, low},
+       1,
+       Kind::Abandoned},
+      {"by step, out by leap", {{{0, 1, 74}, {1, 2, 72}, {2, 3, 67}}, low}, 1, Kind::Abandoned},
+      {"by leap in and out", {{{0, 1, 76}, {1, 2, 72}, {2, 3, 67}}, low}, 1, Kind::Unprepared},
+      {"the worst of two pairs",
+       {{{0, 2, 72}, {2, 3, 71}}, {{0, 1, 81}, {1, 2, 76}, {2, 3, 69}}, low},
+       1,
+       Kind::Unprepared},
+  };
+  for (const Scene& scene : scenes) {
+    const Tick beat = static_cast<Tick>(scene.beat) * kTicksPerBeat;
+    const test::BeatCounts counts =
+        test::BeatReader(sceneNotes(scene.lines)).read(beat, beat + kTicksPerBeat);
+    EXPECT_EQ(counts.beats, 1) << scene.label;
+    EXPECT_EQ(counts.dissonant, 1) << scene.label;
+    EXPECT_EQ(counts.of(scene.kind), 1) << scene.label;
+  }
+}
+
+TEST(FormFugueTest, ABeatCountsWhereTwoTonesSoundAndClash) {
+  const auto read = [](const std::vector<SceneLine>& lines) {
+    return test::BeatReader(sceneNotes(lines)).read(0, kTicksPerBeat);
+  };
+  for (int semis = 0; semis <= 12; ++semis) {
+    const bool clash = semis == 1 || semis == 2 || semis == 6 || semis == 10 || semis == 11;
+    EXPECT_EQ(read({{{0, 1, 60 + semis}}, {{0, 2, 60}}}).dissonant, clash ? 1 : 0) << semis;
+  }
+  EXPECT_EQ(read({{{0, 1, 60}}, {{0, 2, 60}}}).beats, 1) << "a unison of two lengths";
+  EXPECT_EQ(read({{{0, 1, 60}}, {{0, 1, 60}}}).beats, 0) << "one tone in two voices";
+  EXPECT_EQ(read({{{0, 1, 60}}, {{1, 2, 60}}}).beats, 0) << "one voice alone";
+  // A voice that holds two tones is read by the later one.
+  const test::BeatReader overlap(sceneNotes({{{0, 3, 72}, {1, 2, 74}}, {{0, 3, 62}}}));
+  EXPECT_EQ(overlap.read(kTicksPerBeat, 2 * kTicksPerBeat).dissonant, 0);
+
+  const test::BeatReader treated(sceneNotes({{{0, 2, 71}, {2, 3, 72}},
+                                             {{0, 1, 67}, {1, 2, 65}, {2, 3, 60}},
+                                             {{0, 1, 55}, {1, 2, 60}, {2, 3, 55}}}));
+  EXPECT_EQ(treated.read(kTicksPerBeat, 2 * kTicksPerBeat).of(test::BeatTreatment::Retarded), 1);
+  EXPECT_EQ(treated.read(kTicksPerBeat, 2 * kTicksPerBeat).bare, 0) << "in no chord, but treated";
+
+  for (const std::vector<int>& chord :
+       {std::vector<int>{67, 71, 74, 77}, std::vector<int>{62, 65, 69, 72},
+        std::vector<int>{60, 64, 67, 71}, std::vector<int>{59, 62, 65, 69},
+        std::vector<int>{59, 62, 65, 68}, std::vector<int>{60, 62}})
+    EXPECT_TRUE(test::fitsSeventhChord(chord)) << chord.front();
+  EXPECT_FALSE(test::fitsSeventhChord({60, 62, 64}));
+  EXPECT_FALSE(test::fitsSeventhChord({60, 65, 71}));
+}
+
+// A hundred beats keep a bound at its value and break it, alone, with one beat more.
+TEST(FormFugueTest, OneBeatMoreBreaksEachTreatmentBound) {
+  // Every scene of four beats clashes on its second beat only.
+  const std::vector<SceneLine> clean = {{{0, 4, 67}}, {}, {{0, 4, 55}}};
+  const std::vector<SceneLine> held_then_leapt = {
+      {{0, 2, 72}, {2, 4, 67}}, {}, {{0, 1, 57}, {1, 2, 62}, {2, 4, 55}}};
+  const std::vector<SceneLine> in_no_chord = {{{0, 2, 71}, {2, 4, 67}},
+                                              {{0, 1, 67}, {1, 2, 65}, {2, 4, 60}},
+                                              {{0, 1, 55}, {1, 2, 60}, {2, 4, 55}}};
+  const std::vector<SceneLine> leapt_both_ways = {
+      {{0, 1, 76}, {1, 2, 72}, {2, 4, 67}}, {}, {{0, 1, 57}, {1, 2, 62}, {2, 4, 55}}};
+  const auto broken = [&](const std::vector<SceneLine>& scene, int times) {
+    std::vector<SceneLine> lines(3);
+    for (int part = 0; part < 25; ++part) {
+      const auto& source = part < times ? scene : clean;
+      for (std::size_t voice = 0; voice < lines.size(); ++voice) {
+        for (const auto& [first, after, pitch] : source[voice])
+          lines[voice].push_back({part * 4 + first, part * 4 + after, pitch});
+      }
+    }
+    const test::BeatReader reader(sceneNotes(lines));
+    const test::BeatCounts counts = reader.read(0, reader.end());
+    EXPECT_EQ(counts.beats, 100);
+    EXPECT_EQ(counts.untreated(), times);
+    return test::brokenBounds(counts, {kUntreatedBeats, kBareBeats, /*unprepared=*/1});
+  };
+  EXPECT_EQ(broken(held_then_leapt, 8), "");
+  EXPECT_EQ(broken(held_then_leapt, 9), "untreated ");
+  EXPECT_EQ(broken(in_no_chord, 3), "");
+  EXPECT_EQ(broken(in_no_chord, 4), "bare ");
+  EXPECT_EQ(broken(leapt_both_ways, 1), "");
+  EXPECT_EQ(broken(leapt_both_ways, 2), "unprepared ");
+}
+
+// The dissonances of a fugue may be many, but few are left without treatment.
+TEST(FormFugueTest, DissonantBeatsAreTreated) {
+  // Unprepared beats of each piece, in the order the loops read them, none after the last one
+  // named: pins, none may rise.
+  constexpr std::array<int, 30> kUnprepared = {0, 0, 0, 0, 0, 2};
+  constexpr std::array<std::uint32_t, 5> kSeeds = {1, 5, 7, 42, 99};
+  constexpr std::array<bool, 2> kModes = {false, true};
+  constexpr std::array<std::uint16_t, 3> kLengths = {16, 44, 128};
+  ASSERT_EQ(kUnprepared.size(), kSeeds.size() * kModes.size() * kLengths.size());
+  std::size_t piece = 0;
+  for (std::uint32_t seed : kSeeds) {
+    for (bool minor : kModes) {
+      for (std::uint16_t bars : kLengths) {
         const HarnessFixture fx = buildFixture(FormType::Fugue, seed, minor, bars);
-        expectVerticalDissonanceWithin(fx, 0.17,
-                                       "Fugue seed " + std::to_string(seed) +
-                                           (minor ? " minor" : " major") + " bars " +
-                                           std::to_string(bars));
+        const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+        const std::string where = "Fugue seed " + std::to_string(seed) +
+                                  (minor ? " minor" : " major") + " bars " + std::to_string(bars);
+        const test::BeatReader reader(result.notes);
+        expectBeatsWithin(reader, 0, reader.end(),
+                          {kUntreatedBeats, kBareBeats, kUnprepared[piece++]}, where);
+        expectDeclaredSuspensionsHold(fx, result, where);
       }
     }
   }
 }
 
-TEST(FormFuguePreludeAndFugueTest, VerticalDissonanceStaysLow) {
-  for (std::uint32_t seed : {std::uint32_t{1}, std::uint32_t{42}}) {
-    for (bool minor : {false, true}) {
-      for (std::uint16_t bars : {std::uint16_t{24}, std::uint16_t{64}}) {
+TEST(FormFuguePreludeAndFugueTest, DissonantBeatsAreTreated) {
+  // Unprepared beats of each piece, prelude and fugue, in the order the loops read them, none
+  // after the last one named: pins, none may rise.
+  constexpr std::array<std::array<int, 2>, 8> kUnprepared = {{{0, 0}, {1, 0}, {0, 0}, {1, 0}}};
+  constexpr std::array<std::uint32_t, 2> kSeeds = {1, 42};
+  constexpr std::array<bool, 2> kModes = {false, true};
+  constexpr std::array<std::uint16_t, 2> kLengths = {24, 64};
+  ASSERT_EQ(kUnprepared.size(), kSeeds.size() * kModes.size() * kLengths.size());
+  std::size_t piece = 0;
+  for (std::uint32_t seed : kSeeds) {
+    for (bool minor : kModes) {
+      for (std::uint16_t bars : kLengths) {
         const HarnessFixture fx = buildFixture(FormType::PreludeAndFugue, seed, minor, bars);
-        expectVerticalDissonanceWithin(fx, 0.15,
-                                       "P&F seed " + std::to_string(seed) +
-                                           (minor ? " minor" : " major") + " bars " +
-                                           std::to_string(bars));
+        const ComposeResult result = Composer{}.run(fx.material, fx.harmony, fx.voice_plan);
+        const std::string where = "P&F seed " + std::to_string(seed) +
+                                  (minor ? " minor" : " major") + " bars " + std::to_string(bars);
+        const test::BeatReader reader(result.notes);
+        Tick fugue_start = reader.end();
+        for (const auto& span : fx.voice_plan.spans) {
+          if (span.intent == VoiceIntent::SubjectCarrier)
+            fugue_start = std::min(fugue_start, span.start_tick);
+        }
+        const auto& [prelude, fugue] = kUnprepared[piece++];
+        expectBeatsWithin(reader, 0, fugue_start, {kPreludeUntreatedBeats, 0.0, prelude},
+                          where + " prelude");
+        expectBeatsWithin(reader, fugue_start, reader.end(), {kUntreatedBeats, kBareBeats, fugue},
+                          where + " fugue");
+        expectDeclaredSuspensionsHold(fx, result, where);
       }
     }
   }
