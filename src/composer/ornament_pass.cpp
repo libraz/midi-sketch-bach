@@ -1007,8 +1007,9 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
     return landing && goes_on_from(base, *landing) == Onward::kOpen;
   };
 
-  // Whether the lines leave a lean's dissonant landing together, one of them by a leap, other than
-  // by the step from a minor seventh. Bach does so in about one lean in a hundred.
+  // Whether the lines leave a lean's dissonant landing together, one of them by a leap. Bach does
+  // so in two of 459 leans. The step from a minor seventh over a leaping bass is let through: one
+  // of the 459 is such a step, down, in the F sharp minor fugue of Well-Tempered Clavier II.
   const auto left_by_leap = [&](const Expansion& lean, const NoteEvent& base) {
     const std::optional<Tick> landing = unresolved_landing(lean, base);
     return landing && goes_on_from(base, *landing) == Onward::kTogetherByLeap;
