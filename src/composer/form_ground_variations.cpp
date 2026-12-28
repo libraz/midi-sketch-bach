@@ -839,9 +839,9 @@ bool withdrawsForMotion(const std::vector<MaterialNote>& line, const MiddleLineW
          formsPerfectMotionAgainst(*gate.ground, line, from_tick, to_tick);
 }
 
-/// @brief Whether the middle line may not leap from `from` into a bar head at `to`:
-///        the augmented second and fifth and the diminished third and seventh, which
-///        Bach's inner lines write at under one per thousand notes.
+/// @brief Whether the middle line may not leap from `from` into a bar head at `to`: the
+///        augmented second and fifth, the diminished third and seventh. Bach's minor organ and
+///        violin inner lines take each across a bar line less than once in two thousand notes.
 bool isExcludedHeadLeap(int from, int to, detail::Mode mode) {
   if (from < 0 || to < 0)
     return false;
@@ -1028,7 +1028,7 @@ void appendCounterFiguration(std::vector<MaterialNote>& notes, ThemeToneRegistry
       // reaches its replacement by MOVING the tone, which regularly turns the
       // motion round instead of removing it. The order follows how often the
       // organ stratum writes each class: the true parallel, the leaps Bach
-      // does not write and the contrary repeat almost never, the augmented and
+      // seldom writes and the contrary repeat almost never, the augmented and
       // diminished fourths about once per thousand notes, the battuta three
       // times as often and the hidden perfect most of all.
       constexpr int kAnchorClean = 0;
