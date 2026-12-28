@@ -726,6 +726,7 @@ HarnessFixture buildCelloPreludeForm(const ResolvedRequest& req) {
     appendCompactCadentialLanding(out.material.arpeggio_template.notes,
                                   static_cast<Tick>(bars - 2) * kTicksPerBar, 2 * kTicksPerBar,
                                   final_tonic - 1, final_tonic);
+    out.aimed_trill_ticks.push_back(static_cast<Tick>(bars - 2) * kTicksPerBar);
   }
   // Last, so no choice above reads a moved tone and the wide-step shares count the landing's seams.
   spreadRegister(out.material.arpeggio_template.notes, out.harmony, req.seed, line_floor);

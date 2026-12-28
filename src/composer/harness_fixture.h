@@ -256,6 +256,10 @@ struct HarnessFixture {
   // tonic in a bass without ornaments, so a ninth there is major. The ornament pass opens no figure
   // on a ninth or fourth at one.
   std::vector<Tick> tonic_arrival_ticks;
+  // Onsets, ascending, of tones whose cadence trill a form led its line into. The line is fitted to
+  // the opening cadenceTrillOpensVonUnten gives the trill, and a step into it does not turn that.
+  // Declared only while the form fits its line to that opening and not to one from above.
+  std::vector<Tick> aimed_trill_ticks;
   // Ticks where the organ registration steps up a terrace: structural energy
   // additions (a fugue voice entering, a passacaglia voice joining, a toccata
   // section change). Organ dynamics move in terraces, not crescendos, so the

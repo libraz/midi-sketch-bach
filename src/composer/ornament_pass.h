@@ -119,6 +119,8 @@ namespace bach::composer {
 //     tone: no figure opens on a ninth or fourth over the bass there, and the
 //     lower auxiliary of the tonic is that leading tone. At the next bar head a
 //     trill the voice would leap into on such a tone opens on its written one.
+//   * aimed_trill_ticks -- tones whose cadence trill the form led its line into:
+//     a step down into it does not turn the opening its placement hash gives.
 struct OrnamentParams {
   SubjectCharacter character = SubjectCharacter::Severe;  // density via CharacterProfile.
   InstrumentType instrument = InstrumentType::Organ;      // density scaling, compass.
@@ -138,6 +140,7 @@ struct OrnamentParams {
   Tick climax_end_tick = 0;                     // window end, exclusive (0 = none).
   std::vector<Tick> section_cadence_ticks;      // interior section-cadence bar starts (0 = none).
   std::vector<Tick> tonic_arrival_ticks;        // heads where a leading tone now rises, in order.
+  std::vector<Tick> aimed_trill_ticks;          // trills a step into them does not turn, in order.
 };
 
 /**

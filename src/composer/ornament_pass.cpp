@@ -408,18 +408,6 @@ std::vector<VoiceId> voicesForIntent(const VoicePlan& plan,
   return voices;
 }
 
-// Whether `tick` is where a declared cadential six-four resolves: the tone there
-// is approached from the fourth, its own upper auxiliary.
-bool resolvesCadentialSixFour(const HarmonicPlan* plan, Tick tick) {
-  if (plan == nullptr)
-    return false;
-  return std::any_of(plan->cadential_six_fours.begin(), plan->cadential_six_fours.end(),
-                     [&](const CadentialSixFour& six_four) {
-                       return six_four.type == SixFourType::Cadential &&
-                              six_four.resolution_tick == tick;
-                     });
-}
-
 }  // namespace
 
 void resolveFixtureOrnamentContext(const HarnessFixture& fixture, FormType form,
@@ -440,6 +428,7 @@ void resolveFixtureOrnamentContext(const HarnessFixture& fixture, FormType form,
   params->aria_end_tick = form == FormType::GoldbergVariations ? 4 * ticks_per_bar : 0;
   params->section_cadence_ticks = fixture.section_cadence_ticks;
   params->tonic_arrival_ticks = fixture.tonic_arrival_ticks;
+  params->aimed_trill_ticks = fixture.aimed_trill_ticks;
   // The window sits on the tick the registration peaks at, so the decoration and
   // the dynamic summit coincide.
   const bool declared = fixture.climax_end_tick > fixture.climax_start_tick;
@@ -1102,6 +1091,26 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
            std::abs(step) > interval::kMajor2nd && opens_on_ninth_or_fourth(figure);
   };
 
+  const auto opening_is_aimed_at = [&](Tick tick) {
+    return std::binary_search(params.aimed_trill_ticks.begin(), params.aimed_trill_ticks.end(),
+                              tick);
+  };
+  // Whether `upper`, struck with the note, is a second or seventh from a voice that `lower` is not,
+  // figures placed so far included. Asked only of an opening the step would turn: it adds no such
+  // stroke, but cures neither one of a hashed opening from above nor a clash `lower` makes.
+  const auto upper_alone_clashes = [&](int upper, int lower, const NoteEvent& base) {
+    const auto clashes = [](int pitch, int other) {
+      const int semis = std::abs(pitch - other) % 12;
+      return semis == 1 || semis == 2 || semis == 10 || semis == 11;
+    };
+    for (VoiceId voice = 0; voice < num_voices; ++voice) {
+      const int other = sounding.soundingPitchInVoice(voice, base.start_tick);
+      if (voice != base.voice && other >= 0 && clashes(upper, other) && !clashes(lower, other))
+        return true;
+    }
+    return false;
+  };
+
   // Declared-suspension guard. The final validation measures each declared suspension
   // against the lowest other voice at its three ticks; a figure that changes that tone
   // (decorating it, or dropping below it) voids the declaration, so it stays plain.
@@ -1460,13 +1469,15 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
             // (appuy); at the cadence the placement hash deterministically
             // mixes in the von-unten doppelt-cadence opening so closing
             // formulas are not all identical. Short trills alternate plain
-            // from the upper tone. The resolution of a cadential six-four keeps
-            // the appuy: a lower prefix would leave the fourth by a third.
-            const bool resolves_six_four =
-                resolvesCadentialSixFour(params.harmonic_plan, note.start_tick);
+            // from the upper tone. A line that comes down from the upper
+            // auxiliary keeps the appuy, a cadential six-four's resolution
+            // included: a lower prefix would leave that tone by a third.
+            const bool keeps_upper_opening = stepwise_descent &&
+                                             !opening_is_aimed_at(note.start_tick) &&
+                                             !upper_alone_clashes(upper, lower, note);
             TrillOnset onset = TrillOnset::UpperStart;
             if (note.duration >= kHalf) {
-              const bool von_unten = in_cadence_window && !resolves_six_four &&
+              const bool von_unten = in_cadence_window && !keeps_upper_opening &&
                                      cadenceTrillOpensVonUnten(params.seed, bar, note.voice);
               onset = von_unten ? TrillOnset::VonUnten : TrillOnset::Appuy;
             }
@@ -1478,7 +1489,7 @@ void applyOrnamentPass(ComposeResult& result, const OrnamentParams& params,
                                  : trill_sub;
             exp = buildTrill(note, upper, lower, sub, onset);
             opened_on_main = buildTrill(note, upper, lower, sub, TrillOnset::MainStart);
-            if (mandatory && onset != TrillOnset::UpperStart && !resolves_six_four) {
+            if (mandatory && onset != TrillOnset::UpperStart && !keeps_upper_opening) {
               cadence_fallback =
                   buildTrill(note, upper, lower, sub,
                              onset == TrillOnset::Appuy ? TrillOnset::VonUnten : TrillOnset::Appuy);

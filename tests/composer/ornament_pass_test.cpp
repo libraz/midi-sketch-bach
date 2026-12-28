@@ -3501,4 +3501,128 @@ TEST(OrnamentPassTest, CadentialSixFourTrillLeavesTheFourthByStep) {
   EXPECT_GT(von_unten_sites, 0) << "no cell reached the von-unten hash at the six-four";
 }
 
+namespace {
+
+constexpr int kTrillBar = 6;  // the bar before the last, inside the cadence window.
+
+struct TrillOpenings {
+  int below = 0;
+  int above = 0;
+};
+
+// The trill on a half-note B at the head of the bar before the last, which the top comes to from
+// `lead`, over G and a middle voice striking `middle` with it. Counted over the seeds whose
+// placement hash opens it from below; `rest` is the silence between the lead and the trill.
+TrillOpenings openingsHashedFromBelow(std::uint8_t lead, std::uint8_t middle,
+                                      const std::vector<Tick>& aimed, Tick rest = 0) {
+  TrillOpenings openings;
+  for (std::uint32_t seed = 1; seed <= 32; ++seed) {
+    if (!cadenceTrillOpensVonUnten(seed, kTrillBar, 0))
+      continue;
+    ComposeResult r;
+    const auto add = [&](Tick start, Tick duration, std::uint8_t pitch, VoiceId voice) {
+      r.notes.push_back(makeNote(start, duration, pitch, voice));
+      r.provenance.push_back(composeProv(voice));
+    };
+    for (int bar = 0; bar <= kTrillBar + 1; ++bar) {
+      const Tick start = barToTick(bar);
+      add(start, kTicksPerBar, bar == kTrillBar ? 43 : 36, 2);
+      add(start, kTicksPerBar, middle, 1);
+      if (bar < kTrillBar) {
+        for (int beat = 0; beat < 3; ++beat)
+          add(start + beat * kTicksPerBeat, kTicksPerBeat, 76, 0);
+        add(start + 3 * kTicksPerBeat, kTicksPerBeat - rest, lead, 0);
+      }
+    }
+    const Tick head = barToTick(kTrillBar);
+    add(head, 2 * kTicksPerBeat, 71, 0);
+    add(head + 2 * kTicksPerBeat, kTicksPerBeat, 72, 0);
+    add(head + 3 * kTicksPerBeat, kTicksPerBeat, 74, 0);
+    add(barToTick(kTrillBar + 1), kTicksPerBar, 72, 0);
+    r.tracks = Renderer{}.render(r.notes);
+    OrnamentParams p = baseParams();
+    p.seed = seed;
+    p.aimed_trill_ticks = aimed;
+    applyOrnamentPass(r, p, kNoSuspensions);
+    for (const OrnamentFigure& figure : ornamentFigures(r)) {
+      if (figure.voice != 0 || figure.authored_start != head)
+        continue;
+      const int opening = figure.notes.front().pitch;
+      ++(opening < figure.authored_pitch ? openings.below : openings.above);
+    }
+  }
+  return openings;
+}
+
+}  // namespace
+
+// A line that comes down by step from the trill's upper tone opens the cadence trill on that tone,
+// whatever the placement hash asks, across a rest too. Come to from elsewhere it opens as hashed.
+TEST(OrnamentPassTest, CadenceTrillOpensFromAboveWhereItsLineStepsDownFromTheUpperTone) {
+  for (const Tick rest : {Tick{0}, Tick{duration::kEighthNote}}) {
+    const TrillOpenings stepped = openingsHashedFromBelow(/*lead=*/72, /*middle=*/55, {}, rest);
+    EXPECT_EQ(stepped.below, 0) << "rest " << rest;
+    EXPECT_GT(stepped.above, 0) << "rest " << rest;
+    const TrillOpenings leapt = openingsHashedFromBelow(/*lead=*/74, /*middle=*/55, {}, rest);
+    EXPECT_GT(leapt.below, 0) << "rest " << rest;
+  }
+}
+
+// Where the form led its line into the trill, the opening stays the one it was led into.
+TEST(OrnamentPassTest, AnAimedCadenceTrillKeepsItsHashedOpening) {
+  const TrillOpenings aimed = openingsHashedFromBelow(72, 55, {barToTick(kTrillBar)});
+  EXPECT_GT(aimed.below, 0);
+  EXPECT_EQ(aimed.above, 0);
+  const TrillOpenings elsewhere = openingsHashedFromBelow(72, 55, {barToTick(kTrillBar - 1)});
+  EXPECT_EQ(elsewhere.below, 0);
+  EXPECT_GT(elsewhere.above, 0);
+}
+
+// The step does not turn the opening where only the upper tone is a second or seventh from a voice:
+// C over D, where A is a fifth. That adds no such stroke and cures none: the hashed A is a ninth
+// over the bass, and a hashed C over that D stays. Over a voice both tones clash with, it turns.
+TEST(OrnamentPassTest, CadenceTrillKeepsItsHashedOpeningWhereOnlyTheUpperToneMakesASeventh) {
+  const TrillOpenings seventh = openingsHashedFromBelow(/*lead=*/72, /*middle=*/62, {});
+  EXPECT_GT(seventh.below, 0);
+  EXPECT_EQ(seventh.above, 0);
+  const TrillOpenings both = openingsHashedFromBelow(/*lead=*/72, /*middle=*/59, {});
+  EXPECT_EQ(both.below, 0);
+  EXPECT_GT(both.above, 0);
+}
+
+// The cello prelude fits its last running bar to the opening of the trill it leads into, and the
+// shipped trill has that opening: from the other one the implied bass may leap a tritone into it.
+// The tone trilled is the leading tone, so its upper tone, the tonic, is a semitone above it.
+TEST(OrnamentPassTest, CelloCadenceTrillOpensAsItsLineWasFittedTo) {
+  constexpr std::uint16_t kBars = 64;
+  const Tick trill = barToTick(kBars - 2);
+  int from_below_after_its_upper_tone = 0;
+  for (const SubjectCharacter character : test::kAllCharacters) {
+    for (const std::uint32_t seed : {2u, 7u, 11u, 13u, 15u}) {
+      ComposeRequest request;
+      request.form = FormType::CelloPrelude;
+      request.character = character;
+      request.seed = seed;
+      request.target_bars = kBars;
+      request.tonic = test::shippedTonic(seed);
+      const test::ProductGateResult gate = test::runProductGate(request);
+      const std::string cell =
+          std::string(subjectCharacterToString(character)) + " seed " + std::to_string(seed);
+      EXPECT_TRUE(gate.ships()) << cell;
+      EXPECT_EQ(gate.fixture.aimed_trill_ticks, std::vector<Tick>{trill}) << cell;
+      const std::vector<OrnamentFigure> figures = ornamentFigures(gate.shipped);
+      const auto figure =
+          std::find_if(figures.begin(), figures.end(),
+                       [&](const OrnamentFigure& fig) { return fig.authored_start == trill; });
+      ASSERT_NE(figure, figures.end()) << cell;
+      const bool below = figure->notes.front().pitch < figure->authored_pitch;
+      EXPECT_EQ(below, cadenceTrillOpensVonUnten(seed, kBars - 2, 0)) << cell;
+      if (below && test::latestPitchBefore(gate.shipped.notes, 0, trill) ==
+                       static_cast<int>(figure->authored_pitch) + 1)
+        ++from_below_after_its_upper_tone;
+    }
+  }
+  EXPECT_GT(from_below_after_its_upper_tone, 0);
+}
+
 }  // namespace bach::composer
