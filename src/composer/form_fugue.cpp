@@ -5842,41 +5842,51 @@ void settleBassSevenths(FugueAssembly& asm_ctx, Tick section_start,
   }
 }
 
-/// @brief Move a bass figuration tone that sounds one seventh of a local major key against the
-///        other in another voice.
+/// @brief Move a figuration tone that sounds one seventh of a local major key against the other in
+///        another voice.
 ///
-/// Runs once every line is settled, so only that tone changes. It goes to the scale tone on the
-/// shortest way between its neighbours, the leading tone apart, that is consonant with every voice
-/// sounding over it, no fourth among them, is no worse in perfect motion on either side, repeats
-/// neither neighbour and lies within a fifth of both. A tone no such pitch can replace stays.
+/// Runs once every line is settled, the bass before the middle voice, so only that tone changes. It
+/// goes to the scale tone on the shortest way between its neighbours, the leading tone apart, that
+/// is consonant with every voice sounding with it, no fourth over the lowest among them, is no
+/// worse in perfect motion on either side, repeats neither neighbour and lies within a fifth of
+/// both. A tone no such pitch can replace stays.
 ///
 /// @param asm_ctx Assembly whose figuration is re-pitched in place.
 /// @param section_start Tones before this tick are left as their builder wrote them.
 /// @param lines Every voice as it stands, its movable tones marked; re-pitched with the figuration.
-void settleBassInflections(const FugueAssembly& asm_ctx, Tick section_start, FinishedLines& lines) {
+void settleInflections(const FugueAssembly& asm_ctx, Tick section_start, FinishedLines& lines) {
   constexpr VoiceId kBass = kFugueVoices - 1;
   const HarmonicPlan& plan = asm_ctx.out->harmony;
-  // The other voices' tones over a bass tone, each with the tick it is first heard there.
-  const auto heard_over = [&](const FinishedTone& tone) {
-    std::vector<HeardTone> heard;
-    for (VoiceId other = 0; other < kBass; ++other) {
-      for (const FinishedTone& above : lines[other]) {
-        if (above.start < tone.end && above.end > tone.start)
-          heard.push_back({above.pitch, std::max(above.start, tone.start)});
+  struct ToneBeside {
+    int pitch = 0;
+    Tick heard_at = 0;        // When it is first heard with the tone.
+    bool over_lowest = true;  // Whether no third voice sounds under the two then.
+  };
+  const auto tones_beside = [&](VoiceId voice, const FinishedTone& tone) {
+    std::vector<ToneBeside> beside;
+    for (VoiceId other = 0; other < kFugueVoices; ++other) {
+      for (const FinishedTone& with : lines[other]) {
+        if (other == voice || with.start >= tone.end || with.end <= tone.start)
+          continue;
+        ToneBeside heard{with.pitch, std::max(with.start, tone.start)};
+        for (int under = std::max(voice, other) + 1; under < kFugueVoices; ++under)
+          heard.over_lowest &=
+              finishedToneAt(lines[static_cast<std::size_t>(under)], heard.heard_at) < 0;
+        beside.push_back(heard);
       }
     }
-    return heard;
+    return beside;
   };
-  const auto sounds_both_sevenths = [&](int pitch, const std::vector<HeardTone>& heard) {
-    return std::any_of(heard.begin(), heard.end(), [&](const HeardTone& above) {
-      const KeyContext key = rule_helpers::keyAt(plan, above.judged_at);
+  const auto sounds_both_sevenths = [&](int pitch, const std::vector<ToneBeside>& beside) {
+    return std::any_of(beside.begin(), beside.end(), [&](const ToneBeside& with) {
+      const KeyContext key = rule_helpers::keyAt(plan, with.heard_at);
       const int lowered = (key.tonic_pc + 10) % 12;
       const int raised = (key.tonic_pc + 11) % 12;
-      return !key.is_minor && ((pitch % 12 == lowered && above.pitch % 12 == raised) ||
-                               (pitch % 12 == raised && above.pitch % 12 == lowered));
+      return !key.is_minor && ((pitch % 12 == lowered && with.pitch % 12 == raised) ||
+                               (pitch % 12 == raised && with.pitch % 12 == lowered));
     });
   };
-  // Rank of the bass's motion against `other`, arriving at `tick`; a rest hides no tone.
+  // Rank of a voice's motion against `other`, arriving at `tick`; a rest hides no tone.
   const auto motion_rank = [&](int from, int into, VoiceId other, Tick tick) {
     const std::vector<FinishedTone>& line = lines[other];
     const auto next =
@@ -5888,41 +5898,38 @@ void settleBassInflections(const FugueAssembly& asm_ctx, Tick section_start, Fin
     return perfectMotionRank(from, into, std::prev(next)->pitch,
                              line[static_cast<std::size_t>(now)].pitch);
   };
-
-  std::vector<FinishedTone>& bass = lines[kBass];
-  for (std::size_t idx = 1; idx + 1 < bass.size(); ++idx) {
-    FinishedTone& tone = bass[idx];
-    if (!tone.movable || tone.start < section_start)
-      continue;
-    const std::vector<HeardTone> heard = heard_over(tone);
-    if (!sounds_both_sevenths(tone.pitch, heard))
-      continue;
-    const FinishedTone& prev = bass[idx - 1];
-    const FinishedTone& next = bass[idx + 1];
+  const auto settle = [&](VoiceId voice, std::size_t idx) {
+    FinishedTone& tone = lines[voice][idx];
+    const std::vector<ToneBeside> beside = tones_beside(voice, tone);
+    if (!sounds_both_sevenths(tone.pitch, beside))
+      return;
+    const FinishedTone& prev = lines[voice][idx - 1];
+    const FinishedTone& next = lines[voice][idx + 1];
     const KeyContext key = rule_helpers::keyAt(plan, tone.start);
     const int raised = (key.tonic_pc + 11) % 12;
     const auto serves = [&](int cand) {
       if (cand == prev.pitch || cand == next.pitch || !inKey(cand, key) || cand % 12 == raised)
         return false;
-      const bool clashes = std::any_of(heard.begin(), heard.end(), [&](const HeardTone& above) {
-        const int semis = std::abs(above.pitch - cand) % 12;
-        return semis == 5 || !rule_helpers::isConsonantInterval(semis);
+      const bool clashes = std::any_of(beside.begin(), beside.end(), [&](const ToneBeside& with) {
+        const int semis = std::abs(with.pitch - cand) % 12;
+        return semis == 5 ? with.over_lowest : !rule_helpers::isConsonantInterval(semis);
       });
       if (clashes)
         return false;
-      for (VoiceId other = 0; other < kBass; ++other) {
-        if (motion_rank(prev.pitch, cand, other, tone.start) >
-                motion_rank(prev.pitch, tone.pitch, other, tone.start) ||
-            motion_rank(cand, next.pitch, other, next.start) >
-                motion_rank(tone.pitch, next.pitch, other, next.start))
+      for (VoiceId other = 0; other < kFugueVoices; ++other) {
+        if (other != voice && (motion_rank(prev.pitch, cand, other, tone.start) >
+                                   motion_rank(prev.pitch, tone.pitch, other, tone.start) ||
+                               motion_rank(cand, next.pitch, other, next.start) >
+                                   motion_rank(tone.pitch, next.pitch, other, next.start)))
           return false;
       }
       return true;
     };
+    // Its neighbours keep a tone near its line; the bass's band is the floor for both voices.
     const int lowest = std::max(
         {kBandLo[kBass], prev.pitch - interval::kPerfect5th, next.pitch - interval::kPerfect5th});
     const int highest = std::min(
-        {kBandHi[kBass], prev.pitch + interval::kPerfect5th, next.pitch + interval::kPerfect5th});
+        {kBandHi[voice], prev.pitch + interval::kPerfect5th, next.pitch + interval::kPerfect5th});
     int best = -1;
     std::pair<int, int> best_cost;
     for (int cand = lowest; cand <= highest; ++cand) {
@@ -5934,9 +5941,17 @@ void settleBassInflections(const FugueAssembly& asm_ctx, Tick section_start, Fin
       }
     }
     if (best < 0)
-      continue;
+      return;
     tone.pitch = best;
     tone.figure->pitch = static_cast<std::uint8_t>(best);
+  };
+
+  for (const VoiceId voice : {kBass, static_cast<VoiceId>(kBass - 1)}) {
+    const std::vector<FinishedTone>& line = lines[voice];
+    for (std::size_t idx = 1; idx + 1 < line.size(); ++idx) {
+      if (line[idx].movable && line[idx].start >= section_start)
+        settle(voice, idx);
+    }
   }
 }
 
@@ -6018,7 +6033,7 @@ void settleFugueSection(FugueAssembly& asm_ctx, int first_bar) {
   settleBassSevenths(asm_ctx, section_start, replaced, first_cure);
   FinishedLines lines = finishedLines(asm_ctx, replaced);
   markMovableTones(asm_ctx, replaced, first_cure, lines);
-  settleBassInflections(asm_ctx, section_start, lines);
+  settleInflections(asm_ctx, section_start, lines);
   settleFigurationExits(*asm_ctx.out, kBandLo, kBandHi, lines, asm_ctx.exits.moved);
 }
 

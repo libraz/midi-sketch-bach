@@ -3298,6 +3298,40 @@ TEST(FormFugueTest, BassKeepsTheLoweredSeventhWhereNoToneServes) {
   }
 }
 
+// The middle voice's figuration steps off the seventh its local major key does not sound beside it:
+// to the scale tone on the shortest way between its neighbours where one serves, else it keeps its
+// own.
+TEST(FormFugueTest, MiddleVoiceStepsOffTheOtherSeventhInMajor) {
+  struct Place {
+    FormType form;
+    SubjectCharacter character;
+    std::uint16_t bars;
+    std::uint32_t seed;
+    Tick tick;
+    int pitch;
+  };
+  constexpr Tick kEighth = kTicksPerBeat / 2;
+  constexpr int kLowD = 50;
+  constexpr int kLowA = 57;
+  constexpr int kHighFSharp = 66;
+  for (const Place& place :
+       {Place{FormType::Fugue, SubjectCharacter::Playful, 124, 2, 119 * kBar + kEighth, kLowD},
+        Place{FormType::Fugue, SubjectCharacter::Noble, 88, 12, 74 * kBar + 3 * kEighth, kLowD},
+        Place{FormType::PreludeAndFugue, SubjectCharacter::Playful, 128, 16,
+              113 * kBar + 3 * kEighth, kLowD},
+        // A3 is a fourth under the top voice, with the bass below them both.
+        Place{FormType::Fugue, SubjectCharacter::Playful, 44, 13, 12 * kBar + 6 * kEighth, kLowA},
+        Place{FormType::Fugue, SubjectCharacter::Playful, 88, 12, 47 * kBar + 4 * kEighth, kLowA},
+        // A3 would lead to a hidden fifth over the bass, A4 lies over the voice's band.
+        Place{FormType::Fugue, SubjectCharacter::Playful, 88, 14, 56 * kBar + 4 * kEighth,
+              kHighFSharp}}) {
+    const std::vector<NoteEvent> notes =
+        composedNotesOf(place.form, place.character, place.bars, place.seed);
+    EXPECT_EQ(VoiceOnsetIndex(notes).pitchAt(1, place.tick), place.pitch)
+        << place.bars << " " << place.seed;
+  }
+}
+
 /// @brief The top voice's composed pitches over the four bars from `first_bar`, in onset order.
 std::vector<int> topLineOverFourBars(const std::vector<NoteEvent>& notes, int first_bar) {
   std::vector<std::pair<Tick, int>> timed;
