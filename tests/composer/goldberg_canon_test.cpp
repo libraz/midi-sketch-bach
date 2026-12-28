@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "composer/aria_bass_relief.h"
 #include "composer/composer.h"
 #include "composer/figuration.h"
 #include "composer/form_builders.h"
@@ -917,12 +918,14 @@ constexpr std::array<SubjectCharacter, 4> kCharacters = {
     {SubjectCharacter::Severe, SubjectCharacter::Playful, SubjectCharacter::Noble,
      SubjectCharacter::Restless}};
 
-HarnessFixture buildFor(SubjectCharacter character, bool minor, std::uint32_t seed) {
+HarnessFixture buildFor(SubjectCharacter character, bool minor, std::uint32_t seed,
+                        std::uint16_t target_bars = 0) {
   ComposeRequest req;
   req.form = FormType::GoldbergVariations;
   req.is_minor = minor;
   req.character = character;
   req.seed = seed;
+  req.target_bars = target_bars;
   HarnessFixture fx;
   EXPECT_EQ(buildFormFixture(req, &fx), FormDirectorStatus::Ok);
   return fx;
@@ -956,8 +959,86 @@ std::vector<int> rankContour(const std::vector<int>& pitches) {
   return contour;
 }
 
+// The aria bass as each block's contour states it, before any bar gives up a leading tone. The
+// tonic bar of a block never strikes one, so its order and rhythm are read there and set on the
+// other three grounds.
+std::vector<MaterialNote> statedAriaBass(const HarnessFixture& fx, detail::Mode mode) {
+  const std::vector<MaterialNote>& bass = fx.material.goldberg_aria_bass;
+  std::vector<MaterialNote> stated = bass;
+  std::map<Tick, std::vector<std::size_t>> notes_of_bar;
+  for (std::size_t idx = 0; idx < bass.size(); ++idx)
+    notes_of_bar[bass[idx].start_tick / kTicksPerBar].push_back(idx);
+  for (const auto& [bar, notes] : notes_of_bar) {
+    const std::vector<std::size_t>& tonic = notes_of_bar[bar - bar % kCycleBars];
+    const int root = bass[notes.front()].pitch;
+    const int tonic_root = bass[tonic.front()].pitch;
+    const detail::ChordSpec chord = chordAt(fx.harmony, bar * kTicksPerBar);
+    const int third = root + (chord.minor ? 3 : 4);
+    const int passing = detail::melodicScaleStep(root, 1, mode, &chord);
+    EXPECT_EQ(notes.size(), tonic.size()) << "bar " << bar;
+    for (std::size_t idx = 0; idx < notes.size() && idx < tonic.size(); ++idx) {
+      const int over = bass[tonic[idx]].pitch - tonic_root;
+      EXPECT_TRUE(over == 0 || over == 2 || over == 3 || over == 4 || over == 7) << "bar " << bar;
+      const int pitch = over == 0 ? root : over == 7 ? root + 7 : over == 2 ? passing : third;
+      stated[notes[idx]].pitch = static_cast<std::uint8_t>(pitch);
+    }
+  }
+  return stated;
+}
+
+std::vector<MaterialNote> upperLine(const HarnessFixture& fx) {
+  std::vector<MaterialNote> line;
+  for (const PassacagliaVariation& variation : fx.material.goldberg_variations)
+    line.insert(line.end(), variation.notes.begin(), variation.notes.end());
+  return line;
+}
+
+bool strikesUnderAHeldLeadingTone(const HarnessFixture& fx, const MaterialNote& struck) {
+  if (struck.pitch % 12 != 11)
+    return false;
+  const auto held = [&](const MaterialNote& note) {
+    return note.pitch % 12 == 11 && note.start_tick < struck.start_tick &&
+           struck.start_tick < note.start_tick + note.duration;
+  };
+  const std::vector<MaterialNote> upper = upperLine(fx);
+  const std::vector<MaterialNote>& middle = fx.material.goldberg_inner_voice;
+  return std::any_of(upper.begin(), upper.end(), held) ||
+         std::any_of(middle.begin(), middle.end(), held);
+}
+
+// The bars whose stated bass strikes a leading tone under a voice that holds one: the only ones
+// that may sound another line. The aria, its return and the closing bars never do.
+std::set<Tick> barsAtFault(const HarnessFixture& fx, const std::vector<MaterialNote>& stated) {
+  const Tick blocks = static_cast<Tick>(fx.material.goldberg_variations.size());
+  const Tick end = blocks >= 6 ? (blocks - 1) * kCycleBars : blocks * kCycleBars - 2;
+  std::set<Tick> bars;
+  for (const MaterialNote& note : stated) {
+    const Tick bar = note.start_tick / kTicksPerBar;
+    if (bar >= kCycleBars && bar < end && strikesUnderAHeldLeadingTone(fx, note))
+      bars.insert(bar);
+  }
+  return bars;
+}
+
+// The bars at fault that sound another line than the stated one: the only ones held to the wider
+// limits.
+std::set<Tick> barsRelieved(const HarnessFixture& fx, detail::Mode mode) {
+  const std::vector<MaterialNote>& bass = fx.material.goldberg_aria_bass;
+  const std::vector<MaterialNote> stated = statedAriaBass(fx, mode);
+  std::set<Tick> bars;
+  for (const Tick bar : barsAtFault(fx, stated)) {
+    for (std::size_t idx = 0; idx < bass.size(); ++idx) {
+      if (bass[idx].start_tick / kTicksPerBar == bar && bass[idx].pitch != stated[idx].pitch)
+        bars.insert(bar);
+    }
+  }
+  return bars;
+}
+
 // Every aria-bass bar opens on its ground tone, closes on it, and stays inside
-// the fifth above it, whatever order it walks the bar in.
+// the fifth above it, whatever order it walks the bar in. A bar that gives up a
+// leading tone may walk from a fourth below its ground tone to a sixth above, in minor a
+// minor one.
 TEST(GoldbergCanon, AriaBassBarsKeepTheGroundUnderEveryContour) {
   for (const SubjectCharacter character : kCharacters) {
     for (bool minor : {false, true}) {
@@ -965,6 +1046,8 @@ TEST(GoldbergCanon, AriaBassBarsKeepTheGroundUnderEveryContour) {
         const HarnessFixture fx = buildFor(character, minor, seed);
         const std::vector<std::vector<int>> bars = pitchesByBar(fx.material.goldberg_aria_bass);
         ASSERT_GE(bars.size(), 4u);
+        const std::set<Tick> relieved =
+            barsRelieved(fx, minor ? detail::Mode::Minor : detail::Mode::Major);
         for (std::size_t bar = 0; bar < bars.size(); ++bar) {
           ASSERT_FALSE(bars[bar].empty());
           const int ground_tone = bars[bar % 4].front();
@@ -973,8 +1056,11 @@ TEST(GoldbergCanon, AriaBassBarsKeepTheGroundUnderEveryContour) {
           EXPECT_EQ(bars[bar].back(), ground_tone)
               << "minor=" << minor << " seed=" << seed << " bar " << bar;
           for (const int pitch : bars[bar]) {
-            EXPECT_GE(pitch, ground_tone) << "seed=" << seed << " bar " << bar;
-            EXPECT_LE(pitch, ground_tone + 7) << "seed=" << seed << " bar " << bar;
+            const bool freed = relieved.count(static_cast<Tick>(bar)) > 0;
+            EXPECT_GE(pitch, freed ? std::max(36, ground_tone - 5) : ground_tone)
+                << "seed=" << seed << " bar " << bar;
+            EXPECT_LE(pitch, ground_tone + (freed ? (minor ? 8 : 9) : 7))
+                << "seed=" << seed << " bar " << bar;
           }
         }
       }
@@ -1058,6 +1144,8 @@ TEST(GoldbergCanon, ContourDeparturesValidateClean) {
 // bar on the fourth: the tone that leads over the barline is never the passing
 // tone, which would otherwise sit under the upper voices as an accented
 // dissonance and, where the ground rises by step, anticipate the next bar.
+// A bar that gives up a leading tone may take the fifth or the sixth of its ground tone there,
+// below it.
 TEST(GoldbergCanon, AriaBassKeepsChordTonesOnTheAccentsUnderEverySurface) {
   for (const SubjectCharacter character : kCharacters) {
     for (bool minor : {false, true}) {
@@ -1074,6 +1162,8 @@ TEST(GoldbergCanon, AriaBassKeepsChordTonesOnTheAccentsUnderEverySurface) {
           const std::vector<MaterialNote>& bass = fx.material.goldberg_aria_bass;
           ASSERT_FALSE(bass.empty());
           const Tick end = bass.back().start_tick + bass.back().duration;
+          const std::set<Tick> relieved =
+              barsRelieved(fx, minor ? detail::Mode::Minor : detail::Mode::Major);
           std::size_t cursor = 0;
           int ground_tone = 0;
           for (Tick tick = 0; tick < end; tick += kTicksPerBeat) {
@@ -1088,7 +1178,9 @@ TEST(GoldbergCanon, AriaBassKeepsChordTonesOnTheAccentsUnderEverySurface) {
               EXPECT_EQ(above, 0) << "minor=" << minor << " bars=" << target_bars
                                   << " seed=" << seed << " tick " << tick;
             } else if (beat == 3) {
-              EXPECT_TRUE(above == 3 || above == 4 || above == 7)
+              const bool freed = relieved.count(tick / kTicksPerBar) > 0;
+              EXPECT_TRUE(above == 3 || above == 4 || above == 7 ||
+                          (freed && above >= -5 && above <= (minor ? -4 : -3)))
                   << "minor=" << minor << " bars=" << target_bars << " seed=" << seed << " tick "
                   << tick << " sounds " << above << " over its ground tone";
             }
@@ -1097,6 +1189,160 @@ TEST(GoldbergCanon, AriaBassKeepsChordTonesOnTheAccentsUnderEverySurface) {
       }
     }
   }
+}
+
+// The leading tones of a bar's tones that sound under a voice holding one, by their place in the
+// bar; a tone struck twice in a row has one place.
+std::set<std::size_t> struckPlaces(const HarnessFixture& fx, const std::vector<MaterialNote>& bass,
+                                   Tick bar) {
+  std::set<std::size_t> places;
+  std::size_t place = 0;
+  int before = -1;
+  for (const MaterialNote& note : bass) {
+    if (note.start_tick / kTicksPerBar != bar)
+      continue;
+    place += before >= 0 && before != note.pitch ? 1 : 0;
+    before = note.pitch;
+    if (strikesUnderAHeldLeadingTone(fx, note))
+      places.insert(place);
+  }
+  return places;
+}
+
+// A bar whose stated bass strikes the leading tone under a voice that holds it takes a line with
+// fewer such strokes, or stays; every other bar is as its contour states it. The rhythm is the
+// stated one, and the new line stays under the middle voice. Where a bar can lose only some of its
+// strokes and offers a choice, it keeps the later ones.
+TEST(GoldbergCanon, AriaBassLeavesTheLeadingToneToTheVoiceThatHoldsIt) {
+  std::array<int, 2> at_fault{};
+  std::array<int, 2> relieved{};
+  int partly = 0;
+  int choices = 0;
+  for (const SubjectCharacter character : kCharacters) {
+    for (bool minor : {false, true}) {
+      const detail::Mode mode = minor ? detail::Mode::Minor : detail::Mode::Major;
+      for (std::uint16_t bars : {20, 128}) {
+        for (std::uint32_t seed = 1; seed <= 4; ++seed) {
+          const HarnessFixture fx = buildFor(character, minor, seed, bars);
+          const std::vector<MaterialNote>& bass = fx.material.goldberg_aria_bass;
+          const std::vector<MaterialNote> stated = statedAriaBass(fx, mode);
+          const std::vector<MaterialNote> upper = upperLine(fx);
+          const std::vector<MaterialNote>& middle = fx.material.goldberg_inner_voice;
+          const std::set<Tick> faults = barsAtFault(fx, stated);
+          std::set<Tick> changed;
+          ASSERT_EQ(bass.size(), stated.size());
+          for (std::size_t idx = 0; idx < bass.size(); ++idx) {
+            if (bass[idx].pitch != stated[idx].pitch)
+              changed.insert(bass[idx].start_tick / kTicksPerBar);
+          }
+          const std::string piece = "character " + std::to_string(static_cast<int>(character)) +
+                                    " minor=" + std::to_string(minor) +
+                                    " bars=" + std::to_string(bars) +
+                                    " seed=" + std::to_string(seed) + " bar ";
+          at_fault[minor ? 1 : 0] += static_cast<int>(faults.size());
+          relieved[minor ? 1 : 0] += static_cast<int>(changed.size());
+          for (const Tick bar : changed) {
+            EXPECT_EQ(faults.count(bar), 1u) << piece << bar;
+            const std::set<std::size_t> before = struckPlaces(fx, stated, bar);
+            const std::set<std::size_t> after = struckPlaces(fx, bass, bar);
+            EXPECT_LT(after.size(), before.size()) << piece << bar;
+            partly += after.empty() ? 0 : 1;
+            for (Tick tick = bar * kTicksPerBar; tick < (bar + 1) * kTicksPerBar;
+                 tick += kTicksPerBeat / 4) {
+              const int inner = soundingMaterialPitch(middle, tick);
+              if (inner >= 0) {
+                EXPECT_LT(soundingMaterialPitch(bass, tick), inner) << piece << bar;
+              }
+            }
+            const std::vector<AriaBassLine> lines =
+                admittedAriaBassLines({&upper, &middle}, stated, mode, static_cast<int>(bar));
+            ASSERT_FALSE(lines.empty()) << piece << bar;
+            const int fewest =
+                std::min_element(lines.begin(), lines.end(),
+                                 [](const AriaBassLine& lhs, const AriaBassLine& rhs) {
+                                   return lhs.strokes < rhs.strokes;
+                                 })
+                    ->strokes;
+            for (const AriaBassLine& line : lines) {
+              std::set<std::size_t> kept;
+              for (const std::size_t place : before) {
+                if (line.tones[place] % 12 == 11)
+                  kept.insert(place);
+              }
+              if (line.strokes == fewest) {
+                EXPECT_GE(after, kept) << piece << bar;
+                choices += kept != after ? 1 : 0;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  std::printf("[goldberg] bars at fault %d and %d, relieved %d and %d, in part %d\n", at_fault[0],
+              at_fault[1], relieved[0], relieved[1], partly);
+  std::printf("[goldberg] lines that keep an earlier stroke than the one taken: %d\n", choices);
+  for (const int count : relieved)
+    EXPECT_GT(count, 0);
+  EXPECT_GT(partly, 0);
+  EXPECT_GT(choices, 0);
+}
+
+std::vector<NoteEvent> soundedOver(const HarnessFixture& fx,
+                                   const std::vector<MaterialNote>& bass) {
+  std::vector<NoteEvent> notes;
+  const std::vector<MaterialNote> upper = upperLine(fx);
+  VoiceId voice = 0;
+  for (const std::vector<MaterialNote>* line : {&upper, &fx.material.goldberg_inner_voice, &bass}) {
+    for (const MaterialNote& tone : *line) {
+      NoteEvent note;
+      note.start_tick = tone.start_tick;
+      note.duration = tone.duration;
+      note.pitch = tone.pitch;
+      note.voice = voice;
+      notes.push_back(note);
+    }
+    ++voice;
+  }
+  return notes;
+}
+
+// Every suspension declared over the stated bass still holds over the one that sounds. The last
+// reading puts a clashing tone under one resolution, which the count must notice.
+TEST(GoldbergCanon, AriaBassReliefKeepsEveryDeclaredSuspension) {
+  std::size_t declared = 0;
+  bool clash_read = false;
+  for (bool minor : {false, true}) {
+    for (std::uint16_t bars : {20, 128}) {
+      for (std::uint32_t seed = 1; seed <= 12; ++seed) {
+        const HarnessFixture fx = build(minor, bars, seed);
+        const std::vector<MaterialNote> stated =
+            statedAriaBass(fx, minor ? detail::Mode::Minor : detail::Mode::Major);
+        std::vector<MaterialNote> bass = fx.material.goldberg_aria_bass;
+        const std::vector<SuspensionPattern>& patterns = fx.material.suspension_patterns;
+        const auto holding = [&](const std::vector<MaterialNote>& under) {
+          return test::holdingSuspensions(fx.harmony, soundedOver(fx, under), patterns).size();
+        };
+        const std::size_t before = holding(stated);
+        EXPECT_EQ(holding(bass), before)
+            << "minor=" << minor << " bars=" << bars << " seed=" << seed;
+        declared += before;
+        if (before == 0 || clash_read)
+          continue;
+        const std::vector<SuspensionPattern> held =
+            test::holdingSuspensions(fx.harmony, soundedOver(fx, bass), patterns);
+        for (MaterialNote& note : bass) {
+          const Tick resolution = held.front().resolution_tick;
+          if (note.start_tick <= resolution && resolution < note.start_tick + note.duration)
+            note.pitch = static_cast<std::uint8_t>(36 + (held.front().resolution_pitch + 1) % 12);
+        }
+        EXPECT_LT(holding(bass), before);
+        clash_read = true;
+      }
+    }
+  }
+  EXPECT_GT(declared, 0u);
+  EXPECT_TRUE(clash_read);
 }
 
 // Seeds congruent mod kGroundVariantCount pick the same goldberg ground. The

@@ -695,8 +695,9 @@ struct Material {
   Tick passacaglia_ground_split_from = 0;
   std::vector<PassacagliaVariation> passacaglia_variations;
   // Goldberg Variations. This is deliberately separate from Passacaglia:
-  // one compressed four-bar aria-bass phrase carries 32 structural tones and
-  // is mapped unchanged through aria, 30 variation slots, and da capo.
+  // one four-bar aria-bass phrase stands under the aria, 30 variation slots and da
+  // capo. Its roots never change; a bar may take other tones between them where
+  // another voice holds its leading tone (aria_bass_relief.h).
   std::vector<MaterialNote> goldberg_aria_bass;
   Tick goldberg_aria_bass_period = 0;
   Tick goldberg_aria_bass_cycle = 0;  // see ground_bass_cycle.

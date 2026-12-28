@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "composer/arc.h"
+#include "composer/aria_bass_relief.h"
 #include "composer/arrival_relief.h"
 #include "composer/bar_material.h"
 #include "composer/cadenced_progression.h"
@@ -1898,7 +1899,7 @@ HarnessFixture buildGoldbergVariationsForm(const ResolvedRequest& req) {
   coda.notes.push_back(materialNote(final_bar_tick, kTicksPerBar, ground.front()));
   out.material.coda_extensions.push_back(std::move(coda));
 
-  // The variation line is the only voice here that may move at all. The aria
+  // The variation line is the only voice that may move here. The aria
   // bass is immutable by contract -- goldberg_aria_bass_immutable demands every
   // one of its onsets verbatim -- and it is also the voice the variation runs
   // into: the bar chord's root IS the ground tone's pitch class, the variation
@@ -2027,6 +2028,14 @@ HarnessFixture buildGoldbergVariationsForm(const ResolvedRequest& req) {
     if (blockVariationKind(blk, num_blocks, da_capo_block) == GoldbergVariationKind::Figuration)
       last_free_block_tied = !last_free_block_tied && tieMiddleStep(out, blk);
   }
+
+  // The aria, its return and the closing bars keep the bass as the ground states it.
+  std::vector<MaterialNote> upper;
+  for (const PassacagliaVariation& variation : out.material.goldberg_variations)
+    upper.insert(upper.end(), variation.notes.begin(), variation.notes.end());
+  relieveStruckLeadingTones({&upper, &out.material.goldberg_inner_voice}, mode, kCycleBars,
+                            da_capo ? da_capo_block * kCycleBars : bars - 2,
+                            &out.material.goldberg_aria_bass);
 
   return out;
 }

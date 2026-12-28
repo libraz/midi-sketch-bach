@@ -48,6 +48,7 @@ set(BACH_COMPOSER_SOURCES
   form_cantus.cpp
   form_goldberg.cpp
   bar_material.cpp
+  aria_bass_relief.cpp
   arrival_relief.cpp
   cadenced_progression.cpp
   form_fugue.cpp
